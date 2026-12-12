@@ -8,6 +8,9 @@ use syncverse_common::Crc32;
 use crate::error::ChatError;
 use crate::record::{make_file_header, ChatRecord, HEADER_MAGIC, SYNC_WORD};
 
+/// Maximum permitted single record size in bytes (64 KiB) to prevent O(N^2) CRC stalls on corrupt logs.
+pub const MAX_RECORD_LEN: usize = 65_536;
+
 /// Statistics collected during log file crash recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecoveryStats {
@@ -112,8 +115,10 @@ impl<'a> ChatRecoveryScanner<'a> {
             ]) as usize;
 
             // False-sync and boundary check:
-            // total_len must be >= 48 and fit within the remaining file bytes.
-            if total_len < 48 || offset + total_len > file_len {
+            // total_len must be in [48, MAX_RECORD_LEN] and fit within the remaining file bytes.
+            if !(48..=MAX_RECORD_LEN).contains(&total_len)
+                || offset.saturating_add(total_len) > file_len
+            {
                 corrupted_chunks += 1;
                 offset += 1; // Scan forward byte-by-byte
                 continue;
@@ -243,6 +248,51 @@ impl ChatLogStorage {
             .map_err(|e| ChatError::Io(e.to_string()))?;
         let scanner = ChatRecoveryScanner::new(&buffer);
         scanner.recover()
+    }
+
+    /// Atomically rewrites the log file with only the provided live records,
+    /// reclaiming space from tombstoned entries, corrupted chunks, and torn writes.
+    pub fn rewrite(&mut self, records: &[ChatRecord]) -> Result<u64, ChatError> {
+        let tmp_path = self.path.with_extension("bin.compact.tmp");
+        {
+            let mut tmp_file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| ChatError::Io(e.to_string()))?;
+
+            let hdr = make_file_header(0);
+            tmp_file
+                .write_all(&hdr)
+                .map_err(|e| ChatError::Io(e.to_string()))?;
+
+            for rec in records {
+                let bytes = rec.serialize_record();
+                tmp_file
+                    .write_all(&bytes)
+                    .map_err(|e| ChatError::Io(e.to_string()))?;
+            }
+            tmp_file
+                .flush()
+                .map_err(|e| ChatError::Io(e.to_string()))?;
+            tmp_file
+                .sync_all()
+                .map_err(|e| ChatError::Io(e.to_string()))?;
+        }
+
+        std::fs::rename(&tmp_path, &self.path).map_err(|e| ChatError::Io(e.to_string()))?;
+
+        let mut reopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| ChatError::Io(e.to_string()))?;
+        let new_len = reopened
+            .seek(SeekFrom::End(0))
+            .map_err(|e| ChatError::Io(e.to_string()))?;
+        self.file = reopened;
+        Ok(new_len)
     }
 
     /// Path to the log file.

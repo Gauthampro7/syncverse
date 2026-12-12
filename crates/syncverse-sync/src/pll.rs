@@ -52,7 +52,8 @@ impl Default for PllSpeedController {
         Self {
             kp: 0.17,
             ki: 0.0072,
-            i_max: 32.0,
+            // Tightened so ki * i_max (0.0072 * 6.0 = 0.0432) aligns with max slew 0.04
+            i_max: 6.0,
             r_min: 0.96,
             r_max: 1.04,
             deadband_secs: 0.015,
@@ -88,7 +89,22 @@ impl PllSpeedController {
         dt_secs: f64,
         r_target: f64,
     ) -> PllCorrection {
-        self.r_target = r_target;
+        // Guard against non-positive or non-finite target rate (prevents clamp panic or reverse playback)
+        let safe_r_target = if r_target.is_finite() && r_target > 0.0 {
+            r_target
+        } else if self.r_target.is_finite() && self.r_target > 0.0 {
+            self.r_target
+        } else {
+            1.0
+        };
+        // Guard against non-positive/non-finite dt_secs and clamp huge stalls to 0.5s
+        let safe_dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.5)
+        } else {
+            0.0
+        };
+
+        self.r_target = safe_r_target;
         let phase_error_ms = (target_pts_ms as f64) - (actual_pts_ms as f64);
         let e = phase_error_ms / 1000.0; // convert ms to seconds
 
@@ -96,18 +112,19 @@ impl PllSpeedController {
             // Zone 1: Deadband In-Sync (|e| < 15ms)
             // Integral accumulator held constant to prevent hunting oscillations
             PllCorrection {
-                speed_multiplier: r_target,
+                speed_multiplier: safe_r_target,
                 hard_seek_target: None,
                 phase_error_ms,
                 zone: PllZone::Deadband,
             }
         } else if e.abs() <= self.hard_seek_threshold_secs {
             // Zone 2: Discrete PI controller (15ms <= |e| <= 1500ms)
-            let i_candidate = self.integral + e * dt_secs;
+            let i_candidate = self.integral + e * safe_dt;
             self.integral = i_candidate.clamp(-self.i_max, self.i_max);
 
             let delta_r = self.kp * e + self.ki * self.integral;
-            let speed = (r_target * (1.0 + delta_r)).clamp(r_target * self.r_min, r_target * self.r_max);
+            let speed = (safe_r_target * (1.0 + delta_r))
+                .clamp(safe_r_target * self.r_min, safe_r_target * self.r_max);
 
             PllCorrection {
                 speed_multiplier: speed,
@@ -119,7 +136,7 @@ impl PllSpeedController {
             // Zone 3: Discontinuous Hard Seek (|e| > 1500ms)
             self.reset();
             PllCorrection {
-                speed_multiplier: r_target,
+                speed_multiplier: safe_r_target,
                 hard_seek_target: Some(target_pts_ms),
                 phase_error_ms,
                 zone: PllZone::HardSeek,

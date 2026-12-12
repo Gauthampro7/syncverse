@@ -920,9 +920,16 @@ impl WirePacket {
     }
 
     /// Serializes this packet into a binary byte vector with header framing and CRC32.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    ///
+    /// Returns `Err(SyncError::MalformedPayload)` if the serialized payload exceeds `u16::MAX` bytes.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, SyncError> {
         let payload_bytes = self.payload.serialize();
-        let payload_len = payload_bytes.len() as u16;
+        let payload_len = u16::try_from(payload_bytes.len()).map_err(|_| {
+            SyncError::MalformedPayload(format!(
+                "wire packet payload length {} exceeds u16::MAX",
+                payload_bytes.len()
+            ))
+        })?;
         let crc = Crc32::digest(&payload_bytes);
 
         let mut buf = Vec::with_capacity(HEADER_LEN + payload_bytes.len());
@@ -932,7 +939,17 @@ impl WirePacket {
         buf.extend_from_slice(&payload_len.to_le_bytes());
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&payload_bytes);
-        buf
+        Ok(buf)
+    }
+
+    /// Serializes this packet into a binary byte vector with header framing and CRC32.
+    ///
+    /// # Panics
+    /// Panics if the serialized payload exceeds `u16::MAX` (65535) bytes; use [`Self::try_to_bytes`]
+    /// for fallible serialization.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("wire packet payload exceeds u16::MAX (65535 bytes)")
     }
 
     /// Serializes this packet into an encrypted binary byte vector using the provided room crypto session.
@@ -949,8 +966,13 @@ impl WirePacket {
         let (counter, ciphertext) = crypto.encrypt(&payload_bytes, &aad)?;
 
         // Encrypted body: counter (8B) + ciphertext_with_tag
-        let body_len = (8 + ciphertext.len()) as u16;
-        let mut body = Vec::with_capacity(8 + ciphertext.len());
+        let body_len_usize = 8usize.saturating_add(ciphertext.len());
+        let body_len = u16::try_from(body_len_usize).map_err(|_| {
+            SyncError::MalformedPayload(format!(
+                "encrypted wire packet body length {body_len_usize} exceeds u16::MAX"
+            ))
+        })?;
+        let mut body = Vec::with_capacity(body_len_usize);
         body.extend_from_slice(&counter.to_le_bytes());
         body.extend_from_slice(&ciphertext);
 

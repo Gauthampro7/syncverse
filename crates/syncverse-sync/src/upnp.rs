@@ -615,20 +615,27 @@ fn io_err(context: &'static str) -> impl Fn(io::Error) -> UpnpError {
     }
 }
 
-/// Discovers an Internet Gateway Device via SSDP.
+/// Discovers an Internet Gateway Device via SSDP (supporting both IGDv1 and IGDv2).
 fn discover_igd(
     ssdp_addr: &str,
     timeout: Duration,
     http_timeout: Duration,
 ) -> Result<IgdService, UpnpError> {
     let socket = UdpSocket::bind("0.0.0.0:0").map_err(io_err("binding the SSDP socket"))?;
-    let search_msg = format!(
-        "M-SEARCH * HTTP/1.1\r\nHOST: {ssdp_addr}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\
-         ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
-    );
-    socket
-        .send_to(search_msg.as_bytes(), ssdp_addr)
-        .map_err(io_err("sending the SSDP search"))?;
+    let search_targets = [
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "urn:schemas-upnp-org:service:WANIPConnection:2",
+    ];
+    for st in &search_targets {
+        let search_msg = format!(
+            "M-SEARCH * HTTP/1.1\r\nHOST: {ssdp_addr}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\n\
+             ST: {st}\r\n\r\n"
+        );
+        socket
+            .send_to(search_msg.as_bytes(), ssdp_addr)
+            .map_err(io_err("sending the SSDP search"))?;
+    }
 
     let deadline = Instant::now() + timeout;
     let mut buf = [0u8; 4096];
@@ -677,13 +684,25 @@ fn fetch_and_parse_root_desc(
     let slash_idx = url_without_proto
         .find('/')
         .unwrap_or(url_without_proto.len());
-    let host = &url_without_proto[..slash_idx];
+    let raw_host = &url_without_proto[..slash_idx];
+    // Default to port 80 when SSDP LOCATION omits an explicit port
+    let host = if raw_host.starts_with('[') {
+        if raw_host.contains("]:") {
+            raw_host.to_string()
+        } else {
+            format!("{raw_host}:80")
+        }
+    } else if raw_host.contains(':') {
+        raw_host.to_string()
+    } else {
+        format!("{raw_host}:80")
+    };
     let path = if slash_idx < url_without_proto.len() {
         &url_without_proto[slash_idx..]
     } else {
         "/"
     };
-    let (status, body) = http_request("GET", host, path, None, &[], timeout)?;
+    let (status, body) = http_request("GET", &host, path, None, &[], timeout)?;
     if status != 200 {
         return Err(UpnpError::InvalidResponse(
             "device description is not HTTP 200",
@@ -698,7 +717,7 @@ fn fetch_and_parse_root_desc(
         None => format!("/{control_url}"),
     };
     Ok(IgdService {
-        host: host.to_string(),
+        host,
         control_url,
         service_type,
     })
@@ -721,13 +740,60 @@ fn parse_service_descriptor(xml: &str) -> Result<(String, String), UpnpError> {
     Err(UpnpError::NoCompatibleService)
 }
 
-/// Returns the trimmed text of the first `<tag>..</tag>` in `xml`.
+/// Returns the trimmed text of the first matching `<tag ...>..</tag>` or `<ns:tag ...>..</ns:tag>`
+/// element in `xml`, handling optional XML namespace prefixes and attributes safely.
 fn xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)?;
-    Some(xml[start..start + end].trim().to_string())
+    let bytes = xml.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_lt) = xml[search_from..].find('<') {
+        let lt = search_from + rel_lt;
+        let after_lt = lt + 1;
+        if after_lt >= bytes.len() {
+            break;
+        }
+        // Skip closing tags, comments, processing instructions
+        if matches!(bytes[after_lt], b'/' | b'!' | b'?') {
+            search_from = after_lt;
+            continue;
+        }
+        // Find the end of the opening tag `>`
+        let Some(rel_gt) = xml[after_lt..].find('>') else {
+            break;
+        };
+        let gt = after_lt + rel_gt;
+        let tag_header = &xml[after_lt..gt];
+        // Skip self-closing tags `<tag .../>`
+        if tag_header.trim_end().ends_with('/') {
+            search_from = gt + 1;
+            continue;
+        }
+        // Extract qualified tag name (up to first whitespace)
+        let qname_end = tag_header
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tag_header.len());
+        let qname = &tag_header[..qname_end];
+        let local_name = qname.rsplit_once(':').map_or(qname, |(_, local)| local);
+
+        if local_name == tag {
+            let content_start = gt + 1;
+            // Find matching closing tag `</qname>` (allowing optional whitespace before `>`)
+            let close_prefix = format!("</{qname}");
+            let mut close_search = content_start;
+            while let Some(rel_close) = xml[close_search..].find(&close_prefix) {
+                let close_pos = close_search + rel_close;
+                let after_name = close_pos + close_prefix.len();
+                let rest = &xml[after_name..];
+                let trimmed = rest.trim_start();
+                if trimmed.starts_with('>') {
+                    return Some(xml[content_start..close_pos].trim().to_string());
+                }
+                close_search = after_name;
+            }
+            return None;
+        }
+        search_from = gt + 1;
+    }
+    None
 }
 
 /// Performs one SOAP action and maps SOAP faults to typed errors; returns the body on success.

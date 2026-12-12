@@ -349,6 +349,7 @@ impl NatMux {
             .insert(txid, StunWait { server, tx });
         let request = encode_binding_request(&txid);
         let mut result = Err(StunError::Timeout);
+        let mut wait = cfg.rto;
         for _ in 0..cfg.attempts.max(1) {
             if let Err(e) = self.inner.socket.send_to(&request, server) {
                 // ICMP errors of earlier datagrams can surface here; retry on those.
@@ -357,12 +358,16 @@ impl NatMux {
                     break;
                 }
             }
-            match rx.recv_timeout(cfg.rto) {
+            match rx.recv_timeout(wait) {
                 Ok(answer) => {
                     result = answer;
                     break;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    // RFC 8489 section 7.2.1: double retransmission interval on each attempt
+                    wait = wait.saturating_mul(2);
+                    continue;
+                }
             }
         }
         self.inner.state().stun.remove(&txid);
@@ -393,13 +398,17 @@ impl NatMux {
         report
     }
 
-    /// Queries up to two STUN servers from this socket and classifies the mapping.
+    /// Queries STUN servers from this socket until two succeed (falling back to 3rd+ servers)
+    /// and classifies the mapping.
     ///
     /// Contacts the servers: the caller must only call this on a user action.
     pub fn detect(&self, servers: &[SocketAddr], cfg: &StunConfig) -> NatReport {
         let mut answers: Vec<SocketAddr> = Vec::new();
         let mut error = None;
-        for server in servers.iter().take(2) {
+        for server in servers {
+            if answers.len() >= 2 {
+                break;
+            }
             match self.stun_binding(*server, cfg) {
                 Ok(a) => answers.push(a),
                 Err(e) => {
@@ -504,6 +513,8 @@ impl NatMux {
     /// reader (standalone STUN checks, tests). Do not use on a room socket the transport
     /// already reads: use [`NatMux::interceptor`] there.
     pub fn spawn_reader(&self) -> io::Result<ReaderGuard> {
+        // Ensure blocking mode so set_read_timeout is honored instead of spinning at 100% CPU
+        self.inner.socket.set_nonblocking(false)?;
         self.inner
             .socket
             .set_read_timeout(Some(Duration::from_millis(20)))?;

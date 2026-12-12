@@ -256,14 +256,16 @@ fn test_host_and_multi_client_peer_status_exchange() {
     for _ in 0..50 {
         let _ = host.poll_and_process();
         let statuses = host.peer_statuses();
-        if statuses.iter().any(|s| s.client_id == 101 && s.has_media) {
+        if statuses.iter().any(|s| s.username == "Alice" && s.has_media) {
             break;
         }
         thread::sleep(Duration::from_millis(2));
     }
 
     let statuses = host.peer_statuses();
-    let c1_status = statuses.iter().find(|s| s.client_id == 101).unwrap();
+    let c1_status = statuses.iter().find(|s| s.username == "Alice").unwrap();
+    // Host must NOT let PeerStatus overwrite its assigned client_id
+    assert_ne!(c1_status.client_id, 101);
     assert!(c1_status.has_media);
     assert!(!c1_status.is_ready);
     assert_eq!(c1_status.filename, "dune_part_two.mkv");

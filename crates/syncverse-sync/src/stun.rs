@@ -365,9 +365,10 @@ fn binding_exchange(
     request: &[u8],
 ) -> Result<SocketAddr, StunError> {
     let mut buf = [0u8; 1500];
+    let mut wait = cfg.rto;
     for _ in 0..cfg.attempts.max(1) {
         socket.send_to(request, server)?;
-        let deadline = Instant::now() + cfg.rto;
+        let deadline = Instant::now() + wait;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -398,6 +399,8 @@ fn binding_exchange(
                 Err(e) => return Err(e.into()),
             }
         }
+        // RFC 8489 section 7.2.1: double retransmission interval on each attempt
+        wait = wait.saturating_mul(2);
     }
     Err(StunError::Timeout)
 }

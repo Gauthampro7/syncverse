@@ -90,6 +90,28 @@ pub enum RoomAnnouncementEvent {
         /// List of usernames whose readiness is awaited.
         users: Vec<String>,
     },
+    /// A peer joined the watch party.
+    PeerJoined {
+        /// Display name of the peer who joined.
+        user: String,
+    },
+    /// A peer left the watch party.
+    PeerLeft {
+        /// Display name of the peer who left.
+        user: String,
+    },
+    /// A peer's loaded media does not match the room's reference media.
+    MediaMismatch {
+        /// Display name of the peer with mismatched media.
+        user: String,
+        /// Human-readable mismatch details (e.g., duration or fingerprint difference).
+        detail: String,
+    },
+    /// A peer reconnected after a network interruption.
+    Reconnected {
+        /// Display name of the peer who reconnected.
+        user: String,
+    },
 }
 
 impl RoomAnnouncementEvent {
@@ -107,6 +129,10 @@ impl RoomAnnouncementEvent {
             Self::Resumed { user } => RoomAnnouncement::resumed(user),
             Self::Seeked { user, timecode } => RoomAnnouncement::seeked(user, timecode),
             Self::GateWaiting { users } => RoomAnnouncement::gate_waiting(users),
+            Self::PeerJoined { user } => RoomAnnouncement::peer_joined(user),
+            Self::PeerLeft { user } => RoomAnnouncement::peer_left(user),
+            Self::MediaMismatch { user, detail } => RoomAnnouncement::media_mismatch(user, detail),
+            Self::Reconnected { user } => RoomAnnouncement::reconnected(user),
         }
     }
 }
@@ -196,6 +222,30 @@ impl RoomAnnouncement {
                 user_list
             )
         }
+    }
+
+    /// Formats a peer joined announcement:
+    /// `👋 {user} joined the watch party`
+    pub fn peer_joined(user: &str) -> String {
+        format!("👋 {} joined the watch party", user)
+    }
+
+    /// Formats a peer left announcement:
+    /// `🚪 {user} left the watch party`
+    pub fn peer_left(user: &str) -> String {
+        format!("🚪 {} left the watch party", user)
+    }
+
+    /// Formats a media mismatch alert:
+    /// `⚠ Media mismatch with {user}: {detail}`
+    pub fn media_mismatch(user: &str, detail: &str) -> String {
+        format!("⚠ Media mismatch with {}: {}", user, detail)
+    }
+
+    /// Formats a peer reconnected announcement:
+    /// `🔄 {user} reconnected to the watch party`
+    pub fn reconnected(user: &str) -> String {
+        format!("🔄 {} reconnected to the watch party", user)
     }
 
     /// Formats a standardized room announcement from a typed event.

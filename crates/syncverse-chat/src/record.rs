@@ -59,8 +59,13 @@ impl ChatRecord {
     ///
     /// Total record size = `2 (sync) + 4 (len) + len(body) + 4 (crc) = len(body) + 10 >= 48 bytes`.
     pub fn serialize_record(&self) -> Vec<u8> {
-        let name_bytes = self.sender_name.as_bytes();
-        let name_len = name_bytes.len().min(64) as u8;
+        // Truncate sender_name to <= 64 bytes on a valid UTF-8 char boundary
+        let mut end = self.sender_name.len().min(64);
+        while end > 0 && !self.sender_name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let name_bytes = &self.sender_name.as_bytes()[..end];
+        let name_len = name_bytes.len() as u8;
 
         // Construct record body
         let mut body = Vec::with_capacity(35 + (name_len as usize) + 4 + self.payload.len());
@@ -70,7 +75,7 @@ impl ChatRecord {
         body.extend_from_slice(&self.media_timestamp_ms.to_le_bytes());
         body.extend_from_slice(&self.sender_id);
         body.push(name_len);
-        body.extend_from_slice(&name_bytes[..name_len as usize]);
+        body.extend_from_slice(name_bytes);
         body.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         body.extend_from_slice(&self.payload);
 
@@ -372,5 +377,17 @@ mod tests {
         let pkt_recovered = ChatNetworkPacket::from_chat_message(&wire_msg);
         assert_eq!(pkt.sequence, pkt_recovered.sequence);
         assert_eq!(pkt.record, pkt_recovered.record);
+    }
+
+    #[test]
+    fn test_utf8_username_truncation_respects_char_boundary() {
+        // Each '漢' is 3 bytes: 25 chars = 75 bytes (> 64 bytes); 64 is not a char boundary (63 is).
+        let long_cjk_name = "漢".repeat(25);
+        let rec = ChatRecord::new_text(1000, 0, [3u8; 16], long_cjk_name, "hi");
+        let wire = rec.serialize_record();
+        let decoded = ChatRecord::from_bytes(&wire).unwrap();
+        assert_eq!(decoded.sender_name.len(), 63);
+        assert_eq!(decoded.sender_name.chars().count(), 21);
+        assert!(!decoded.sender_name.contains('\u{FFFD}'));
     }
 }

@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod error;
 pub mod fingerprint;
 pub mod host;
+pub mod invite;
 pub mod nat;
 pub mod ntp;
 pub mod pll;
@@ -23,6 +24,7 @@ pub use barrier::{compute_target_unpause_server, BarrierPhase, BarrierStateMachi
 pub use crypto::RoomCryptoSession;
 pub use error::SyncError;
 pub use fingerprint::{MediaFingerprint, MediaMatchStatus};
+pub use invite::{InviteError, RoomInvite};
 pub use ntp::{ProbeSample, Rfc5905Filter};
 #[allow(unused_imports)] // scaffold: module is empty until the NAT work package lands
 pub use nat::*;

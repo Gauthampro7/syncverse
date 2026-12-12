@@ -80,19 +80,45 @@ impl ChatStore {
     }
 
     /// Executes a multi-term Boolean AND search across the full-text inverted index.
+    ///
+    /// Each [`SearchResult::record_index`] reflects the true 0-based index in [`Self::records`].
     pub fn search(&self, query: &str) -> Vec<SearchResult> {
         let terms = tokenize_spec(query);
-        let matching_records = self.index.search(query);
-
-        matching_records
+        self.index
+            .search_with_indices(query)
             .into_iter()
-            .enumerate()
             .map(|(idx, rec)| SearchResult {
                 record_index: idx,
                 record: rec.clone(),
                 matched_terms: terms.clone(),
             })
             .collect()
+    }
+
+    /// Compacts the in-memory index and backing log file (if persistent), removing tombstoned
+    /// records (`flags & 1 != 0`) and any corrupted/torn tail bytes on disk.
+    ///
+    /// Returns the number of live records retained after compaction.
+    pub fn compact(&mut self) -> Result<usize, ChatError> {
+        let live: Vec<ChatRecord> = self
+            .index
+            .all_records()
+            .iter()
+            .filter(|r| (r.flags & 1) == 0)
+            .cloned()
+            .collect();
+
+        if let Some(storage) = self.storage.as_mut() {
+            storage.rewrite(&live)?;
+        }
+
+        let mut new_index = InvertedIndexFts::new();
+        for rec in live {
+            new_index.insert(rec);
+        }
+        let retained = new_index.len();
+        self.index = new_index;
+        Ok(retained)
     }
 
     /// Searches for records matching `query` and returns direct references.
@@ -173,6 +199,24 @@ impl ChatStore {
     }
 }
 
+impl ChatStoreTrait for ChatStore {
+    fn append(&mut self, record: &ChatRecord) -> Result<u64, ChatError> {
+        ChatStore::append(self, record)
+    }
+
+    fn search(&self, query: &str) -> Vec<SearchResult> {
+        ChatStore::search(self, query)
+    }
+
+    fn query_timeline_window(&self, media_ts: u64, window_ms: u64) -> Vec<ChatRecord> {
+        ChatStore::query_timeline_window(self, media_ts, window_ms)
+    }
+
+    fn export_history_json(&self) -> String {
+        ChatStore::export_history_json(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +260,50 @@ mod tests {
         let json = store.export_history_json();
         assert!(json.contains("User1"));
         assert!(json.contains("User2"));
+    }
+
+    #[test]
+    fn test_search_true_record_index_sender_name_cjk_and_compact() {
+        let mut store = ChatStore::new_in_memory();
+        let sid = [9u8; 16];
+
+        // Record 0: filler
+        store
+            .append(&ChatRecord::new_text(1000, 1000, sid, "Alice".into(), "hello world"))
+            .unwrap();
+        // Record 1: tombstoned record
+        let mut deleted = ChatRecord::new_text(1001, 2000, sid, "Bob".into(), "secret target");
+        deleted.flags = 1;
+        store.append(&deleted).unwrap();
+        // Record 2: target with Japanese Hiragana/Katakana + Hangul
+        store
+            .append(&ChatRecord::new_text(
+                1002,
+                3000,
+                sid,
+                "Sakura".into(),
+                "アニメ こんにちは 안녕하세요",
+            ))
+            .unwrap();
+
+        // Search via ChatStoreTrait returns true record_index == 2 (not 0)
+        let trait_store: &dyn ChatStoreTrait = &store;
+        let res_sender = trait_store.search("sakura");
+        assert_eq!(res_sender.len(), 1);
+        assert_eq!(res_sender[0].record_index, 2);
+
+        let res_kana = trait_store.search("アニメ");
+        assert_eq!(res_kana.len(), 1);
+        assert_eq!(res_kana[0].record_index, 2);
+
+        let res_hangul = trait_store.search("안녕");
+        assert_eq!(res_hangul.len(), 1);
+        assert_eq!(res_hangul[0].record_index, 2);
+
+        // Compact removes the tombstoned record -> 2 live records remain
+        let retained = store.compact().unwrap();
+        assert_eq!(retained, 2);
+        assert_eq!(store.record_count(), 2);
+        assert_eq!(store.search("sakura")[0].record_index, 1);
     }
 }
