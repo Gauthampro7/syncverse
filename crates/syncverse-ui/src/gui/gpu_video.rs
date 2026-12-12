@@ -48,6 +48,93 @@ pub const DEFAULT_SDR_WHITE_NITS: f32 = 203.0;
 /// Default HDR mastering peak luminance in nits.
 pub const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
 
+/// Normalizes any signed rotation angle in degrees to one of the four clockwise
+/// cardinal quadrants: `0`, `90`, `180`, or `270`.
+#[inline]
+pub fn normalize_rotation_degrees(degrees: i32) -> i32 {
+    (((degrees.rem_euclid(360) + 45) / 90) % 4) * 90
+}
+
+/// Converts a rotation angle in degrees to its shader clockwise quadrant discriminant (`0..=3`).
+#[inline]
+pub fn rotation_degrees_to_quadrants(degrees: i32) -> u32 {
+    (normalize_rotation_degrees(degrees) / 90) as u32
+}
+
+/// Transforms a normalized `[0.0, 1.0]` screen quad UV coordinate `(u, v)` into the
+/// corresponding source-texture UV for clockwise rotation (`0°`, `90°`, `180°`, or `270°`).
+///
+/// Matches [`GPU_VIDEO_WGSL`]'s `rotate_uv` exactly.
+#[inline]
+pub fn rotate_uv_coords(u: f32, v: f32, rotation_degrees: i32) -> (f32, f32) {
+    match rotation_degrees_to_quadrants(rotation_degrees) {
+        1 => (v, 1.0 - u),
+        2 => (1.0 - u, 1.0 - v),
+        3 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
+/// Returns the four source-texture UV coordinates `[top_left, top_right, bottom_right, bottom_left]`
+/// for painting a screen quad rotated clockwise by `rotation_degrees` (`0`, `90`, `180`, or `270`).
+#[inline]
+pub fn rotated_quad_uvs(rotation_degrees: i32) -> [egui::Pos2; 4] {
+    let tl = rotate_uv_coords(0.0, 0.0, rotation_degrees);
+    let tr = rotate_uv_coords(1.0, 0.0, rotation_degrees);
+    let br = rotate_uv_coords(1.0, 1.0, rotation_degrees);
+    let bl = rotate_uv_coords(0.0, 1.0, rotation_degrees);
+    [
+        egui::pos2(tl.0, tl.1),
+        egui::pos2(tr.0, tr.1),
+        egui::pos2(br.0, br.1),
+        egui::pos2(bl.0, bl.1),
+    ]
+}
+
+/// Paints an `egui::TextureId` into `video_rect` using `painter`, applying clockwise UV rotation
+/// (`0°`, `90°`, `180°`, or `270°`).
+///
+/// Uses an `egui::Mesh` with per-vertex UVs whenever `rotation_degrees != 0` so `90°` and `270°`
+/// quarter-turn rotations render cleanly without axis-aligned UV limitations.
+pub fn paint_rotated_texture(
+    painter: &egui::Painter,
+    texture_id: egui::TextureId,
+    video_rect: Rect,
+    rotation_degrees: i32,
+) {
+    let rot = normalize_rotation_degrees(rotation_degrees);
+    if rot == 0 {
+        let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(texture_id, video_rect, uv, Color32::WHITE);
+        return;
+    }
+
+    let [uv_tl, uv_tr, uv_br, uv_bl] = rotated_quad_uvs(rot);
+    let mut mesh = egui::Mesh::with_texture(texture_id);
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: video_rect.left_top(),
+        uv: uv_tl,
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: video_rect.right_top(),
+        uv: uv_tr,
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: video_rect.right_bottom(),
+        uv: uv_br,
+        color: Color32::WHITE,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: video_rect.left_bottom(),
+        uv: uv_bl,
+        color: Color32::WHITE,
+    });
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// HDR-to-SDR tone-mapping operator applied in both the WGSL shader and CPU fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMapOperator {
@@ -79,7 +166,7 @@ pub const GPU_VIDEO_WGSL: &str = r#"
 struct VideoUniforms {
     // x: pixel_format (0=I420, 1=NV12, 2=P010LE)
     // y: color_space  (0=BT.601, 1=BT.709, 2=BT.2020)
-    // z: color_range  (0=Limited, 1=Full)
+    // z: color_range (bits 0..7: 0=Limited, 1=Full) | (rotation_quadrants << 8: 0=0°, 1=90°, 2=180°, 3=270° CW)
     // w: transfer_fn  (0=SDR, 1=PQ, 2=HLG, 3=Linear)
     color_params: vec4<u32>,
     // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard)
@@ -106,6 +193,17 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
 };
 
+fn rotate_uv(uv: vec2<f32>, quadrants: u32) -> vec2<f32> {
+    if (quadrants == 1u) {
+        return vec2<f32>(uv.y, 1.0 - uv.x);
+    } else if (quadrants == 2u) {
+        return vec2<f32>(1.0 - uv.x, 1.0 - uv.y);
+    } else if (quadrants == 3u) {
+        return vec2<f32>(1.0 - uv.y, uv.x);
+    }
+    return uv;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     var positions = array<vec2<f32>, 6>(
@@ -125,9 +223,11 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
         vec2<f32>(1.0, 1.0),
     );
 
+    let rotation_quadrants = (u.color_params.z >> 8u) & 3u;
+
     var out: VertexOut;
     out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    out.uv = uvs[vertex_index];
+    out.uv = rotate_uv(uvs[vertex_index], rotation_quadrants);
     return out;
 }
 
@@ -298,11 +398,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         cr_raw = uv_sample.y;
     }
 
-    // Quantization range rescaling (0 = Limited, 1 = Full)
+    // Quantization range rescaling (bits 0..7: 0 = Limited, 1 = Full)
+    let color_range = u.color_params.z & 0xFFu;
     var y_val: f32 = y_raw;
     var cb: f32 = cb_raw - 0.5;
     var cr: f32 = cr_raw - 0.5;
-    if (u.color_params.z == 0u) {
+    if (color_range == 0u) {
         y_val = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
         cb = (cb_raw - (128.0 / 255.0)) * (255.0 / 224.0);
         cr = (cr_raw - (128.0 / 255.0)) * (255.0 / 224.0);
@@ -409,12 +510,25 @@ impl VideoShaderUniforms {
     /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`80` bytes).
     pub const SIZE_BYTES: usize = 80;
 
-    /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, and tone-mapper.
+    /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, and tone-mapper
+    /// with `0°` rotation.
     pub fn from_frame(
         frame: &VideoFramePlanar,
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
         output_is_srgb: bool,
+    ) -> Self {
+        Self::from_frame_with_rotation(frame, adjustments, tonemap, output_is_srgb, 0)
+    }
+
+    /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, tone-mapper,
+    /// and clockwise rotation angle (`0`, `90`, `180`, or `270` degrees).
+    pub fn from_frame_with_rotation(
+        frame: &VideoFramePlanar,
+        adjustments: &VideoColorAdjustments,
+        tonemap: ToneMapOperator,
+        output_is_srgb: bool,
+        rotation_degrees: i32,
     ) -> Self {
         let pixel_format = match frame.format {
             PlanarPixelFormat::Yuv420p8 => SHADER_PIXEL_FORMAT_I420,
@@ -434,6 +548,8 @@ impl VideoShaderUniforms {
         } else {
             SHADER_RANGE_LIMITED
         };
+        let rotation_quadrants = rotation_degrees_to_quadrants(rotation_degrees);
+        let packed_range_and_rotation = color_range | (rotation_quadrants << 8);
 
         let transfer_fn = match frame.colorimetry.transfer {
             VideoTransferFunction::Sdr | VideoTransferFunction::Unspecified => SHADER_TRANSFER_SDR,
@@ -469,7 +585,12 @@ impl VideoShaderUniforms {
         let chroma_h = frame.height.div_ceil(2).max(1);
 
         Self {
-            color_params: [pixel_format, color_space, color_range, transfer_fn],
+            color_params: [
+                pixel_format,
+                color_space,
+                packed_range_and_rotation,
+                transfer_fn,
+            ],
             tonemap_params: [
                 effective_tonemap.as_shader_f32(),
                 DEFAULT_SDR_WHITE_NITS,
@@ -485,6 +606,12 @@ impl VideoShaderUniforms {
                 chroma_h as f32,
             ],
         }
+    }
+
+    /// Returns the packed clockwise rotation angle in degrees (`0`, `90`, `180`, or `270`).
+    #[inline]
+    pub const fn rotation_degrees(&self) -> i32 {
+        (((self.color_params[2] >> 8) & 3) * 90) as i32
     }
 
     /// Serializes the uniform struct into little-endian bytes conforming to WGSL std140 layout
@@ -548,7 +675,7 @@ impl GpuVideoResources {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -759,6 +886,7 @@ impl GpuVideoResources {
         frame: &VideoFramePlanar,
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
+        rotation_degrees: i32,
     ) {
         if frame.width == 0 || frame.height == 0 {
             return;
@@ -891,11 +1019,12 @@ impl GpuVideoResources {
             }
         }
 
-        let uniforms = VideoShaderUniforms::from_frame(
+        let uniforms = VideoShaderUniforms::from_frame_with_rotation(
             frame,
             adjustments,
             tonemap,
             self.target_is_srgb,
+            rotation_degrees,
         );
         queue.write_buffer(&self.uniform_buffer, 0, &uniforms.to_bytes());
     }
@@ -923,6 +1052,8 @@ pub struct GpuVideoCallback {
     pub adjustments: VideoColorAdjustments,
     /// HDR-to-SDR tone-mapping operator.
     pub tonemap: ToneMapOperator,
+    /// Clockwise rotation in degrees (`0`, `90`, `180`, or `270`).
+    pub rotation_degrees: i32,
 }
 
 impl egui_wgpu::CallbackTrait for GpuVideoCallback {
@@ -935,7 +1066,14 @@ impl egui_wgpu::CallbackTrait for GpuVideoCallback {
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         if let Some(res) = callback_resources.get_mut::<GpuVideoResources>() {
-            res.upload_frame(device, queue, &self.frame, &self.adjustments, self.tonemap);
+            res.upload_frame(
+                device,
+                queue,
+                &self.frame,
+                &self.adjustments,
+                self.tonemap,
+                self.rotation_degrees,
+            );
         }
         Vec::new()
     }
@@ -954,12 +1092,25 @@ impl egui_wgpu::CallbackTrait for GpuVideoCallback {
     }
 }
 
-/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] targeting `video_rect`.
+/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] targeting `video_rect`
+/// with `0°` rotation.
 pub fn create_gpu_video_paint_callback(
     video_rect: Rect,
     frame: Arc<VideoFramePlanar>,
     adjustments: VideoColorAdjustments,
     tonemap: ToneMapOperator,
+) -> PaintCallback {
+    create_gpu_video_paint_callback_with_rotation(video_rect, frame, adjustments, tonemap, 0)
+}
+
+/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] targeting `video_rect`
+/// with clockwise rotation (`0°`, `90°`, `180°`, or `270°`).
+pub fn create_gpu_video_paint_callback_with_rotation(
+    video_rect: Rect,
+    frame: Arc<VideoFramePlanar>,
+    adjustments: VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+    rotation_degrees: i32,
 ) -> PaintCallback {
     egui_wgpu::Callback::new_paint_callback(
         video_rect,
@@ -967,6 +1118,7 @@ pub fn create_gpu_video_paint_callback(
             frame,
             adjustments,
             tonemap,
+            rotation_degrees: normalize_rotation_degrees(rotation_degrees),
         },
     )
 }
@@ -1260,12 +1412,53 @@ pub fn convert_planar_frame_cpu(
     out
 }
 
+/// Cache key identifying the exact planar frame, colorimetry, tone-mapper, and
+/// picture adjustments baked into [`GpuVideoPresenter`]'s CPU fallback texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallbackCacheKey {
+    pts_ms: u64,
+    generation: u64,
+    width: u32,
+    height: u32,
+    format: PlanarPixelFormat,
+    colorimetry: VideoColorimetry,
+    tonemap: ToneMapOperator,
+    adjustments_enabled: bool,
+    brightness_bits: u32,
+    contrast_bits: u32,
+    saturation_bits: u32,
+    gamma_bits: u32,
+}
+
+impl FallbackCacheKey {
+    fn new(
+        frame: &VideoFramePlanar,
+        adjustments: &VideoColorAdjustments,
+        tonemap: ToneMapOperator,
+    ) -> Self {
+        Self {
+            pts_ms: frame.pts_ms,
+            generation: frame.generation,
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+            colorimetry: frame.colorimetry,
+            tonemap,
+            adjustments_enabled: adjustments.enabled,
+            brightness_bits: adjustments.brightness.to_bits(),
+            contrast_bits: adjustments.contrast.to_bits(),
+            saturation_bits: adjustments.saturation.to_bits(),
+            gamma_bits: adjustments.gamma.to_bits(),
+        }
+    }
+}
+
 /// Presenter managing GPU `wgpu` custom paint callbacks with automatic CPU RGBA fallback.
 pub struct GpuVideoPresenter {
     wgpu_available: bool,
     fallback_texture: Option<TextureHandle>,
     fallback_packed_rgba: Vec<u8>,
-    last_fallback_key: Option<(u64, u64, u32, u32)>,
+    last_fallback_key: Option<FallbackCacheKey>,
     tonemap: ToneMapOperator,
 }
 
@@ -1325,8 +1518,64 @@ impl GpuVideoPresenter {
         self.fallback_texture.is_some()
     }
 
-    /// Paints `frame` into `video_rect` clipped by `clip_rect`, automatically selecting the
-    /// `wgpu` custom shader callback when available or the CPU RGBA `egui::TextureHandle` fallback.
+    /// Converts and uploads `frame` to the CPU fallback `egui::TextureHandle` when cached state is stale.
+    ///
+    /// Used automatically by [`Self::paint_planar_rotated`] when `wgpu` is unavailable, and can also be
+    /// invoked eagerly on planar frame upload in headless/software environments.
+    pub fn prepare_fallback_texture(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &VideoFramePlanar,
+        adjustments: VideoColorAdjustments,
+    ) {
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        let key = FallbackCacheKey::new(frame, &adjustments, self.tonemap);
+        if self.last_fallback_key == Some(key) && self.fallback_texture.is_some() {
+            return;
+        }
+
+        let rgba = convert_planar_frame_cpu(frame, &adjustments, self.tonemap);
+        let w = rgba.width as usize;
+        let h = rgba.height as usize;
+        let total = w * h * 4;
+        self.fallback_packed_rgba.clear();
+        self.fallback_packed_rgba.reserve(total);
+        if rgba.stride == w * 4 {
+            self.fallback_packed_rgba
+                .extend_from_slice(&rgba.data[..total]);
+        } else {
+            for y in 0..h {
+                let start = y * rgba.stride;
+                self.fallback_packed_rgba
+                    .extend_from_slice(&rgba.data[start..start + w * 4]);
+            }
+        }
+        let img = ColorImage::from_rgba_unmultiplied([w, h], &self.fallback_packed_rgba);
+        if let Some(ref mut tex) = self.fallback_texture {
+            if tex.size() == [w, h] {
+                tex.set(img, TextureOptions::LINEAR);
+            } else {
+                *tex = ctx.load_texture(
+                    "syncverse_video_cpu_fallback",
+                    img,
+                    TextureOptions::LINEAR,
+                );
+            }
+        } else {
+            self.fallback_texture = Some(ctx.load_texture(
+                "syncverse_video_cpu_fallback",
+                img,
+                TextureOptions::LINEAR,
+            ));
+        }
+        self.last_fallback_key = Some(key);
+    }
+
+    /// Paints `frame` into `video_rect` clipped by `clip_rect` with `0°` rotation, automatically
+    /// selecting the `wgpu` custom shader callback when available or the CPU RGBA `egui::TextureHandle`
+    /// fallback.
     pub fn paint_planar(
         &mut self,
         ui: &mut Ui,
@@ -1335,62 +1584,40 @@ impl GpuVideoPresenter {
         frame: &Arc<VideoFramePlanar>,
         adjustments: VideoColorAdjustments,
     ) {
+        self.paint_planar_rotated(ui, clip_rect, video_rect, frame, adjustments, 0);
+    }
+
+    /// Paints `frame` into `video_rect` clipped by `clip_rect` with clockwise rotation
+    /// (`0°`, `90°`, `180°`, or `270°`), automatically selecting the `wgpu` custom shader callback
+    /// when available or the CPU RGBA `egui::TextureHandle` fallback.
+    pub fn paint_planar_rotated(
+        &mut self,
+        ui: &mut Ui,
+        clip_rect: Rect,
+        video_rect: Rect,
+        frame: &Arc<VideoFramePlanar>,
+        adjustments: VideoColorAdjustments,
+        rotation_degrees: i32,
+    ) {
         if frame.width == 0 || frame.height == 0 {
             return;
         }
 
+        let rot = normalize_rotation_degrees(rotation_degrees);
         let painter = ui.painter().with_clip_rect(clip_rect);
         if self.wgpu_available {
-            let cb = create_gpu_video_paint_callback(
+            let cb = create_gpu_video_paint_callback_with_rotation(
                 video_rect,
                 Arc::clone(frame),
                 adjustments,
                 self.tonemap,
+                rot,
             );
             painter.add(cb);
         } else {
-            let key = (frame.pts_ms, frame.generation, frame.width, frame.height);
-            if self.last_fallback_key != Some(key) || self.fallback_texture.is_none() {
-                let rgba = convert_planar_frame_cpu(frame, &adjustments, self.tonemap);
-                let w = rgba.width as usize;
-                let h = rgba.height as usize;
-                let total = w * h * 4;
-                self.fallback_packed_rgba.clear();
-                self.fallback_packed_rgba.reserve(total);
-                if rgba.stride == w * 4 {
-                    self.fallback_packed_rgba
-                        .extend_from_slice(&rgba.data[..total]);
-                } else {
-                    for y in 0..h {
-                        let start = y * rgba.stride;
-                        self.fallback_packed_rgba
-                            .extend_from_slice(&rgba.data[start..start + w * 4]);
-                    }
-                }
-                let img = ColorImage::from_rgba_unmultiplied([w, h], &self.fallback_packed_rgba);
-                if let Some(ref mut tex) = self.fallback_texture {
-                    if tex.size() == [w, h] {
-                        tex.set(img, TextureOptions::LINEAR);
-                    } else {
-                        *tex = ui.ctx().load_texture(
-                            "syncverse_video_cpu_fallback",
-                            img,
-                            TextureOptions::LINEAR,
-                        );
-                    }
-                } else {
-                    self.fallback_texture = Some(ui.ctx().load_texture(
-                        "syncverse_video_cpu_fallback",
-                        img,
-                        TextureOptions::LINEAR,
-                    ));
-                }
-                self.last_fallback_key = Some(key);
-            }
-
+            self.prepare_fallback_texture(ui.ctx(), frame, adjustments);
             if let Some(ref tex) = self.fallback_texture {
-                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                painter.image(tex.id(), video_rect, uv, Color32::WHITE);
+                paint_rotated_texture(&painter, tex.id(), video_rect, rot);
             }
         }
     }
@@ -1626,5 +1853,218 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(presenter.has_fallback_texture());
+    }
+
+    #[test]
+    fn test_rotation_normalization_and_uv_transforms() {
+        assert_eq!(normalize_rotation_degrees(0), 0);
+        assert_eq!(normalize_rotation_degrees(90), 90);
+        assert_eq!(normalize_rotation_degrees(180), 180);
+        assert_eq!(normalize_rotation_degrees(270), 270);
+        assert_eq!(normalize_rotation_degrees(360), 0);
+        assert_eq!(normalize_rotation_degrees(450), 90);
+        assert_eq!(normalize_rotation_degrees(-90), 270);
+        assert_eq!(normalize_rotation_degrees(-180), 180);
+        assert_eq!(normalize_rotation_degrees(-270), 90);
+        assert_eq!(normalize_rotation_degrees(-360), 0);
+        assert_eq!(normalize_rotation_degrees(44), 0);
+        assert_eq!(normalize_rotation_degrees(45), 90);
+        assert_eq!(normalize_rotation_degrees(315), 0);
+        let min_norm = normalize_rotation_degrees(i32::MIN);
+        assert!(matches!(min_norm, 0 | 90 | 180 | 270));
+
+        // 0° identity: [TL, TR, BR, BL]
+        assert_eq!(
+            rotated_quad_uvs(0),
+            [
+                egui::pos2(0.0, 0.0),
+                egui::pos2(1.0, 0.0),
+                egui::pos2(1.0, 1.0),
+                egui::pos2(0.0, 1.0),
+            ]
+        );
+        // 90° CW: TL samples src BL (0,1), TR samples src TL (0,0), BR samples src TR (1,0), BL samples src BR (1,1)
+        assert_eq!(
+            rotated_quad_uvs(90),
+            [
+                egui::pos2(0.0, 1.0),
+                egui::pos2(0.0, 0.0),
+                egui::pos2(1.0, 0.0),
+                egui::pos2(1.0, 1.0),
+            ]
+        );
+        // 180°: TL->(1,1), TR->(0,1), BR->(0,0), BL->(1,0)
+        assert_eq!(
+            rotated_quad_uvs(180),
+            [
+                egui::pos2(1.0, 1.0),
+                egui::pos2(0.0, 1.0),
+                egui::pos2(0.0, 0.0),
+                egui::pos2(1.0, 0.0),
+            ]
+        );
+        // 270° CW: TL->(1,0), TR->(1,1), BR->(0,1), BL->(0,0)
+        assert_eq!(
+            rotated_quad_uvs(270),
+            [
+                egui::pos2(1.0, 0.0),
+                egui::pos2(1.0, 1.0),
+                egui::pos2(0.0, 1.0),
+                egui::pos2(0.0, 0.0),
+            ]
+        );
+
+        // Verify C4 cyclic group property: applying 90° four times returns exact identity
+        let mut p = (0.25_f32, 0.75_f32);
+        for _ in 0..4 {
+            p = rotate_uv_coords(p.0, p.1, 90);
+        }
+        assert!((p.0 - 0.25).abs() < 1e-6);
+        assert!((p.1 - 0.75).abs() < 1e-6);
+
+        // Verify WGSL shader contains UV rotation entrypoint & uniform extraction
+        assert!(GPU_VIDEO_WGSL.contains("fn rotate_uv("));
+        assert!(GPU_VIDEO_WGSL.contains("rotation_quadrants"));
+    }
+
+    #[test]
+    fn test_uniforms_rotation_and_color_adjustments_packing() {
+        let colorimetry = VideoColorimetry {
+            color_space: VideoColorSpace::Bt709,
+            color_range: VideoColorRange::Full,
+            transfer: VideoTransferFunction::Sdr,
+            primaries: VideoColorPrimaries::Bt709,
+            bit_depth: 8,
+        };
+        let frame = VideoFramePlanar::new(1280, 720, 42, 1, PlanarPixelFormat::Nv12, colorimetry);
+        let adj = VideoColorAdjustments {
+            enabled: true,
+            brightness: -0.2,
+            contrast: 1.4,
+            saturation: 0.75,
+            gamma: 1.25,
+        };
+
+        for (input_deg, expected_deg) in [(0, 0), (90, 90), (180, 180), (270, 270), (-90, 270)] {
+            let u = VideoShaderUniforms::from_frame_with_rotation(
+                &frame,
+                &adj,
+                ToneMapOperator::None,
+                true,
+                input_deg,
+            );
+            assert_eq!(std::mem::size_of_val(&u), 80);
+            assert_eq!(u.color_params[0], SHADER_PIXEL_FORMAT_NV12);
+            assert_eq!(u.color_params[2] & 0xFF, SHADER_RANGE_FULL);
+            assert_eq!(u.rotation_degrees(), expected_deg);
+            assert!((u.adjustments[0] - (-0.2)).abs() < 1e-5);
+            assert!((u.adjustments[1] - 1.4).abs() < 1e-5);
+            assert!((u.adjustments[2] - 0.75).abs() < 1e-5);
+            assert!((u.adjustments[3] - 0.8).abs() < 1e-5);
+            assert_eq!(u.tonemap_params[3], 1.0);
+        }
+
+        // Disabled adjustments pack neutral identity values
+        let disabled = VideoColorAdjustments {
+            enabled: false,
+            brightness: 0.9,
+            contrast: 0.1,
+            saturation: 2.5,
+            gamma: 0.5,
+        };
+        let u_neutral = VideoShaderUniforms::from_frame_with_rotation(
+            &frame,
+            &disabled,
+            ToneMapOperator::Hable,
+            false,
+            90,
+        );
+        assert_eq!(u_neutral.adjustments, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(u_neutral.rotation_degrees(), 90);
+    }
+
+    #[test]
+    fn test_paint_planar_rotated_fallback_mesh_uvs_and_wgpu_callback_path() {
+        let mut frame = VideoFramePlanar::new(
+            4,
+            4,
+            100,
+            1,
+            PlanarPixelFormat::Yuv420p8,
+            sdr_bt709_colorimetry(),
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                frame.y_plane[y * frame.stride_y + x] = 128;
+            }
+        }
+        let arc_frame = Arc::new(frame);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+
+        // 1. CPU fallback path with 90°/180°/270° emits Mesh with rotated UVs
+        let mut presenter = GpuVideoPresenter::new(false);
+        for rot in [90, 180, 270] {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                presenter.paint_planar_rotated(
+                    ui,
+                    rect,
+                    rect,
+                    &arc_frame,
+                    VideoColorAdjustments::default(),
+                    rot,
+                );
+            });
+            let expected_uvs = rotated_quad_uvs(rot);
+            let found_mesh = out.shapes.iter().any(|cs| {
+                if let egui::epaint::Shape::Mesh(ref mesh) = cs.shape {
+                    mesh.vertices.len() == 4
+                        && mesh
+                            .vertices
+                            .iter()
+                            .zip(expected_uvs.iter())
+                            .all(|(v, &eu)| (v.uv - eu).length() < 1e-5)
+                } else {
+                    false
+                }
+            });
+            assert!(found_mesh, "Expected rotated Mesh UVs for {rot}°");
+        }
+        assert!(presenter.has_fallback_texture());
+
+        // 2. Changing color adjustments invalidates CPU fallback cache and re-converts
+        let prev_key = presenter.last_fallback_key;
+        let bright = VideoColorAdjustments {
+            enabled: true,
+            brightness: 0.35,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+        };
+        presenter.prepare_fallback_texture(&ctx, &arc_frame, bright);
+        assert_ne!(presenter.last_fallback_key, prev_key);
+
+        // 3. wgpu path emits PaintCallback and performs zero CPU fallback conversion
+        let mut gpu_presenter = GpuVideoPresenter::new(true);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let out_gpu = ctx.run_ui(raw, |ui| {
+            gpu_presenter.paint_planar_rotated(ui, rect, rect, &arc_frame, bright, 90);
+        });
+        assert!(
+            !gpu_presenter.has_fallback_texture(),
+            "wgpu path must not run CPU fallback conversion"
+        );
+        let has_callback = out_gpu
+            .shapes
+            .iter()
+            .any(|cs| matches!(cs.shape, egui::epaint::Shape::Callback(_)));
+        assert!(has_callback, "wgpu path must emit a PaintCallback");
     }
 }
