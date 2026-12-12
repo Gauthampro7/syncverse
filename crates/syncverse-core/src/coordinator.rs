@@ -235,6 +235,7 @@ impl PlayerCoordinator {
             | PlayerCommand::SetAudioEqualizer(_)
             | PlayerCommand::SetAudioCompressor { .. }
             | PlayerCommand::SetAudioStereoPan(_)
+            | PlayerCommand::SetNightMode(_)
             | PlayerCommand::DetectPublicAddress
             | PlayerCommand::PunchPeer(_)
             | PlayerCommand::ResumeAccept

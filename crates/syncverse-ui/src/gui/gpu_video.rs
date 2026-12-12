@@ -2009,7 +2009,7 @@ mod tests {
                 screen_rect: Some(rect),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 presenter.paint_planar_rotated(
                     ui,
                     rect,
@@ -2019,6 +2019,7 @@ mod tests {
                     rot,
                 );
             });
+            out.textures_delta.clear();
             let expected_uvs = rotated_quad_uvs(rot);
             let found_mesh = out.shapes.iter().any(|cs| {
                 if let egui::epaint::Shape::Mesh(ref mesh) = cs.shape {
@@ -2054,9 +2055,10 @@ mod tests {
             screen_rect: Some(rect),
             ..Default::default()
         };
-        let out_gpu = ctx.run_ui(raw, |ui| {
+        let mut out_gpu = ctx.run_ui(raw, |ui| {
             gpu_presenter.paint_planar_rotated(ui, rect, rect, &arc_frame, bright, 90);
         });
+        out_gpu.textures_delta.clear();
         assert!(
             !gpu_presenter.has_fallback_texture(),
             "wgpu path must not run CPU fallback conversion"

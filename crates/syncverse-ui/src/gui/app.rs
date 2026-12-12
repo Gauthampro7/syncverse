@@ -155,6 +155,12 @@ pub struct SyncverseApp {
     last_snapshot_local_ready: bool,
     last_snapshot_force_play: bool,
     app_start_instant: Instant,
+    thumbnail_worker: Option<syncverse_codecs::thumbnail::ThumbnailWorker>,
+    thumbnail_texture: Option<egui::TextureHandle>,
+    last_uploaded_thumbnail_pts_ms: Option<u64>,
+    last_requested_thumbnail_bucket: Option<u64>,
+    bookmarks: Vec<syncverse_chat::BookmarkEntry>,
+    ipc_server: Option<crate::gui::SingleInstanceServer>,
 }
 
 /// Backwards-compatible type alias for [`SyncverseApp`].
@@ -243,6 +249,12 @@ impl Default for SyncverseApp {
             last_snapshot_local_ready: false,
             last_snapshot_force_play: false,
             app_start_instant: Instant::now(),
+            thumbnail_worker: None,
+            thumbnail_texture: None,
+            last_uploaded_thumbnail_pts_ms: None,
+            last_requested_thumbnail_bucket: None,
+            bookmarks: Vec::new(),
+            ipc_server: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -444,6 +456,12 @@ impl SyncverseApp {
             last_snapshot_local_ready: false,
             last_snapshot_force_play: false,
             app_start_instant: Instant::now(),
+            thumbnail_worker: None,
+            thumbnail_texture: None,
+            last_uploaded_thumbnail_pts_ms: None,
+            last_requested_thumbnail_bucket: None,
+            bookmarks: Vec::new(),
+            ipc_server: crate::gui::SingleInstanceServer::bind().ok(),
         };
         app.controls_state
             .subtitle_dialog
@@ -548,6 +566,12 @@ impl SyncverseApp {
             last_snapshot_local_ready: false,
             last_snapshot_force_play: false,
             app_start_instant: Instant::now(),
+            thumbnail_worker: None,
+            thumbnail_texture: None,
+            last_uploaded_thumbnail_pts_ms: None,
+            last_requested_thumbnail_bucket: None,
+            bookmarks: Vec::new(),
+            ipc_server: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -634,6 +658,114 @@ impl SyncverseApp {
     /// Returns the active unpause blocked banner if displayed.
     pub fn unpause_blocked_banner(&self) -> Option<&UnpauseBlockedBanner> {
         self.unpause_blocked_banner.as_ref()
+    }
+
+    /// Replaces the active seekbar thumbnail worker (primarily for integration tests).
+    pub fn set_thumbnail_worker(
+        &mut self,
+        worker: Option<syncverse_codecs::thumbnail::ThumbnailWorker>,
+    ) {
+        self.thumbnail_worker = worker;
+        self.thumbnail_texture = None;
+        self.last_uploaded_thumbnail_pts_ms = None;
+        self.last_requested_thumbnail_bucket = None;
+        self.controls_state.hover_thumbnail = None;
+        self.controls_state.hover_thumbnail_pts_ms = None;
+    }
+
+    /// Replaces the single-instance Unix socket IPC server (primarily for integration tests).
+    pub fn set_ipc_server(&mut self, server: Option<crate::gui::SingleInstanceServer>) {
+        self.ipc_server = server;
+    }
+
+    /// Drops the active thumbnail worker and clears any uploaded hover preview thumbnail state.
+    pub fn clear_thumbnail_preview(&mut self) {
+        self.thumbnail_worker = None;
+        self.thumbnail_texture = None;
+        self.last_uploaded_thumbnail_pts_ms = None;
+        self.last_requested_thumbnail_bucket = None;
+        self.controls_state.hover_thumbnail = None;
+        self.controls_state.hover_thumbnail_pts_ms = None;
+    }
+
+    /// Non-blockingly requests and polls seekbar preview thumbnails from [`Self::thumbnail_worker`],
+    /// uploading completed [`syncverse_codecs::thumbnail::ThumbnailFrame`]s into the reusable
+    /// `egui::TextureHandle` and updating [`ControlsBarState::hover_thumbnail`].
+    fn poll_seekbar_thumbnail(&mut self, ctx: &Context) {
+        let Some(pts_ms) = self.controls_state.hovered_seek_pts_ms else {
+            self.last_requested_thumbnail_bucket = None;
+            self.controls_state.hover_thumbnail = None;
+            self.controls_state.hover_thumbnail_pts_ms = None;
+            return;
+        };
+
+        let Some(ref worker) = self.thumbnail_worker else {
+            self.controls_state.hover_thumbnail = None;
+            self.controls_state.hover_thumbnail_pts_ms = None;
+            return;
+        };
+
+        let bucket = pts_ms / worker.bucket_ms().max(1);
+        if let Some(frame) = worker.get(pts_ms) {
+            self.last_requested_thumbnail_bucket = None;
+            let expected_len = (frame.width as usize)
+                .saturating_mul(frame.height as usize)
+                .saturating_mul(4);
+            if frame.width > 0 && frame.height > 0 && frame.rgba.len() == expected_len {
+                let needs_upload = self.thumbnail_texture.is_none()
+                    || self.last_uploaded_thumbnail_pts_ms != Some(frame.pts_ms);
+                if needs_upload {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    match self.thumbnail_texture.as_mut() {
+                        Some(existing) => {
+                            existing.set(color_image, egui::TextureOptions::LINEAR);
+                        }
+                        None => {
+                            self.thumbnail_texture = Some(ctx.load_texture(
+                                "syncverse_seekbar_thumbnail",
+                                color_image,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                    self.last_uploaded_thumbnail_pts_ms = Some(frame.pts_ms);
+                }
+                if let Some(ref tex) = self.thumbnail_texture {
+                    self.controls_state.hover_thumbnail = Some((
+                        tex.id(),
+                        egui::Vec2::new(frame.width as f32, frame.height as f32),
+                    ));
+                    self.controls_state.hover_thumbnail_pts_ms = Some(frame.pts_ms);
+                }
+            }
+        } else {
+            if self.last_requested_thumbnail_bucket != Some(bucket) {
+                worker.request(pts_ms);
+                self.last_requested_thumbnail_bucket = Some(bucket);
+            }
+            // Repaint shortly so the UI picks up the thumbnail as soon as the worker finishes.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+    }
+
+    /// Opens and/or enqueues media file paths forwarded from a secondary Syncverse invocation
+    /// via [`crate::gui::SingleInstanceServer`].
+    fn handle_ipc_incoming_paths(&mut self, paths: Vec<PathBuf>, now: Instant) {
+        if let Some((first, rest)) = paths.split_first() {
+            for p in &paths {
+                self.playlist_manager.add_file(p.clone());
+            }
+            self.load_file(first.clone());
+            if !rest.is_empty() {
+                self.osd_overlay.show_notification(
+                    format!("Queued {} file(s) from external launch", paths.len()),
+                    now,
+                );
+            }
+        }
     }
 
     /// Returns a reference to the active resume-playback banner, if any.
@@ -1272,6 +1404,11 @@ impl SyncverseApp {
     /// when a playback worker is connected; falls back to synchronous discovery for standalone callers.
     pub fn load_file(&mut self, path: PathBuf) {
         self.viewport.reset();
+        self.clear_thumbnail_preview();
+        self.thumbnail_worker = Some(syncverse_codecs::thumbnail::ThumbnailWorker::spawn(
+            &path,
+            syncverse_codecs::thumbnail::ThumbnailConfig::default(),
+        ));
         self.resume_banner = None;
         self.recent_files.add_file(&path);
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
@@ -1677,6 +1814,13 @@ impl SyncverseApp {
                     self.controls_state.audio_dialog.set_tracks(tracks);
                 }
                 UiEvent::VideoMetadataDiscovered(meta) => {
+                    if let Some((sar_num, sar_den)) = meta.sample_aspect_ratio {
+                        self.viewport.set_sample_aspect_ratio(sar_num, sar_den);
+                    } else {
+                        self.viewport.set_sample_aspect_ratio(1, 1);
+                    }
+                    self.viewport
+                        .set_rotation_degrees(meta.rotation_degrees.unwrap_or(0));
                     if let Some(ref codec) = meta.codec {
                         let lower = codec.to_ascii_lowercase();
                         if lower.contains("va-api") || lower.contains("vaapi") {
@@ -1760,6 +1904,17 @@ impl SyncverseApp {
                 }
                 UiEvent::ChaptersDiscovered(chapters) => {
                     self.controls_state.chapters = chapters;
+                }
+                UiEvent::BookmarksUpdated(bookmarks) => {
+                    self.bookmarks = bookmarks;
+                }
+                UiEvent::WatchPartyTelemetryUpdated {
+                    barrier_countdown,
+                    buffering_peers,
+                } => {
+                    self.sidebar_state.barrier_countdown = barrier_countdown;
+                    self.sidebar_state.buffering_peers = buffering_peers;
+                    self.controls_state.barrier_pending = barrier_countdown.is_some();
                 }
                 UiEvent::PlaybackEofReached => {
                     if self.ab_repeat.is_active() {
@@ -1904,8 +2059,21 @@ impl SyncverseApp {
             }
         }
 
+        // 0b. Poll single-instance Unix socket IPC for paths forwarded by secondary invocations
+        if let Some(incoming) = self
+            .ipc_server
+            .as_ref()
+            .map(|srv| srv.poll_incoming_paths())
+            .filter(|paths| !paths.is_empty())
+        {
+            self.handle_ipc_incoming_paths(incoming, now);
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+
         // 1. Check window close request
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.clear_thumbnail_preview();
             let _ = self.command_tx.send(PlayerCommand::Stop);
         }
 
@@ -2064,6 +2232,7 @@ impl SyncverseApp {
 
         // Ctrl+Q cleanly stops playback and closes application
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+            self.clear_thumbnail_preview();
             let _ = self.command_tx.send(PlayerCommand::Stop);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -2297,6 +2466,7 @@ impl SyncverseApp {
                 self.toggle_mute_optimistic(now);
             }
             if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S)) {
+                self.clear_thumbnail_preview();
                 let _ = self.command_tx.send(PlayerCommand::Stop);
                 self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
                 self.osd_overlay.show_notification("Stopped".to_string(), now);
@@ -3015,6 +3185,7 @@ impl SyncverseApp {
                             self.controls_state.chapters.clear();
                             self.controls_state.pending_seek_ms = None;
                             self.controls_state.drag_pts_ms = None;
+                            self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                         }
 
@@ -3038,6 +3209,7 @@ impl SyncverseApp {
                         }
                         if ui.button("Stop (S)").clicked() {
                             ui.close();
+                            self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                             self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
                         }
@@ -3595,6 +3767,11 @@ impl SyncverseApp {
 
         // 10. Watch-Party Sidebar (Registered BEFORE Bottom Controls Bar so right panel spans
         // full height and bottom controls bar terminates cleanly at the sidebar's left edge)
+        self.sidebar_state.media_mismatch_warning = if snapshot.has_media_mismatch() {
+            Some("Media file or duration mismatch detected with room peers.".to_string())
+        } else {
+            None
+        };
         if !self.controls_state.is_fullscreen || self.controls_state.is_visible(now) {
             self.sidebar_state.suppress_floating_handle =
                 self.is_any_modal_open() || (self.controls_state.is_fullscreen && !self.controls_state.is_visible(now));
@@ -3625,6 +3802,7 @@ impl SyncverseApp {
         self.controls_state.playlist_len = self.playlist_manager.items.len();
         let dur_ms_for_markers = snapshot.media_duration_pts / 1_000_000;
         self.controls_state.timeline_markers.clear();
+        self.controls_state.bookmark_markers.clear();
         if dur_ms_for_markers > 0 {
             for rec in &self.chat_records {
                 if (rec.flags & 0x01) != 0 || rec.media_timestamp_ms == u64::MAX {
@@ -3637,10 +3815,24 @@ impl SyncverseApp {
                     self.controls_state.timeline_markers.push(frac);
                 }
             }
+            for bm in &self.bookmarks {
+                if bm.media_timestamp_ms <= dur_ms_for_markers {
+                    let frac = (bm.media_timestamp_ms as f64 / dur_ms_for_markers as f64)
+                        .clamp(0.0, 1.0) as f32;
+                    let label = bm.label.clone().unwrap_or_else(|| {
+                        format!(
+                            "Bookmark {}",
+                            ControlsBarState::format_timestamp(bm.media_timestamp_ms)
+                        )
+                    });
+                    self.controls_state.bookmark_markers.push((frac, label));
+                }
+            }
         }
 
         // 9. Bottom Docked Playback Controls Bar
         if self.controls_state.is_visible(now) {
+            self.poll_seekbar_thumbnail(&ctx);
             egui::Panel::bottom("playback_controls_bar").show(ui, |ui| {
                 let actions = PlaybackControlsBar::show(ui, &snapshot, &mut self.controls_state, now);
                 for action in actions {
@@ -3655,6 +3847,7 @@ impl SyncverseApp {
                             self.trigger_transport_glyph(glyph_kind, now);
                         }
                         ControlsBarAction::Stop => {
+                            self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                             self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
                         }
@@ -3779,6 +3972,7 @@ impl SyncverseApp {
                     }
                 }
             });
+            self.poll_seekbar_thumbnail(&ctx);
         }
 
         // 11. Central Viewport (Consumes 100% of remaining space with perfect aspect ratio)
@@ -4012,6 +4206,7 @@ impl SyncverseApp {
                     self.osd_overlay.show_notification(toast.to_string(), now);
                 }
                 if request_ctx_stop {
+                    self.clear_thumbnail_preview();
                     let _ = self.command_tx.send(PlayerCommand::Stop);
                     self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
                     self.osd_overlay.show_notification("Stopped".to_string(), now);
@@ -4479,6 +4674,17 @@ impl SyncverseApp {
                 }
                 crate::gui::EffectsAction::AudioStereoPanChanged(pan) => {
                     let _ = self.command_tx.send(PlayerCommand::SetAudioStereoPan(pan));
+                }
+                crate::gui::EffectsAction::NightModeChanged(enabled) => {
+                    let _ = self.command_tx.send(PlayerCommand::SetNightMode(enabled));
+                    self.osd_overlay.show_notification(
+                        if enabled {
+                            "🌙 Night Mode: On (Dialogue Boost)".to_string()
+                        } else {
+                            "🌙 Night Mode: Off".to_string()
+                        },
+                        now,
+                    );
                 }
                 crate::gui::EffectsAction::VideoAdjustmentsChanged(adj) => {
                     self.viewport.set_video_adjustments(&ctx, adj);

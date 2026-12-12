@@ -1594,6 +1594,7 @@ impl SidebarState {
                     DispatchAction::ClearChat => {
                         self.pending_clear_chat = true;
                         self.chat_index = InvertedIndexFts::new();
+                        let _ = command_tx.send(PlayerCommand::ExecuteSlashCommand(text));
                     }
                     DispatchAction::ToggleLoop { enabled } => match enabled {
                         Some(true) => {

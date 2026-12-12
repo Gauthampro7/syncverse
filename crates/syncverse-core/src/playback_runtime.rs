@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -16,10 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
     commands::parse_vote_command, format_help, format_sync_status_report, format_timecode,
-    ActivePoll, ChatRecord, ChatStore, DispatchAction, ParsedSlashCommand, RoomAnnouncement,
-    SearchResult, SlashCommandParser, SyncDiagnostics,
+    ActivePoll, ChatDeduplicator, ChatRecord, ChatStore, DispatchAction, ParsedSlashCommand,
+    RoomAnnouncement, SearchResult, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
+use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::audio::{LinearResampler, WsolaTimeStretcher, WSOLA_MIN_SPEED};
 use syncverse_codecs::frame::RgbaFramePool;
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
@@ -180,8 +181,10 @@ pub enum AudioWorkerCommand {
     Reset,
     /// Update 10-band audio equalizer settings.
     SetEqualizer(syncverse_codecs::audio::AudioEqualizerConfig),
-    /// Update audio dynamic compressor (night mode) settings.
+    /// Update audio dynamic compressor (custom dynamics) settings.
     SetCompressor(Option<syncverse_codecs::audio::AudioDynamicsCompressor>),
+    /// Toggle Night Mode (Dialogue Boost + 4:1 DRC + true-peak ceiling limiter) DSP.
+    SetNightMode(bool),
     /// Update stereo balance panning [-1.0, 1.0].
     SetStereoPan(f32),
     /// Update output volume gain `[0.0, 2.0]`.
@@ -196,6 +199,41 @@ pub enum AudioWorkerCommand {
     Shutdown,
 }
 
+/// Formats a millisecond timestamp into a filesystem-safe clip segment label (e.g. `01m30s`).
+fn format_clip_filename_ts(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours:02}h{mins:02}m{secs:02}s")
+    } else {
+        format!("{mins:02}m{secs:02}s")
+    }
+}
+
+/// Builds the lossless clip export destination path `<stem>_clip_<start>-<end>.<ext>`
+/// placed in the same directory as `input_path`.
+pub(crate) fn build_clip_output_path(input_path: &Path, start_ms: u64, end_ms: u64) -> PathBuf {
+    let stem = input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("syncverse");
+    let ext = input_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .unwrap_or("mkv");
+    let start_label = format_clip_filename_ts(start_ms);
+    let end_label = format_clip_filename_ts(end_ms);
+    let filename = format!("{stem}_clip_{start_label}-{end_label}.{ext}");
+    match input_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
 /// Dispatches a single [`AudioWorkerCommand`] inside [`run_audio_sink_worker`].
 ///
 /// Returns `false` when [`AudioWorkerCommand::Shutdown`] is received.
@@ -208,6 +246,7 @@ fn handle_audio_worker_command(
     needs_fade_in: &mut bool,
     equalizer: &mut syncverse_codecs::audio::AudioEqualizer10Band,
     compressor: &mut Option<syncverse_codecs::audio::AudioDynamicsCompressor>,
+    night_mode: &mut NightModeProcessor,
     stereo_pan: &mut f32,
     volume: &mut f32,
     muted: &mut bool,
@@ -225,6 +264,7 @@ fn handle_audio_worker_command(
             if let Some(ref mut c) = compressor {
                 c.reset();
             }
+            night_mode.reset();
             resampler.reset();
             wsola.reset();
             // Smooth micro-fade-out of remaining front audio to eliminate DC offset clicks/pops
@@ -253,6 +293,9 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::SetCompressor(comp) => {
             *compressor = comp;
+        }
+        AudioWorkerCommand::SetNightMode(enabled) => {
+            night_mode.set_enabled(enabled);
         }
         AudioWorkerCommand::SetStereoPan(pan) => {
             *stereo_pan = pan;
@@ -318,6 +361,8 @@ fn run_audio_sink_worker(
     let mut needs_fade_in = false;
     let mut equalizer = syncverse_codecs::audio::AudioEqualizer10Band::default();
     let mut compressor: Option<syncverse_codecs::audio::AudioDynamicsCompressor> = None;
+    let mut night_mode = NightModeProcessor::new(48_000);
+    night_mode.set_enabled(false);
     let mut stereo_pan: f32 = 0.0;
     let mut volume: f32 = 1.0;
     let mut muted: bool = false;
@@ -339,6 +384,7 @@ fn run_audio_sink_worker(
                 &mut needs_fade_in,
                 &mut equalizer,
                 &mut compressor,
+                &mut night_mode,
                 &mut stereo_pan,
                 &mut volume,
                 &mut muted,
@@ -373,6 +419,7 @@ fn run_audio_sink_worker(
                     &mut needs_fade_in,
                     &mut equalizer,
                     &mut compressor,
+                    &mut night_mode,
                     &mut stereo_pan,
                     &mut volume,
                     &mut muted,
@@ -428,7 +475,7 @@ fn run_audio_sink_worker(
                 needs_fade_in = false;
             }
 
-            // Apply stereo panning, dynamic compression, and 10-band equalizer before resampling
+            // Apply stereo panning, dynamic compression, 10-band equalizer, and Night Mode DSP before resampling
             if stereo_pan.abs() > 0.01 {
                 syncverse_codecs::audio::AudioStereoPan::pan_interleaved(&mut samples, stereo_pan);
             }
@@ -437,6 +484,9 @@ fn run_audio_sink_worker(
             }
             if equalizer.is_active() {
                 equalizer.process_interleaved(&mut samples);
+            }
+            if night_mode.is_enabled() {
+                night_mode.process(&mut samples);
             }
 
             // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
@@ -730,6 +780,8 @@ impl PlaybackSession {
             bit_depth: vt.as_ref().and_then(|v| v.bit_depth).map(u32::from),
             pixel_format: vt.as_ref().and_then(|v| v.pixel_format.clone()),
             timescale: Some(info.timescale),
+            sample_aspect_ratio: vt.as_ref().and_then(|v| v.sample_aspect_ratio),
+            rotation_degrees: vt.as_ref().and_then(|v| v.rotation_deg),
         };
         let chapters = demuxer.chapters().to_vec();
 
@@ -1651,10 +1703,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
         }
         None => ChatStore::new_in_memory(),
     };
+    let mut chat_dedup = ChatDeduplicator::default();
     {
         let existing: Vec<ChatRecord> = chat_store.records().to_vec();
         // Rebuild active poll/vote state from persisted commands before surfacing history.
         for rec in &existing {
+            chat_dedup.accept(rec);
             let body = String::from_utf8_lossy(&rec.payload);
             let trimmed = body.trim();
             if trimmed.starts_with("/poll") || parse_vote_command(trimmed).is_some() {
@@ -1669,10 +1723,18 @@ pub fn run_playback_worker_with_hw_and_dirs(
         for rec in existing.into_iter().skip(start) {
             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
         }
+        let initial_bookmarks = chat_store.bookmarks();
+        if !initial_bookmarks.is_empty() {
+            let _ = event_tx.send(UiEvent::BookmarksUpdated(initial_bookmarks));
+        }
     }
 
     let mut session: Option<PlaybackSession> = None;
+    let mut current_file_path: Option<PathBuf> = None;
     let mut current_file_name: Option<String> = None;
+    let mut last_barrier_telemetry_sent = Instant::now();
+    let mut last_sent_barrier_active = false;
+    let mut last_sent_buffering_peers: Vec<String> = Vec::new();
     let mut current_file_size: u64 = 0;
     let mut current_media_hash: [u8; 32] = [0u8; 32];
     let mut current_file_key: Option<FileKey> = None;
@@ -1793,6 +1855,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 .unwrap_or("media")
                                 .to_string();
                             let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            current_file_path = Some(path.clone());
                             current_file_name = Some(filename.clone());
                             current_file_size = file_size;
                             current_media_hash = MediaFingerprint::compute(&path, dur_ms)
@@ -2631,6 +2694,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let rec = ChatRecord::new_text(wall_ms, media_ms, sender_id, sender_name, &text);
                     let wire_bytes = rec.to_network_bytes();
                     let _ = chat_store.append(&rec);
+                    chat_dedup.accept(&rec);
 
                     match &mut party_role {
                         WatchPartyRole::Host { server, .. } => {
@@ -2689,6 +2753,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 );
                                 let wire_bytes = rec.to_network_bytes();
                                 let _ = chat_store.append(&rec);
+                                chat_dedup.accept(&rec);
                                 match &mut party_role {
                                     WatchPartyRole::Host { server, .. } => {
                                         let _ = server.broadcast_chat_message(&wire_bytes);
@@ -2885,7 +2950,32 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                         }
                         Ok(ParsedSlashCommand::Clear) => {
-                            // UI clears local view on Clear command
+                            match chat_store.apply_clear_command(trimmed_cmd) {
+                                Ok(report) => {
+                                    let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                                        chat_store.bookmarks(),
+                                    ));
+                                    let msg = if report.retained_records > 0 {
+                                        format!(
+                                            "Cleared {} message(s); preserved {} bookmark(s)",
+                                            report.removed_records, report.retained_records
+                                        )
+                                    } else {
+                                        format!("Cleared {} message(s)", report.removed_records)
+                                    };
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg,
+                                        timestamp: now,
+                                    });
+                                }
+                                Err(err) => {
+                                    let err_msg = format!("❌ Clear failed: {}", err);
+                                    let rec = RoomAnnouncement::create_record(
+                                        wall_ms, media_ms, &err_msg,
+                                    );
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                            }
                         }
                         Ok(ParsedSlashCommand::Who) => {
                             let mut members_summary = Vec::new();
@@ -2957,9 +3047,181 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let rec = RoomAnnouncement::create_record(wall_ms, media_ms, &report);
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                         }
-                        Ok(parsed @ ParsedSlashCommand::Bookmark { .. })
-                        | Ok(parsed @ ParsedSlashCommand::Clip { .. })
-                        | Ok(parsed @ ParsedSlashCommand::Poll { .. }) => {
+                        Ok(parsed @ ParsedSlashCommand::Bookmark { .. }) => {
+                            let _ = chat_store
+                                .dispatcher_mut()
+                                .dispatch_parsed(&parsed, Some(media_ms));
+                            if let ParsedSlashCommand::Bookmark { label, pts_ms } = parsed {
+                                let sender_name = get_sender_name(&party_role);
+                                let sender_id = derive_sender_id(&sender_name);
+                                let rec = ChatRecord::new_bookmark(
+                                    wall_ms,
+                                    pts_ms,
+                                    sender_id,
+                                    sender_name,
+                                    label.as_deref(),
+                                );
+                                let wire_bytes = rec.to_network_bytes();
+                                let _ = chat_store.append(&rec);
+                                chat_dedup.accept(&rec);
+                                match &mut party_role {
+                                    WatchPartyRole::Host { server, .. } => {
+                                        let _ = server.broadcast_chat_message(&wire_bytes);
+                                    }
+                                    WatchPartyRole::Client { client, .. } => {
+                                        let _ = client
+                                            .send_chat_message_with_pts(&wire_bytes, pts_ms);
+                                    }
+                                    WatchPartyRole::None => {}
+                                }
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                let _ =
+                                    event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                                let osd_text = match label {
+                                    Some(ref lbl) if !lbl.is_empty() => format!(
+                                        "🔖 Bookmark @ {}: {}",
+                                        format_timecode(pts_ms),
+                                        lbl
+                                    ),
+                                    _ => format!("🔖 Bookmark saved @ {}", format_timecode(pts_ms)),
+                                };
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: osd_text,
+                                    timestamp: now,
+                                });
+                            }
+                        }
+                        Ok(parsed @ ParsedSlashCommand::Clip { .. }) => {
+                            let _ = chat_store
+                                .dispatcher_mut()
+                                .dispatch_parsed(&parsed, Some(media_ms));
+                            if let ParsedSlashCommand::Clip {
+                                start_pts_ms,
+                                end_pts_ms,
+                                label,
+                            } = parsed
+                            {
+                                let sender_name = get_sender_name(&party_role);
+                                let sender_id = derive_sender_id(&sender_name);
+                                let rec = ChatRecord::new_text(
+                                    wall_ms,
+                                    media_ms,
+                                    sender_id,
+                                    sender_name,
+                                    &text,
+                                );
+                                let wire_bytes = rec.to_network_bytes();
+                                let _ = chat_store.append(&rec);
+                                chat_dedup.accept(&rec);
+                                match &mut party_role {
+                                    WatchPartyRole::Host { server, .. } => {
+                                        let _ = server.broadcast_chat_message(&wire_bytes);
+                                    }
+                                    WatchPartyRole::Client { client, .. } => {
+                                        let _ = client
+                                            .send_chat_message_with_pts(&wire_bytes, media_ms);
+                                    }
+                                    WatchPartyRole::None => {}
+                                }
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+
+                                if let Some(input_path) = current_file_path.clone() {
+                                    let output_path = build_clip_output_path(
+                                        &input_path,
+                                        start_pts_ms,
+                                        end_pts_ms,
+                                    );
+                                    let clip_event_tx = event_tx.clone();
+                                    let clip_label = label.clone();
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: format!(
+                                            "✂️ Exporting clip ({} – {})...",
+                                            format_timecode(start_pts_ms),
+                                            format_timecode(end_pts_ms)
+                                        ),
+                                        timestamp: now,
+                                    });
+                                    let _ = thread::Builder::new()
+                                        .name("syncverse-clip-export".to_string())
+                                        .spawn(move || {
+                                            let done_wall_ms = SystemTime::now()
+                                                .duration_since(UNIX_EPOCH)
+                                                .map(|d| d.as_millis() as u64)
+                                                .unwrap_or(0);
+                                            let done_now = Instant::now();
+                                            match syncverse_codecs::clip_export::export_lossless_clip(
+                                                &input_path,
+                                                &output_path,
+                                                start_pts_ms,
+                                                end_pts_ms,
+                                            ) {
+                                                Ok(res) => {
+                                                    let out_name = res
+                                                        .output_path
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or("clip");
+                                                    let size_kb = (res.bytes_written / 1024).max(1);
+                                                    let tag = clip_label
+                                                        .as_deref()
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(|l| format!(" \"{l}\""))
+                                                        .unwrap_or_default();
+                                                    let msg = format!(
+                                                        "✂️ Clip{tag} exported: {out_name} ({:.1}s, {size_kb} KB)",
+                                                        res.actual_duration_ms as f64 / 1000.0
+                                                    );
+                                                    let _ = clip_event_tx.send(
+                                                        UiEvent::HudNotification {
+                                                            text: msg.clone(),
+                                                            timestamp: done_now,
+                                                        },
+                                                    );
+                                                    let _ = clip_event_tx.send(
+                                                        UiEvent::NewChatRecord(
+                                                            RoomAnnouncement::create_record(
+                                                                done_wall_ms,
+                                                                start_pts_ms,
+                                                                &msg,
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    let msg =
+                                                        format!("❌ Clip export failed: {err}");
+                                                    let _ = clip_event_tx.send(
+                                                        UiEvent::HudNotification {
+                                                            text: msg.clone(),
+                                                            timestamp: done_now,
+                                                        },
+                                                    );
+                                                    let _ = clip_event_tx.send(
+                                                        UiEvent::NewChatRecord(
+                                                            RoomAnnouncement::create_record(
+                                                                done_wall_ms,
+                                                                start_pts_ms,
+                                                                &msg,
+                                                            ),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                } else {
+                                    let msg =
+                                        "❌ Clip export failed: no media file loaded".to_string();
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.clone(),
+                                        timestamp: now,
+                                    });
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, &msg),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(parsed @ ParsedSlashCommand::Poll { .. }) => {
                             let dispatched = chat_store
                                 .dispatcher_mut()
                                 .dispatch_parsed(&parsed, Some(media_ms))
@@ -2975,6 +3237,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             );
                             let wire_bytes = rec.to_network_bytes();
                             let _ = chat_store.append(&rec);
+                            chat_dedup.accept(&rec);
                             match &mut party_role {
                                 WatchPartyRole::Host { server, .. } => {
                                     let _ = server.broadcast_chat_message(&wire_bytes);
@@ -3277,6 +3540,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     party_role = WatchPartyRole::None;
                     nat_keepalive = None;
                     nat_mux = None;
+                    if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
+                        last_sent_barrier_active = false;
+                        last_sent_buffering_peers.clear();
+                        let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                            barrier_countdown: None,
+                            buffering_peers: Vec::new(),
+                        });
+                    }
                     resume_tracker.set_in_party(false);
                     gate_blocked = false;
                     let local_name = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
@@ -3508,6 +3779,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 }
                 PlayerCommand::SetAudioStereoPan(pan) => {
                     let _ = audio_tx.send(AudioWorkerCommand::SetStereoPan(pan));
+                }
+                PlayerCommand::SetNightMode(enabled) => {
+                    let _ = audio_tx.send(AudioWorkerCommand::SetNightMode(enabled));
                 }
                 PlayerCommand::ResumeAccept => {
                     if let Some(target_ms) = pending_resume_pos_ms.take() {
@@ -4022,11 +4296,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     }
                 }
 
-                // Process pending chat messages
+                // Process pending chat messages (deduplicating UDP retransmits via ChatDeduplicator)
                 let chat_msgs = server.poll_chat_messages();
                 for msg in chat_msgs {
                     let rec = ChatRecord::from_chat_message(&msg);
-                    let _ = chat_store.append(&rec);
+                    if matches!(chat_store.append_deduplicated(&rec, &mut chat_dedup), Ok(None)) {
+                        continue;
+                    }
+                    let is_bookmark = rec.is_bookmark();
                     let body = String::from_utf8_lossy(&rec.payload);
                     let trimmed = body.trim();
                     let poll_tally = if trimmed.starts_with("/poll")
@@ -4058,6 +4335,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let tally_wall = rec.wall_timestamp_utc_ms;
                     let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                    if is_bookmark {
+                        let _ = event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                    }
                     if let Some(tally) = poll_tally {
                         let tally_rec =
                             RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
@@ -4186,6 +4466,31 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                     }
                     let _ = event_tx.send(UiEvent::RoomMembersUpdated(members));
+                }
+
+                // Surface live barrier countdown & peer buffering telemetry to SidebarState
+                let barrier_countdown = server
+                    .barrier_countdown(server.current_server_wall_ms())
+                    .map(|c| (c.eta_ms, c.ready_count, c.total_peers));
+                let buffering_peers: Vec<String> = server
+                    .buffering_peers()
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect();
+                let barrier_active = barrier_countdown.is_some();
+                let should_emit_telemetry = buffering_peers != last_sent_buffering_peers
+                    || barrier_active != last_sent_barrier_active
+                    || (barrier_active
+                        && now.duration_since(last_barrier_telemetry_sent)
+                            >= Duration::from_millis(100));
+                if should_emit_telemetry {
+                    last_barrier_telemetry_sent = now;
+                    last_sent_barrier_active = barrier_active;
+                    last_sent_buffering_peers = buffering_peers.clone();
+                    let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                        barrier_countdown,
+                        buffering_peers,
+                    });
                 }
             }
             WatchPartyRole::Client {
@@ -4355,6 +4660,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     party_role = WatchPartyRole::None;
                     nat_keepalive = None;
                     nat_mux = None;
+                    if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
+                        last_sent_barrier_active = false;
+                        last_sent_buffering_peers.clear();
+                        let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                            barrier_countdown: None,
+                            buffering_peers: Vec::new(),
+                        });
+                    }
                     resume_tracker.set_in_party(false);
                     gate_blocked = false;
                     let local_name = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
@@ -4376,11 +4689,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     continue;
                 }
 
-                // Process pending chat messages
+                // Process pending chat messages (deduplicating UDP retransmits via ChatDeduplicator)
                 let chat_msgs = client.poll_chat_messages();
                 for msg in chat_msgs {
                     let rec = ChatRecord::from_chat_message(&msg);
-                    let _ = chat_store.append(&rec);
+                    if matches!(chat_store.append_deduplicated(&rec, &mut chat_dedup), Ok(None)) {
+                        continue;
+                    }
+                    let is_bookmark = rec.is_bookmark();
                     let body = String::from_utf8_lossy(&rec.payload);
                     let trimmed = body.trim();
                     let poll_tally = if trimmed.starts_with("/poll")
@@ -4408,6 +4724,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let tally_wall = rec.wall_timestamp_utc_ms;
                     let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                    if is_bookmark {
+                        let _ = event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                    }
                     if let Some(tally) = poll_tally {
                         let tally_rec =
                             RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
@@ -4640,6 +4959,32 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                     }
                     let _ = event_tx.send(UiEvent::RoomMembersUpdated(members));
+                }
+
+                // Surface client-side barrier unpause countdown to SidebarState
+                let client_barrier = client.scheduled_unpause_local_ms().map(|target_ms| {
+                    let eta_ms = target_ms.saturating_sub(client.current_local_wall_ms());
+                    let total_peers = client.peer_statuses().len().saturating_add(1);
+                    let ready_count = client
+                        .peer_statuses()
+                        .values()
+                        .filter(|p| p.is_ready)
+                        .count()
+                        .saturating_add(usize::from(local_ready));
+                    (eta_ms, ready_count, total_peers)
+                });
+                let client_barrier_active = client_barrier.is_some();
+                if client_barrier_active != last_sent_barrier_active
+                    || (client_barrier_active
+                        && now.duration_since(last_barrier_telemetry_sent)
+                            >= Duration::from_millis(100))
+                {
+                    last_barrier_telemetry_sent = now;
+                    last_sent_barrier_active = client_barrier_active;
+                    let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                        barrier_countdown: client_barrier,
+                        buffering_peers: Vec::new(),
+                    });
                 }
             }
             WatchPartyRole::None => {}
@@ -5353,6 +5698,8 @@ mod tests {
         let mut needs_fade_in = false;
         let mut eq = syncverse_codecs::audio::AudioEqualizer10Band::default();
         let mut comp = None;
+        let mut night_mode = NightModeProcessor::new(48_000);
+        night_mode.set_enabled(false);
         let mut pan = 0.0f32;
         let mut vol = 1.0f32;
         let mut muted = false;
@@ -5370,6 +5717,7 @@ mod tests {
             &mut needs_fade_in,
             &mut eq,
             &mut comp,
+            &mut night_mode,
             &mut pan,
             &mut vol,
             &mut muted,
@@ -5391,6 +5739,7 @@ mod tests {
             &mut needs_fade_in,
             &mut eq,
             &mut comp,
+            &mut night_mode,
             &mut pan,
             &mut vol,
             &mut muted,
@@ -5403,6 +5752,26 @@ mod tests {
         assert!(!should_use_wsola(speed));
 
         assert!(handle_audio_worker_command(
+            AudioWorkerCommand::SetNightMode(true),
+            &mut sink,
+            &mut local_gen,
+            &mut pending,
+            &mut needs_fade_in,
+            &mut eq,
+            &mut comp,
+            &mut night_mode,
+            &mut pan,
+            &mut vol,
+            &mut muted,
+            &mut speed,
+            &mut delay_ms,
+            &resampler,
+            &mut wsola,
+            &clock,
+        ));
+        assert!(night_mode.is_enabled());
+
+        assert!(handle_audio_worker_command(
             AudioWorkerCommand::Reset,
             &mut sink,
             &mut local_gen,
@@ -5410,6 +5779,7 @@ mod tests {
             &mut needs_fade_in,
             &mut eq,
             &mut comp,
+            &mut night_mode,
             &mut pan,
             &mut vol,
             &mut muted,

@@ -1810,9 +1810,10 @@ mod tests {
                 screen_rect: Some(screen),
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 vp.show(ui);
             });
+            out.textures_delta.clear();
             let expected_uvs = crate::gui::gpu_video::rotated_quad_uvs(deg);
             let has_rotated_mesh = out.shapes.iter().any(|cs| {
                 if let egui::epaint::Shape::Mesh(ref mesh) = cs.shape {
@@ -1931,9 +1932,10 @@ mod tests {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let out_gpu = ctx.run_ui(raw_gpu, |ui| {
+        let mut out_gpu = ctx.run_ui(raw_gpu, |ui| {
             vp.show(ui);
         });
+        out_gpu.textures_delta.clear();
         assert!(
             out_gpu
                 .shapes
@@ -1954,6 +1956,7 @@ mod tests {
         assert!(ring.try_push(fresh).is_ok());
 
         vp.reset();
+        vp.set_wgpu_enabled(false);
         vp.update_playback_planar(&ctx, &ring, &clock, now);
         assert_eq!(vp.video_dimensions(), (12, 8));
         assert!(vp.has_fallback_texture());

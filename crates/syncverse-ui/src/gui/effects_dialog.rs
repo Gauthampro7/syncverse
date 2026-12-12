@@ -36,6 +36,8 @@ pub enum EffectsAction {
     },
     /// Audio stereo panning updated [-1.0, 1.0].
     AudioStereoPanChanged(f32),
+    /// Late-night dialogue boost + dynamic range control DSP preset toggled.
+    NightModeChanged(bool),
     /// Video picture color adjustments updated.
     VideoAdjustmentsChanged(VideoColorAdjustments),
 }
@@ -51,7 +53,9 @@ pub struct EffectsDialog {
     pub equalizer_config: AudioEqualizerConfig,
     /// Currently selected equalizer preset.
     pub selected_preset: EqualizerPreset,
-    /// Whether dynamic range compressor (night mode) is enabled.
+    /// Whether the dedicated Night Mode (Dialogue Boost + 4:1 DRC + ceiling limiter) DSP is enabled.
+    pub night_mode_enabled: bool,
+    /// Whether dynamic range compressor (custom dynamics) is enabled.
     pub compressor_enabled: bool,
     /// Compressor threshold in dBFS [-40.0, 0.0].
     pub compressor_threshold_db: f32,
@@ -80,6 +84,7 @@ impl Default for EffectsDialog {
             active_tab: EffectsTab::Audio,
             equalizer_config: AudioEqualizerConfig::flat(),
             selected_preset: EqualizerPreset::Flat,
+            night_mode_enabled: false,
             compressor_enabled: false,
             compressor_threshold_db: -16.0,
             compressor_ratio: 3.5,
@@ -111,12 +116,15 @@ impl EffectsDialog {
         self.is_open = false;
     }
 
-    /// Returns `true` if any audio effect (non-flat EQ, Night Mode compressor, or stereo pan) is active.
+    /// Returns `true` if any audio effect (non-flat EQ, Night Mode DSP, compressor, or stereo pan) is active.
     pub fn has_active_audio_effects(&self) -> bool {
         let eq_active = self.equalizer_config.enabled
             && (self.equalizer_config.pre_amp_db.abs() > 0.05
                 || self.equalizer_config.bands.iter().any(|g| g.abs() > 0.05));
-        eq_active || self.compressor_enabled || self.stereo_pan.abs() > 0.02
+        eq_active
+            || self.night_mode_enabled
+            || self.compressor_enabled
+            || self.stereo_pan.abs() > 0.02
     }
 
     /// Returns `true` if any audio or video effect is currently active and non-neutral.
@@ -311,7 +319,65 @@ impl EffectsDialog {
                         ui.add_space(8.0);
                         ui.separator();
 
-                        // 2. Dynamics Compressor (Night Mode) & Stereo Pan
+                        // 2. One-click Night Mode (Dialogue Boost + 4:1 DRC + True-Peak Limiter)
+                        egui::Frame::new()
+                            .fill(if self.night_mode_enabled {
+                                Color32::from_rgba_unmultiplied(99, 102, 241, 36)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 6)
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if self.night_mode_enabled {
+                                    Color32::from_rgb(129, 140, 248)
+                                } else {
+                                    Color32::from_rgb(55, 65, 81)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let label_color = if self.night_mode_enabled {
+                                        Color32::from_rgb(199, 210, 254)
+                                    } else {
+                                        Color32::WHITE
+                                    };
+                                    let toggle_resp = ui
+                                        .checkbox(
+                                            &mut self.night_mode_enabled,
+                                            RichText::new("🌙 Night Mode (Dialogue Boost)")
+                                                .strong()
+                                                .color(label_color),
+                                        )
+                                        .on_hover_text(
+                                            "Boosts 300 Hz–3 kHz speech (+3.5 dB), applies 4:1 dynamic compression, and limits loud transients to -0.2 dBFS.",
+                                        );
+                                    if toggle_resp.changed() {
+                                        actions.push(EffectsAction::NightModeChanged(
+                                            self.night_mode_enabled,
+                                        ));
+                                    }
+                                    if self.night_mode_enabled {
+                                        ui.label(
+                                            RichText::new("● Active · Speech +3.5 dB · 4:1 DRC")
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(74, 222, 128)),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Off")
+                                                .small()
+                                                .color(Color32::from_rgb(130, 130, 145)),
+                                        );
+                                    }
+                                });
+                            });
+
+                        ui.add_space(6.0);
+
+                        // 3. Dynamics Compressor & Stereo Pan
                         ui.horizontal_wrapped(|ui| {
                             // Compressor (auto-enables on Threshold/Ratio drag)
                             ui.vertical(|ui| {

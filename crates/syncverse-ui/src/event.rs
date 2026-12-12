@@ -253,6 +253,15 @@ pub enum UiEvent {
     },
     /// Discovered container chapter markers.
     ChaptersDiscovered(Vec<syncverse_demux::MediaChapter>),
+    /// Persistent timeline bookmarks synchronized from [`syncverse_chat::ChatStore::bookmarks`].
+    BookmarksUpdated(Vec<syncverse_chat::BookmarkEntry>),
+    /// Live watch-party barrier unpause countdown and peer buffering telemetry.
+    WatchPartyTelemetryUpdated {
+        /// Active barrier unpause countdown: `(eta_ms, ready_peers, total_peers)`, or `None` if idle.
+        barrier_countdown: Option<(u64, usize, usize)>,
+        /// Usernames of peers currently stalling / buffering playback.
+        buffering_peers: Vec<String>,
+    },
     /// Playback reached the end of the loaded media (EOF).
     PlaybackEofReached,
 }

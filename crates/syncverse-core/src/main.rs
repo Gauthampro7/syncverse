@@ -319,6 +319,17 @@ fn launch_desktop_gui_with_files(
     files: Vec<PathBuf>,
     hwdec: Option<syncverse_codecs::hwaccel::HwdecConfig>,
 ) {
+    if !files.is_empty() {
+        let resolved: Vec<PathBuf> = files.iter().map(|p| resolve_cli_path(p)).collect();
+        if syncverse_ui::gui::SingleInstanceIpc::try_forward_to_existing(&resolved) {
+            println!(
+                "\x1b[1;36m[IPC]\x1b[0m Forwarded {} file(s) to running Syncverse instance.",
+                resolved.len()
+            );
+            return;
+        }
+    }
+
     println!("\x1b[1;36m[GUI]\x1b[0m Launching Syncverse Desktop Graphical Player...");
 
     if files.len() > 1 {

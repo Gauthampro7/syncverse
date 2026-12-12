@@ -127,6 +127,8 @@ pub enum PlayerCommand {
     },
     /// Set audio stereo balance / panning in range [-1.0, 1.0].
     SetAudioStereoPan(f32),
+    /// Enable or disable Night Mode (dialogue boost + 4:1 dynamics compressor + ceiling limiter).
+    SetNightMode(bool),
 }
 
 #[cfg(test)]

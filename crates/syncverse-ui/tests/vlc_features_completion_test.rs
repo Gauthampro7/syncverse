@@ -229,6 +229,8 @@ fn test_media_info_report_includes_file_size_and_boost() {
         bit_depth: Some(8),
         pixel_format: Some("yuv420p".to_string()),
         timescale: Some(1000),
+        sample_aspect_ratio: None,
+        rotation_degrees: None,
     };
     let snap = PlayerUiSnapshot {
         media_position_pts: 10_000_000_000,

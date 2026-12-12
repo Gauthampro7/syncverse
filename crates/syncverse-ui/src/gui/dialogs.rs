@@ -1560,6 +1560,10 @@ pub struct VideoStreamMetadata {
     pub pixel_format: Option<String>,
     /// Container or video timescale base in ticks per second.
     pub timescale: Option<u64>,
+    /// Sample aspect ratio `(numerator, denominator)` for anamorphic video display scaling.
+    pub sample_aspect_ratio: Option<(u32, u32)>,
+    /// Clockwise display rotation angle in degrees (`0`, `90`, `180`, `270`).
+    pub rotation_degrees: Option<i32>,
 }
 
 impl VideoStreamMetadata {
@@ -2607,6 +2611,8 @@ mod tests {
             bit_depth: Some(8),
             pixel_format: Some("yuv420p".to_string()),
             timescale: Some(1000),
+            sample_aspect_ratio: None,
+            rotation_degrees: None,
         };
 
         assert_eq!(meta.resolution_str(), "1920 × 1080 (1080p FHD)");
