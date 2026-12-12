@@ -162,6 +162,14 @@ pub struct ControlsBarState {
     pub timeline_markers: Vec<f32>,
     /// Number of tracks currently loaded in the playlist queue (controls Prev/Next enable state).
     pub playlist_len: usize,
+    /// Optional hover preview thumbnail texture (`TextureId` and native dimensions) rendered above the seekbar tooltip.
+    pub hover_thumbnail: Option<(egui::TextureId, egui::Vec2)>,
+    /// Presentation timestamp in milliseconds corresponding to `hover_thumbnail`.
+    pub hover_thumbnail_pts_ms: Option<u64>,
+    /// Normalized `[0.0, 1.0]` bookmark positions and descriptive labels rendered as gold/amber pins on the seekbar.
+    pub bookmark_markers: Vec<(f32, String)>,
+    /// Output hovered seekbar timestamp in milliseconds so callers can request preview thumbnails asynchronously.
+    pub hovered_seek_pts_ms: Option<u64>,
 }
 
 impl Default for ControlsBarState {
@@ -192,6 +200,10 @@ impl Default for ControlsBarState {
             gate_blocked: false,
             timeline_markers: Vec::new(),
             playlist_len: 0,
+            hover_thumbnail: None,
+            hover_thumbnail_pts_ms: None,
+            bookmark_markers: Vec::new(),
+            hovered_seek_pts_ms: None,
         }
     }
 }
@@ -502,6 +514,26 @@ impl PlaybackControlsBar {
                 }
             }
 
+            // Gold/amber bookmark pins
+            for (bm_frac, _label) in &state.bookmark_markers {
+                if bm_frac.is_finite() && (0.0..=1.0).contains(bm_frac) {
+                    let bm_x = rect.min.x + (*bm_frac * rect.width());
+                    let stem_top = y_center - (track_height * 0.95);
+                    let stem_bottom = y_center + (track_height * 0.95);
+                    painter.line_segment(
+                        [egui::pos2(bm_x, stem_top), egui::pos2(bm_x, stem_bottom)],
+                        Stroke::new(2.0, Color32::from_rgb(245, 158, 11)),
+                    );
+                    let head_center = egui::pos2(bm_x, stem_top - 2.0);
+                    painter.circle_filled(head_center, 3.0, Color32::from_rgb(251, 191, 36));
+                    painter.circle_stroke(
+                        head_center,
+                        3.0,
+                        Stroke::new(1.0, Color32::from_rgb(180, 83, 9)),
+                    );
+                }
+            }
+
             // A-B Repeat segment and marker ticks
             if let Some(a_ms) = state.ab_repeat.point_a() {
                 let a_frac = (a_ms as f64 / duration_ms as f64).clamp(0.0, 1.0);
@@ -592,23 +624,49 @@ impl PlaybackControlsBar {
                 let rel_x = ((mouse_pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
                 let hover_pts = (rel_x as f64 * duration_ms as f64).round() as u64;
                 state.hover_pts_ms = Some(hover_pts);
+                state.hovered_seek_pts_ms = Some(hover_pts);
 
                 let active_chapter = state
                     .chapters
                     .iter()
                     .find(|c| hover_pts >= c.start_ms && hover_pts <= c.end_ms);
-                let tooltip_text = if let Some(ch) = active_chapter {
-                    format!(
-                        "{} — 📌 {}",
-                        ControlsBarState::format_timestamp(hover_pts),
-                        ch.title
-                    )
-                } else {
-                    ControlsBarState::format_timestamp(hover_pts)
+
+                // Detect nearby gold/amber bookmark pin within ~8px (clamped fraction)
+                let pin_hit_threshold = (8.0 / safe_width).clamp(0.004, 0.025);
+                let nearby_bookmark = state
+                    .bookmark_markers
+                    .iter()
+                    .filter(|(frac, _)| frac.is_finite() && (0.0..=1.0).contains(frac))
+                    .filter_map(|(frac, label)| {
+                        let dist = (*frac - rel_x).abs();
+                        if dist <= pin_hit_threshold {
+                            let display = if label.trim().is_empty() {
+                                "Bookmark"
+                            } else {
+                                label.trim()
+                            };
+                            Some((dist, display))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, label)| label);
+
+                let ts_str = ControlsBarState::format_timestamp(hover_pts);
+                let tooltip_text = match (active_chapter, nearby_bookmark) {
+                    (Some(ch), Some(bm)) => format!("{ts_str} — 📌 {}\n🔖 {bm}", ch.title),
+                    (Some(ch), None) => format!("{ts_str} — 📌 {}", ch.title),
+                    (None, Some(bm)) => format!("{ts_str} — 🔖 {bm}"),
+                    (None, None) => ts_str,
                 };
 
+                const PREVIEW_THUMB_W: f32 = 160.0;
+                const PREVIEW_THUMB_H: f32 = 90.0;
+
+                let has_thumb = state.hover_thumbnail.is_some();
                 let tooltip_font = FontId::monospace(12.0);
-                let max_tooltip_text_w = (rect.width() - 24.0).max(80.0);
+                let max_tooltip_text_w = (rect.width() - 24.0).max(PREVIEW_THUMB_W);
                 let galley = ui.painter().layout(
                     tooltip_text.clone(),
                     tooltip_font.clone(),
@@ -616,14 +674,22 @@ impl PlaybackControlsBar {
                     max_tooltip_text_w,
                 );
                 let pad = egui::vec2(8.0, 5.0);
-                let tooltip_size = galley.size() + pad * 2.0;
+                let text_box_size = galley.size() + pad * 2.0;
+                let popup_size = if has_thumb {
+                    egui::vec2(
+                        text_box_size.x.max(PREVIEW_THUMB_W + 12.0),
+                        text_box_size.y + PREVIEW_THUMB_H + 10.0,
+                    )
+                } else {
+                    text_box_size
+                };
 
                 // Clamp tooltip horizontally within [rect.left(), rect.right()] so 00:00:00 and EOF never clip.
                 let min_x = rect.left();
-                let max_x = (rect.right() - tooltip_size.x).max(min_x);
-                let clamped_x = (mouse_pos.x - tooltip_size.x * 0.5).clamp(min_x, max_x);
+                let max_x = (rect.right() - popup_size.x).max(min_x);
+                let clamped_x = (mouse_pos.x - popup_size.x * 0.5).clamp(min_x, max_x);
                 let content_rect = ui.ctx().content_rect();
-                let clamped_y = (rect.top() - tooltip_size.y - 6.0).max(content_rect.top() + 4.0);
+                let clamped_y = (rect.top() - popup_size.y - 6.0).max(content_rect.top() + 4.0);
 
                 egui::Area::new(ui.make_persistent_id("seekbar_hover_tooltip"))
                     .order(egui::Order::Tooltip)
@@ -631,26 +697,73 @@ impl PlaybackControlsBar {
                     .constrain_to(content_rect)
                     .interactable(false)
                     .show(ui.ctx(), |ui| {
-                        egui::Frame::new()
-                            .fill(style::TOOLTIP_BG)
-                            .stroke(Stroke::new(1.0, style::TOOLTIP_BORDER))
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.set_max_width(max_tooltip_text_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(tooltip_text)
-                                            .font(tooltip_font)
-                                            .color(style::TEXT_PRIMARY),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                        ui.vertical_centered(|ui| {
+                            if let Some((tex_id, tex_size)) = state.hover_thumbnail {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(9, 9, 11))
+                                    .stroke(Stroke::new(1.0, style::TOOLTIP_BORDER))
+                                    .corner_radius(egui::CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(2))
+                                    .show(ui, |ui| {
+                                        let frame_size = egui::vec2(PREVIEW_THUMB_W, PREVIEW_THUMB_H);
+                                        let (thumb_rect, _) =
+                                            ui.allocate_exact_size(frame_size, egui::Sense::hover());
+                                        let img_rect = if tex_size.x > 0.0
+                                            && tex_size.y > 0.0
+                                            && tex_size.x.is_finite()
+                                            && tex_size.y.is_finite()
+                                        {
+                                            let src_aspect = tex_size.x / tex_size.y;
+                                            let dst_aspect = PREVIEW_THUMB_W / PREVIEW_THUMB_H;
+                                            let fitted = if src_aspect > dst_aspect {
+                                                egui::vec2(PREVIEW_THUMB_W, PREVIEW_THUMB_W / src_aspect)
+                                            } else {
+                                                egui::vec2(PREVIEW_THUMB_H * src_aspect, PREVIEW_THUMB_H)
+                                            };
+                                            egui::Rect::from_center_size(thumb_rect.center(), fitted)
+                                        } else {
+                                            thumb_rect
+                                        };
+                                        ui.painter().rect_filled(
+                                            thumb_rect,
+                                            egui::CornerRadius::same(4),
+                                            Color32::from_rgb(9, 9, 11),
+                                        );
+                                        ui.painter().image(
+                                            tex_id,
+                                            img_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE,
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
+
+                            egui::Frame::new()
+                                .fill(style::TOOLTIP_BG)
+                                .stroke(Stroke::new(1.0, style::TOOLTIP_BORDER))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(max_tooltip_text_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tooltip_text)
+                                                .font(tooltip_font)
+                                                .color(style::TEXT_PRIMARY),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
                     });
             }
         } else {
             state.hover_pts_ms = None;
+            state.hovered_seek_pts_ms = None;
         }
 
         // Drag scrubbing (10 Hz debounced)
@@ -2184,6 +2297,76 @@ mod tests {
             rem_420 >= rem_419,
             "420px must not drop remaining width below 419px ({rem_420} < {rem_419})"
         );
+    }
+
+    #[test]
+    fn test_seekbar_hover_thumbnail_and_bookmark_pins() {
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+        let snapshot = PlayerUiSnapshot {
+            media_position_pts: 30_000_000_000,
+            media_duration_pts: 100_000_000_000, // 100s
+            playback_state: PLAYBACK_STATE_PLAYING,
+            ..Default::default()
+        };
+
+        let mut state = ControlsBarState::default();
+        assert!(state.hover_thumbnail.is_none());
+        assert!(state.hover_thumbnail_pts_ms.is_none());
+        assert!(state.bookmark_markers.is_empty());
+        assert!(state.hovered_seek_pts_ms.is_none());
+
+        state.bookmark_markers = vec![
+            (0.25, "Opening Scene".to_string()),
+            (0.50, "Plot Twist".to_string()),
+            (f32::NAN, "Invalid".to_string()),
+        ];
+        state.hover_thumbnail = Some((egui::TextureId::Managed(42), Vec2::new(320.0, 180.0)));
+        state.hover_thumbnail_pts_ms = Some(50_000);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 200.0));
+        // Hover right over the seekbar at 50% (x = 400, y = 14 inside top seekbar)
+        let mut raw_hover = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_hover
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(400.0, 14.0)));
+
+        // Run two frames so egui pointer hover registers cleanly on the allocated seekbar rect
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw_hover.clone(), |ui| {
+                ui.set_width(800.0);
+                let _ = PlaybackControlsBar::show(ui, &snapshot, &mut state, now);
+            });
+            out.textures_delta.clear();
+        }
+
+        let hovered = state
+            .hovered_seek_pts_ms
+            .expect("hovered_seek_pts_ms should be populated when hovering seekbar");
+        assert!(
+            hovered.abs_diff(50_000) <= 2_500,
+            "expected hover near 50_000ms, got {hovered}ms"
+        );
+        assert_eq!(state.hover_pts_ms, state.hovered_seek_pts_ms);
+
+        // Moving pointer away clears hovered_seek_pts_ms
+        let mut raw_away = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        raw_away
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(400.0, 180.0)));
+        let mut out = ctx.run_ui(raw_away, |ui| {
+            ui.set_width(800.0);
+            let _ = PlaybackControlsBar::show(ui, &snapshot, &mut state, now);
+        });
+        out.textures_delta.clear();
+        assert_eq!(state.hovered_seek_pts_ms, None);
+        assert_eq!(state.hover_pts_ms, None);
     }
 }
 
