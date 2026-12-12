@@ -9,13 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::barrier::{compute_target_unpause_server, BarrierPhase, BarrierStateMachine};
+use crate::barrier::{
+    compute_target_unpause_server, BarrierCountdown, BarrierPhase, BarrierStateMachine,
+};
 use crate::client::{
     ClientConnectionState, ConnectionEvent, DepartedPeer, LinkAction, LinkMachine,
     ResilienceConfig,
 };
 use crate::crypto::{random_u32, RoomCryptoSession};
 use crate::error::SyncError;
+use crate::migration::MigrationTimelineSnapshot;
 use crate::ntp::{ProbeSample, Rfc5905Filter};
 use crate::pll::{PllCorrection, PllSpeedController, PllZone};
 use crate::timeline::RoomState;
@@ -269,6 +272,10 @@ pub struct ClientSession {
     pub media_hash: [u8; 32],
     /// Nonce of the `Hello` this session was last (re)joined with (`0` = implicit join).
     pub hello_nonce: u32,
+    /// Whether the peer currently reports a buffering / decoder-stall condition.
+    pub is_buffering: bool,
+    /// Last reported sync phase drift in milliseconds (positive = behind, negative = ahead).
+    pub drift_ms: i32,
 }
 
 impl ClientSession {
@@ -287,6 +294,8 @@ impl ClientSession {
             username: String::new(),
             media_hash: [0u8; 32],
             hello_nonce: 0,
+            is_buffering: false,
+            drift_ms: 0,
         }
     }
 }
@@ -534,6 +543,24 @@ impl HostServer {
         self.is_paused = paused;
     }
 
+    /// Seeds a newly promoted [`HostServer`] from a [`MigrationTimelineSnapshot`].
+    ///
+    /// Restores presentation position, target speed, and pause state while advancing
+    /// `room_sequence` strictly past `snapshot.last_room_sequence` so migrating peers accept
+    /// the new host's room state immediately.
+    pub fn seed_from_migration(&mut self, snapshot: &MigrationTimelineSnapshot) {
+        self.ref_media_pts_ms = snapshot.ref_media_pts_ms;
+        self.target_speed = if snapshot.target_speed.is_finite() {
+            snapshot.target_speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        self.is_paused = snapshot.is_paused;
+        self.room_sequence = self
+            .room_sequence
+            .max(snapshot.last_room_sequence.saturating_add(1));
+    }
+
     /// Returns whether media playback is currently paused on the host.
     pub fn is_paused(&self) -> bool {
         self.is_paused
@@ -683,6 +710,8 @@ impl HostServer {
                         client.username = status.username.clone();
                         client.filename = status.filename.clone();
                         client.media_hash = status.media_hash;
+                        client.is_buffering = status.is_buffering;
+                        client.drift_ms = status.drift_ms;
                     }
                     // Relay PeerStatus packet to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
@@ -940,16 +969,7 @@ impl HostServer {
         let mut sent_packets = 0;
 
         if let Some(ref status) = self.host_peer_status {
-            let host_pkt = WirePacket::peer_status_with_hash(
-                status.client_id,
-                status.has_media,
-                status.is_ready,
-                status.duration_ms,
-                status.file_size_bytes,
-                &status.username,
-                &status.filename,
-                status.media_hash,
-            );
+            let host_pkt = WirePacket::from_peer_status(status.clone());
             self.transport.send_packet(&host_pkt, peer_addr)?;
             sent_packets += 1;
         }
@@ -958,16 +978,18 @@ impl HostServer {
             if client.addr == peer_addr {
                 continue;
             }
-            let peer_pkt = WirePacket::peer_status_with_hash(
-                client.client_id,
-                client.has_media,
-                client.is_user_ready,
-                client.duration_ms,
-                client.file_size_bytes,
-                &client.username,
-                &client.filename,
-                client.media_hash,
-            );
+            let peer_pkt = WirePacket::from_peer_status(PeerStatusPayload {
+                client_id: client.client_id,
+                has_media: client.has_media,
+                is_ready: client.is_user_ready,
+                duration_ms: client.duration_ms,
+                file_size_bytes: client.file_size_bytes,
+                username: client.username.clone(),
+                filename: client.filename.clone(),
+                media_hash: client.media_hash,
+                is_buffering: client.is_buffering,
+                drift_ms: client.drift_ms,
+            });
             self.transport.send_packet(&peer_pkt, peer_addr)?;
             sent_packets += 1;
         }
@@ -1112,8 +1134,75 @@ impl HostServer {
                 username: c.username.clone(),
                 filename: c.filename.clone(),
                 media_hash: c.media_hash,
+                is_buffering: c.is_buffering,
+                drift_ms: c.drift_ms,
             })
             .collect()
+    }
+
+    /// Returns the display name of a peer that is currently buffering, if any.
+    ///
+    /// When multiple peers are buffering simultaneously, selection is deterministic
+    /// (lowest `client_id` wins). Falls back to `"Peer #<id>"` if the peer has not
+    /// yet announced a non-empty username.
+    pub fn any_peer_buffering(&self) -> Option<String> {
+        self.clients
+            .values()
+            .filter(|c| c.is_buffering)
+            .min_by_key(|c| c.client_id)
+            .map(|c| {
+                if c.username.is_empty() {
+                    format!("Peer #{}", c.client_id)
+                } else {
+                    c.username.clone()
+                }
+            })
+    }
+
+    /// Returns all currently buffering peers sorted deterministically by `client_id`.
+    pub fn buffering_peers(&self) -> Vec<(u32, String)> {
+        let mut peers: Vec<(u32, String)> = self
+            .clients
+            .values()
+            .filter(|c| c.is_buffering)
+            .map(|c| {
+                let name = if c.username.is_empty() {
+                    format!("Peer #{}", c.client_id)
+                } else {
+                    c.username.clone()
+                };
+                (c.client_id, name)
+            })
+            .collect();
+        peers.sort_by_key(|(id, _)| *id);
+        peers
+    }
+
+    /// Updates a connected client's buffering state directly (useful for local state transitions and tests).
+    pub fn set_client_buffering(&mut self, addr: SocketAddr, is_buffering: bool) {
+        if let Some(client) = self.clients.get_mut(&addr) {
+            client.is_buffering = is_buffering;
+        }
+    }
+
+    /// Returns a live countdown snapshot if a scheduled barrier unpause is currently armed.
+    ///
+    /// `now_ms` is the current server wall-clock timestamp in milliseconds
+    /// (typically [`HostServer::current_server_wall_ms`]). Returns `None` when no barrier
+    /// is pending.
+    pub fn barrier_countdown(&self, now_ms: u64) -> Option<BarrierCountdown> {
+        let target_ms = self.scheduled_unpause_server_ms?;
+        let total_peers = self.clients.len();
+        let ready_count = self
+            .clients
+            .values()
+            .filter(|c| c.barrier_preroll_ready)
+            .count();
+        Some(BarrierCountdown {
+            eta_ms: target_ms.saturating_sub(now_ms),
+            ready_count,
+            total_peers,
+        })
     }
 
     /// Broadcasts a `PeerStatus` packet to all registered clients.
@@ -1121,16 +1210,7 @@ impl HostServer {
         &mut self,
         status: &PeerStatusPayload,
     ) -> Result<usize, SyncError> {
-        let packet = WirePacket::peer_status_with_hash(
-            status.client_id,
-            status.has_media,
-            status.is_ready,
-            status.duration_ms,
-            status.file_size_bytes,
-            &status.username,
-            &status.filename,
-            status.media_hash,
-        );
+        let packet = WirePacket::from_peer_status(status.clone());
         let mut sent_count = 0;
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
         for addr in targets {
@@ -1163,6 +1243,7 @@ impl HostServer {
 
         self.is_paused = false;
         self.barrier_prepare_started_at = None;
+        self.scheduled_unpause_server_ms = Some(target_unpause_server_ms);
         self.barrier.commit(target_unpause_server_ms);
 
         Ok(sent_count)
@@ -1242,6 +1323,8 @@ struct CachedPeerStatus {
     username: String,
     filename: String,
     media_hash: [u8; 32],
+    is_buffering: bool,
+    drift_ms: i32,
 }
 
 impl ClientNode {
@@ -1438,16 +1521,18 @@ impl ClientNode {
             self.probes_sent = 0;
         }
         if let Some(st) = self.cached_status.clone() {
-            let packet = WirePacket::peer_status_with_hash(
-                self.client_id,
-                st.has_media,
-                st.is_ready,
-                st.duration_ms,
-                st.file_size_bytes,
-                st.username,
-                st.filename,
-                st.media_hash,
-            );
+            let packet = WirePacket::from_peer_status(PeerStatusPayload {
+                client_id: self.client_id,
+                has_media: st.has_media,
+                is_ready: st.is_ready,
+                duration_ms: st.duration_ms,
+                file_size_bytes: st.file_size_bytes,
+                username: st.username,
+                filename: st.filename,
+                media_hash: st.media_hash,
+                is_buffering: st.is_buffering,
+                drift_ms: st.drift_ms,
+            });
             let _ = self.transport.send_packet(&packet, self.host_addr);
         }
         let _ = self.send_ntp_probe();
@@ -1523,6 +1608,26 @@ impl ClientNode {
     /// Returns the configured host server address.
     pub fn host_addr(&self) -> SocketAddr {
         self.host_addr
+    }
+
+    /// Redirects this client to a newly elected host during graceful host migration.
+    ///
+    /// Resets transient NTP, PLL, barrier, and room-state caches from the previous host
+    /// and initiates a fresh `Hello` join handshake towards `new_host_addr`.
+    pub fn migrate_host(&mut self, new_host_addr: SocketAddr) {
+        self.host_addr = new_host_addr;
+        self.latest_room_state = None;
+        self.filter = Rfc5905Filter::default();
+        self.ntp_accepted_count = 0;
+        self.probes_sent = 0;
+        self.pll.reset();
+        self.barrier = BarrierStateMachine::default();
+        self.barrier_session_id = None;
+        self.scheduled_unpause_local_ms = None;
+        self.pending_probes.clear();
+        self.peer_statuses.clear();
+        let actions = self.link.begin_join(Instant::now());
+        self.run_link_actions(actions);
     }
 
     /// Returns the assigned client identifier.
@@ -1793,6 +1898,8 @@ impl ClientNode {
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
 
+        let prev_buffering = self.cached_status.as_ref().is_some_and(|c| c.is_buffering);
+        let prev_drift = self.cached_status.as_ref().map_or(0, |c| c.drift_ms);
         self.cached_status = Some(CachedPeerStatus {
             has_media,
             is_ready,
@@ -1801,17 +1908,104 @@ impl ClientNode {
             username: username.to_string(),
             filename: clean_filename.to_string(),
             media_hash,
+            is_buffering: prev_buffering,
+            drift_ms: prev_drift,
         });
-        let packet = WirePacket::peer_status_with_hash(
-            self.client_id,
-            has_media,
-            is_ready,
-            duration_ms,
-            file_size_bytes,
-            username,
-            clean_filename,
-            media_hash,
+        let packet = WirePacket::from_peer_status(
+            PeerStatusPayload::with_hash(
+                self.client_id,
+                has_media,
+                is_ready,
+                duration_ms,
+                file_size_bytes,
+                username,
+                clean_filename,
+                media_hash,
+            )
+            .with_sync_telemetry(prev_buffering, prev_drift),
         );
+        self.transport.send_packet(&packet, self.host_addr)?;
+        Ok(())
+    }
+
+    /// Broadcasts a complete [`PeerStatusPayload`] (including `is_buffering` and `drift_ms`)
+    /// to the host server, sanitizing the filename to its basename and caching it for rejoin.
+    pub fn send_peer_status_payload(
+        &mut self,
+        status: &PeerStatusPayload,
+    ) -> Result<(), SyncError> {
+        let clean_filename = std::path::Path::new(&status.filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&status.filename);
+
+        let sanitized = PeerStatusPayload {
+            client_id: self.client_id,
+            has_media: status.has_media,
+            is_ready: status.is_ready,
+            duration_ms: status.duration_ms,
+            file_size_bytes: status.file_size_bytes,
+            username: status.username.clone(),
+            filename: clean_filename.to_string(),
+            media_hash: status.media_hash,
+            is_buffering: status.is_buffering,
+            drift_ms: status.drift_ms,
+        };
+        self.cached_status = Some(CachedPeerStatus {
+            has_media: sanitized.has_media,
+            is_ready: sanitized.is_ready,
+            duration_ms: sanitized.duration_ms,
+            file_size_bytes: sanitized.file_size_bytes,
+            username: sanitized.username.clone(),
+            filename: sanitized.filename.clone(),
+            media_hash: sanitized.media_hash,
+            is_buffering: sanitized.is_buffering,
+            drift_ms: sanitized.drift_ms,
+        });
+        let packet = WirePacket::from_peer_status(sanitized);
+        self.transport.send_packet(&packet, self.host_addr)?;
+        Ok(())
+    }
+
+    /// Updates this client's buffering flag and sync phase drift (`drift_ms`) and transmits
+    /// an updated `PeerStatus` packet to the host while preserving previously announced media metadata.
+    pub fn send_buffering_telemetry(
+        &mut self,
+        is_buffering: bool,
+        drift_ms: i32,
+    ) -> Result<(), SyncError> {
+        let payload = if let Some(ref mut cached) = self.cached_status {
+            cached.is_buffering = is_buffering;
+            cached.drift_ms = drift_ms;
+            PeerStatusPayload {
+                client_id: self.client_id,
+                has_media: cached.has_media,
+                is_ready: cached.is_ready,
+                duration_ms: cached.duration_ms,
+                file_size_bytes: cached.file_size_bytes,
+                username: cached.username.clone(),
+                filename: cached.filename.clone(),
+                media_hash: cached.media_hash,
+                is_buffering,
+                drift_ms,
+            }
+        } else {
+            let username = self.join_username.clone();
+            self.cached_status = Some(CachedPeerStatus {
+                has_media: false,
+                is_ready: false,
+                duration_ms: 0,
+                file_size_bytes: 0,
+                username: username.clone(),
+                filename: String::new(),
+                media_hash: [0u8; 32],
+                is_buffering,
+                drift_ms,
+            });
+            PeerStatusPayload::new(self.client_id, false, false, 0, 0, username, "")
+                .with_sync_telemetry(is_buffering, drift_ms)
+        };
+        let packet = WirePacket::from_peer_status(payload);
         self.transport.send_packet(&packet, self.host_addr)?;
         Ok(())
     }
@@ -1853,6 +2047,8 @@ impl ClientNode {
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
 
+        let prev_buffering = self.cached_status.as_ref().is_some_and(|c| c.is_buffering);
+        let prev_drift = self.cached_status.as_ref().map_or(0, |c| c.drift_ms);
         self.cached_status = Some(CachedPeerStatus {
             has_media,
             is_ready,
@@ -1861,15 +2057,20 @@ impl ClientNode {
             username: username.to_string(),
             filename: clean_filename.to_string(),
             media_hash: [0u8; 32],
+            is_buffering: prev_buffering,
+            drift_ms: prev_drift,
         });
-        let packet = WirePacket::peer_status(
-            self.client_id,
-            has_media,
-            is_ready,
-            duration_ms,
-            file_size_bytes,
-            username,
-            clean_filename,
+        let packet = WirePacket::from_peer_status(
+            PeerStatusPayload::new(
+                self.client_id,
+                has_media,
+                is_ready,
+                duration_ms,
+                file_size_bytes,
+                username,
+                clean_filename,
+            )
+            .with_sync_telemetry(prev_buffering, prev_drift),
         );
         self.transport.send_packet(&packet, self.host_addr)?;
         Ok(())

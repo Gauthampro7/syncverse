@@ -16,6 +16,21 @@ pub const SYNC_WORD: [u8; 2] = [0xAA, 0x55];
 /// Sentinel value for media timestamp indicating an unanchored lobby message.
 pub const UNANCHORED_MEDIA_PTS: u64 = u64::MAX;
 
+/// Record type identifier for standard UTF-8 text chat messages.
+pub const RECORD_TYPE_TEXT: u8 = 1;
+
+/// Record type identifier for floating emoji reactions.
+pub const RECORD_TYPE_REACTION: u8 = 2;
+
+/// Record type identifier for persistent `/bookmark` timeline pins.
+pub const RECORD_TYPE_BOOKMARK: u8 = 3;
+
+/// Record type identifier for persisted slash-command records.
+pub const RECORD_TYPE_COMMAND: u8 = 4;
+
+/// Flag bit indicating a tombstoned / deleted record eligible for removal by compaction.
+pub const FLAG_TOMBSTONE: u8 = 0x01;
+
 /// Dual-temporal chat record stored in `syncplay_chat.bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRecord {
@@ -45,7 +60,7 @@ impl ChatRecord {
         text: &str,
     ) -> Self {
         Self {
-            record_type: 1,
+            record_type: RECORD_TYPE_TEXT,
             flags: 0,
             wall_timestamp_utc_ms: wall_ms,
             media_timestamp_ms: media_ms,
@@ -53,6 +68,50 @@ impl ChatRecord {
             sender_name,
             payload: text.as_bytes().to_vec(),
         }
+    }
+
+    /// Constructs a persistent `/bookmark` record (`record_type = 3`) anchored at `media_ms`.
+    ///
+    /// Persists in `syncplay_chat.bin` across restarts and can be queried via
+    /// [`crate::ChatStore::bookmarks`] to render seekbar timeline pins.
+    pub fn new_bookmark(
+        wall_ms: u64,
+        media_ms: u64,
+        sender_id: [u8; 16],
+        sender_name: String,
+        label: Option<&str>,
+    ) -> Self {
+        Self {
+            record_type: RECORD_TYPE_BOOKMARK,
+            flags: 0,
+            wall_timestamp_utc_ms: wall_ms,
+            media_timestamp_ms: media_ms,
+            sender_id,
+            sender_name,
+            payload: label.unwrap_or("").as_bytes().to_vec(),
+        }
+    }
+
+    /// Returns `true` if this record is marked as tombstoned / deleted (`flags & 1 != 0`).
+    #[inline]
+    pub fn is_tombstoned(&self) -> bool {
+        (self.flags & FLAG_TOMBSTONE) != 0
+    }
+
+    /// Returns `true` if this record is a live (non-tombstoned) bookmark (`record_type == 3`).
+    #[inline]
+    pub fn is_bookmark(&self) -> bool {
+        self.record_type == RECORD_TYPE_BOOKMARK && !self.is_tombstoned()
+    }
+
+    /// Extracts the optional UTF-8 bookmark label if this record is a live bookmark.
+    ///
+    /// Returns `None` for unlabeled bookmarks (empty payload) or non-bookmark records.
+    pub fn bookmark_label(&self) -> Option<String> {
+        if !self.is_bookmark() || self.payload.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&self.payload).into_owned())
     }
 
     /// Serializes the record into framed binary wire bytes with `0xAA55` and CRC32.

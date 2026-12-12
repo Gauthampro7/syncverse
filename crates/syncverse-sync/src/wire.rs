@@ -349,10 +349,11 @@ impl ChatMessagePayload {
     }
 }
 
-/// Payload for `0x09` Peer Status (media metadata and user readiness state).
+/// Payload for `0x09` Peer Status (media metadata, readiness, and optional sync telemetry).
 ///
-/// Encapsulates loaded media diagnostics (filename, duration, size, SHA-256 fingerprint) and
-/// persistent user watch readiness ("Ready to Watch" state).
+/// Encapsulates loaded media diagnostics (filename, duration, size, SHA-256 fingerprint),
+/// persistent user watch readiness ("Ready to Watch" state), and backward-compatible trailing
+/// telemetry (`is_buffering` and signed `drift_ms`) for auto-pause and drift badges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStatusPayload {
     /// Identifier of the reporting client (0 for host).
@@ -371,6 +372,10 @@ pub struct PeerStatusPayload {
     pub filename: String,
     /// SHA-256 fingerprint hash of the media file (for desync and cut mismatch detection).
     pub media_hash: [u8; 32],
+    /// Whether this peer is currently buffering / decoder-stalled (triggers auto-pause on host).
+    pub is_buffering: bool,
+    /// Peer's last reported sync phase drift in milliseconds (positive = behind target, negative = ahead).
+    pub drift_ms: i32,
 }
 
 impl PeerStatusPayload {
@@ -417,7 +422,28 @@ impl PeerStatusPayload {
             username: username.into(),
             filename: filename.into(),
             media_hash,
+            is_buffering: false,
+            drift_ms: 0,
         }
+    }
+
+    /// Builder-style helper to set the peer's buffering state.
+    pub fn with_buffering(mut self, is_buffering: bool) -> Self {
+        self.is_buffering = is_buffering;
+        self
+    }
+
+    /// Builder-style helper to set the peer's reported sync drift in milliseconds.
+    pub fn with_drift_ms(mut self, drift_ms: i32) -> Self {
+        self.drift_ms = drift_ms;
+        self
+    }
+
+    /// Builder-style helper to attach both buffering state and sync phase drift telemetry.
+    pub fn with_sync_telemetry(mut self, is_buffering: bool, drift_ms: i32) -> Self {
+        self.is_buffering = is_buffering;
+        self.drift_ms = drift_ms;
+        self
     }
 }
 
@@ -544,8 +570,12 @@ impl PacketPayload {
                 let filename_bytes = p.filename.as_bytes();
                 let username_len = username_bytes.len().min(u16::MAX as usize) as u16;
                 let filename_len = filename_bytes.len().min(u16::MAX as usize) as u16;
+                let include_telemetry = p.is_buffering || p.drift_ms != 0;
+                let extra = if include_telemetry { 5 } else { 0 };
 
-                let mut buf = Vec::with_capacity(26 + username_bytes.len() + filename_bytes.len() + 32);
+                let mut buf = Vec::with_capacity(
+                    26 + username_len as usize + filename_len as usize + 32 + extra,
+                );
                 buf.extend_from_slice(&p.client_id.to_le_bytes());
                 buf.extend_from_slice(&p.duration_ms.to_le_bytes());
                 buf.extend_from_slice(&p.file_size_bytes.to_le_bytes());
@@ -556,6 +586,10 @@ impl PacketPayload {
                 buf.extend_from_slice(&filename_len.to_le_bytes());
                 buf.extend_from_slice(&filename_bytes[..filename_len as usize]);
                 buf.extend_from_slice(&p.media_hash);
+                if include_telemetry {
+                    buf.push(u8::from(p.is_buffering));
+                    buf.extend_from_slice(&p.drift_ms.to_le_bytes());
+                }
                 buf
             }
             Self::Reaction(p) => {
@@ -823,6 +857,16 @@ impl WirePacket {
                 filename,
                 media_hash,
             )),
+        }
+    }
+
+    /// Constructs a Peer Status packet (`0x09`) directly from a [`PeerStatusPayload`],
+    /// preserving optional buffering and drift telemetry fields.
+    pub fn from_peer_status(status: PeerStatusPayload) -> Self {
+        Self {
+            packet_type: PacketType::PeerStatus,
+            flags: FLAG_NONE,
+            payload: PacketPayload::PeerStatus(status),
         }
     }
 
@@ -1256,15 +1300,32 @@ impl PacketPayload {
                 let fn_bytes_offset = fn_len_offset + 2;
                 let expected_without_hash = fn_bytes_offset + filename_len;
                 let expected_with_hash = expected_without_hash + 32;
+                let expected_with_telemetry = expected_with_hash + 5;
 
                 let mut media_hash = [0u8; 32];
-                if payload_slice.len() == expected_with_hash {
-                    media_hash.copy_from_slice(&payload_slice[expected_without_hash..expected_with_hash]);
+                let mut is_buffering = false;
+                let mut drift_ms = 0i32;
+
+                if payload_slice.len() == expected_with_telemetry {
+                    media_hash.copy_from_slice(
+                        &payload_slice[expected_without_hash..expected_with_hash],
+                    );
+                    is_buffering = payload_slice[expected_with_hash] != 0;
+                    drift_ms = i32::from_le_bytes(
+                        payload_slice[expected_with_hash + 1..expected_with_telemetry]
+                            .try_into()
+                            .unwrap(),
+                    );
+                } else if payload_slice.len() == expected_with_hash {
+                    media_hash.copy_from_slice(
+                        &payload_slice[expected_without_hash..expected_with_hash],
+                    );
                 } else if payload_slice.len() != expected_without_hash {
                     return Err(SyncError::MalformedPayload(format!(
-                        "PeerStatus declared payload length mismatch: expected total {} or {} bytes, got {}",
+                        "PeerStatus declared payload length mismatch: expected total {}, {}, or {} bytes, got {}",
                         expected_without_hash,
                         expected_with_hash,
+                        expected_with_telemetry,
                         payload_slice.len()
                     )));
                 }
@@ -1288,6 +1349,8 @@ impl PacketPayload {
                     username,
                     filename,
                     media_hash,
+                    is_buffering,
+                    drift_ms,
                 })
             }
             PacketType::Reaction => {

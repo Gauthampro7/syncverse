@@ -1,5 +1,24 @@
 //! Two-phase scheduled barrier unpause state machine.
 
+/// Live progress snapshot of an active scheduled barrier unpause countdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierCountdown {
+    /// Remaining milliseconds until the scheduled synchronized unpause instant (`0` once reached).
+    pub eta_ms: u64,
+    /// Number of connected peers that have completed pre-roll and reported ready.
+    pub ready_count: usize,
+    /// Total number of connected peers participating in the barrier.
+    pub total_peers: usize,
+}
+
+impl BarrierCountdown {
+    /// Returns `true` when all participating peers have reported pre-roll readiness.
+    #[inline]
+    pub fn all_ready(&self) -> bool {
+        self.ready_count >= self.total_peers
+    }
+}
+
 /// Barrier synchronization phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarrierPhase {
