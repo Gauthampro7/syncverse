@@ -1,5 +1,7 @@
 //! Slash-command lexer, grammar parser, and media control triggers.
 
+use std::collections::HashMap;
+
 use crate::error::ChatError;
 
 /// Parsed slash-command representation.
@@ -392,6 +394,39 @@ impl SlashCommandParser {
     }
 }
 
+/// Parses a `/vote <1-based-option>` command if `input` starts with `/vote`.
+///
+/// Returns `None` if `input` is not a `/vote` command, `Some(Ok(option_index))` for a valid
+/// 0-based poll option index, or `Some(Err(ChatError))` if the `/vote` arguments are invalid.
+pub fn parse_vote_command(input: &str) -> Option<Result<usize, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed[1..].split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("vote") {
+        return None;
+    }
+    let Some(raw) = parts.next() else {
+        return Some(Err(ChatError::InvalidCommand(
+            "/vote requires a 1-based option number (e.g. /vote 1)".into(),
+        )));
+    };
+    let Ok(one_based) = raw.parse::<usize>() else {
+        return Some(Err(ChatError::InvalidCommand(format!(
+            "invalid /vote option number: {}",
+            raw
+        ))));
+    };
+    if one_based == 0 {
+        return Some(Err(ChatError::InvalidCommand(
+            "/vote option numbers are 1-based (use /vote 1 for the first option)".into(),
+        )));
+    }
+    Some(Ok(one_based - 1))
+}
+
 /// Helper parsing signed millisecond delay strings (e.g. `"+100"`, `"-50"`, `"150ms"`, `"+1.5s"`).
 pub fn parse_delay_ms(s: &str) -> Result<i64, ChatError> {
     let trimmed = s.trim();
@@ -554,6 +589,7 @@ pub fn format_help(command: Option<&str>) -> String {
         Some("bookmark") => "📖 /bookmark [label]\nCreates a timestamped bookmark on the timeline.\nExample: /bookmark Opening Theme".to_string(),
         Some("clip") => "📖 /clip <start> <end> [label]\nDefines a clipped highlight interval.\nExample: /clip 01:00 02:30 Epic Battle".to_string(),
         Some("poll") => "📖 /poll <question> | <opt1> | <opt2> ...\nStarts an interactive watch-party room poll.\nExample: /poll Favorite Character? | Alice | Bob".to_string(),
+        Some("vote") => "📖 /vote <number>\nCasts or updates your vote on the active room poll (1-based option number).\nExample: /vote 1".to_string(),
         Some("sync-status") => "📖 /sync-status\nDisplays real-time synchronization metrics (phase error, RTT, PLL zone).".to_string(),
         Some("clear") | Some("cls") => "📖 /clear\nClears the local watch-party chat view and search index.".to_string(),
         Some("loop") | Some("repeat") => "📖 /loop [on|off|toggle]\nToggles or sets video repeat / loop playback mode.\nExample: /loop on, /loop off, /loop".to_string(),
@@ -671,6 +707,8 @@ pub struct SlashCommandDispatcher {
     bookmarks: Vec<Bookmark>,
     clips: Vec<ClipDefinition>,
     active_poll: Option<ActivePoll>,
+    /// Per-sender vote deduplication table mapping `sender_id -> chosen option_index` for `active_poll`.
+    poll_voters: HashMap<[u8; 16], usize>,
     next_poll_id: u32,
     sync_diagnostics: Option<SyncDiagnostics>,
     room_members: Vec<RoomMemberSummary>,
@@ -698,6 +736,38 @@ impl SlashCommandDispatcher {
         input: &str,
         current_pts_ms: Option<u64>,
     ) -> Result<DispatchAction, ChatError> {
+        if let Some(vote_res) = parse_vote_command(input) {
+            let option_index = vote_res?;
+            self.vote_poll(option_index)?;
+            let updated = self
+                .active_poll
+                .clone()
+                .ok_or_else(|| ChatError::InvalidCommand("no active poll to vote on".into()))?;
+            return Ok(DispatchAction::Poll(updated));
+        }
+        let parsed = SlashCommandParser::parse(input, current_pts_ms)?;
+        self.dispatch_parsed(&parsed, current_pts_ms)
+    }
+
+    /// Dispatches a raw command input string at the current presentation time on behalf of `sender_id`.
+    ///
+    /// For `/vote`, enforces per-`sender_id` vote deduplication (re-voting for the same option is a
+    /// no-op; voting for a different option transfers the sender's vote).
+    pub fn dispatch_for_sender(
+        &mut self,
+        input: &str,
+        current_pts_ms: Option<u64>,
+        sender_id: [u8; 16],
+    ) -> Result<DispatchAction, ChatError> {
+        if let Some(vote_res) = parse_vote_command(input) {
+            let option_index = vote_res?;
+            self.vote_poll_as(sender_id, option_index)?;
+            let updated = self
+                .active_poll
+                .clone()
+                .ok_or_else(|| ChatError::InvalidCommand("no active poll to vote on".into()))?;
+            return Ok(DispatchAction::Poll(updated));
+        }
         let parsed = SlashCommandParser::parse(input, current_pts_ms)?;
         self.dispatch_parsed(&parsed, current_pts_ms)
     }
@@ -740,6 +810,7 @@ impl SlashCommandDispatcher {
                     votes: vec![0; num_opts],
                     created_at_ms: current_pts_ms.unwrap_or(0),
                 };
+                self.poll_voters.clear();
                 self.active_poll = Some(poll.clone());
                 Ok(DispatchAction::Poll(poll))
             }
@@ -812,6 +883,34 @@ impl SlashCommandDispatcher {
             )));
         }
         poll.votes[option_index] += 1;
+        Ok(())
+    }
+
+    /// Casts or updates a vote in the active poll with per-`sender_id` deduplication.
+    ///
+    /// - First vote by `sender_id`: increments `votes[option_index]`.
+    /// - Repeat vote by `sender_id` for the same option: no-op (prevents double voting).
+    /// - Vote by `sender_id` for a different option: moves the sender's vote to the new option.
+    pub fn vote_poll_as(&mut self, sender_id: [u8; 16], option_index: usize) -> Result<(), ChatError> {
+        let poll = self.active_poll.as_mut().ok_or_else(|| {
+            ChatError::InvalidCommand("no active poll to vote on".into())
+        })?;
+        if option_index >= poll.votes.len() {
+            return Err(ChatError::InvalidCommand(format!(
+                "invalid option index {}; poll only has {} options",
+                option_index, poll.votes.len()
+            )));
+        }
+        if let Some(&prev_index) = self.poll_voters.get(&sender_id) {
+            if prev_index == option_index {
+                return Ok(());
+            }
+            if prev_index < poll.votes.len() {
+                poll.votes[prev_index] = poll.votes[prev_index].saturating_sub(1);
+            }
+        }
+        poll.votes[option_index] += 1;
+        self.poll_voters.insert(sender_id, option_index);
         Ok(())
     }
 }
@@ -1089,5 +1188,44 @@ mod tests {
         assert!(parse_delay_ms("+6s").is_err()); // > 5000ms
         assert!(parse_delay_ms("").is_err());
         assert!(parse_delay_ms("invalid").is_err());
+    }
+
+    #[test]
+    fn test_vote_command_and_per_sender_deduplication() {
+        let mut dispatcher = SlashCommandDispatcher::new();
+        let alice = [1u8; 16];
+        let bob = [2u8; 16];
+
+        // Voting before a poll exists fails cleanly
+        assert!(dispatcher.dispatch_for_sender("/vote 1", None, alice).is_err());
+        assert!(dispatcher.dispatch("/vote 0", None).is_err());
+
+        dispatcher
+            .dispatch("/poll Next movie? | Dune | Interstellar", Some(0))
+            .unwrap();
+
+        // Alice votes for option 1 ("Dune")
+        dispatcher
+            .dispatch_for_sender("/vote 1", None, alice)
+            .unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![1, 0]);
+
+        // Alice votes for option 1 again -> deduplicated (still [1, 0])
+        dispatcher
+            .dispatch_for_sender("/vote 1", None, alice)
+            .unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![1, 0]);
+
+        // Alice switches her vote to option 2 ("Interstellar") -> [0, 1]
+        dispatcher
+            .dispatch_for_sender("/vote 2", None, alice)
+            .unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![0, 1]);
+
+        // Bob votes for option 2 -> [0, 2]
+        dispatcher
+            .dispatch_for_sender("/vote 2", None, bob)
+            .unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![0, 2]);
     }
 }

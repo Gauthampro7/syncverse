@@ -1,11 +1,17 @@
 //! ChaCha20-Poly1305 authenticated encryption and room key derivation for Watch-Party 2.0.
 //!
-//! Provides end-to-end cryptographic confidentiality and tamper-proof message integrity
-//! across public WAN links using RFC 8439 ChaCha20-Poly1305 AEAD and SHA-256 key derivation.
+//! Provides end-to-end cryptographic confidentiality, tamper-proof message integrity,
+//! PBKDF2-HMAC-SHA256 key stretching, and 64-packet sliding-window anti-replay protection
+//! across public WAN links using RFC 8439 ChaCha20-Poly1305 AEAD.
 
+use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::digest::{digest, SHA256};
+use ring::pbkdf2;
 
 use crate::error::{CryptoErrorKind, SyncError};
 
@@ -14,6 +20,15 @@ pub const AEAD_TAG_LEN: usize = 16;
 
 /// Nonce length in bytes for ChaCha20-Poly1305 (12 bytes: 4 bytes salt + 8 bytes counter).
 pub const AEAD_NONCE_LEN: usize = 12;
+
+/// Number of PBKDF2-HMAC-SHA256 iterations used for room password key stretching.
+pub const PBKDF2_ITERATIONS: u32 = 10_000;
+
+/// Width of the per-sender sliding anti-replay window in packets.
+pub const REPLAY_WINDOW_SIZE: u32 = 64;
+
+/// Maximum number of distinct authenticated sender epochs tracked in the replay table.
+const MAX_TRACKED_EPOCHS: usize = 256;
 
 /// Returns 8 random bytes from the OS CSPRNG, falling back to clock jitter if unavailable.
 fn random_u64() -> u64 {
@@ -34,41 +49,121 @@ pub(crate) fn random_u32() -> u32 {
     (random_u64() >> 16) as u32
 }
 
-/// Cryptographic session managing ChaCha20-Poly1305 AEAD sealing and opening for a watch-party room.
+/// 64-packet sliding-window replay detector for a single sender sequence space.
+#[derive(Debug, Clone, Copy)]
+struct ReplayWindow {
+    max_seq: u32,
+    bitmap: u64,
+    initialized: bool,
+}
+
+impl ReplayWindow {
+    const fn new() -> Self {
+        Self {
+            max_seq: 0,
+            bitmap: 0,
+            initialized: false,
+        }
+    }
+
+    /// Returns `true` if `seq` is fresh (not yet seen and within the 64-packet window).
+    fn is_fresh(&self, seq: u32) -> bool {
+        if !self.initialized {
+            return true;
+        }
+        if seq > self.max_seq {
+            return true;
+        }
+        let diff = self.max_seq - seq;
+        if diff >= REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        (self.bitmap & (1u64 << diff)) == 0
+    }
+
+    /// Marks `seq` as seen after AEAD authentication succeeds.
+    /// Returns `false` if `seq` was already seen or fell outside the window.
+    fn record(&mut self, seq: u32) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.max_seq {
+            let diff = seq - self.max_seq;
+            if diff >= REPLAY_WINDOW_SIZE {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << diff) | 1;
+            }
+            self.max_seq = seq;
+            true
+        } else {
+            let diff = self.max_seq - seq;
+            if diff >= REPLAY_WINDOW_SIZE {
+                return false;
+            }
+            let mask = 1u64 << diff;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
+}
+
+/// Cryptographic session managing ChaCha20-Poly1305 AEAD sealing, opening, and anti-replay
+/// protection for a watch-party room.
 pub struct RoomCryptoSession {
     sealing_key: LessSafeKey,
     salt: [u8; 4],
     packet_counter: AtomicU64,
+    /// Per-sender-epoch (`counter >> 32`) 64-packet sliding anti-replay windows.
+    replay_windows: Mutex<HashMap<u32, ReplayWindow>>,
 }
 
 impl RoomCryptoSession {
     /// Derives a 256-bit symmetric AEAD key from a room identifier and password.
     ///
-    /// Uses SHA-256 domain-separated key stretching:
-    /// `Key = SHA-256("Syncverse-WatchParty-v2:" || room_name || ":" || password)`
+    /// Uses PBKDF2-HMAC-SHA256 key stretching ([`PBKDF2_ITERATIONS`] rounds) with a
+    /// domain-separated room salt: `salt = "Syncverse-WatchParty-v2:" || room_name`.
     pub fn from_password(room_name: &str, password: &str) -> Result<Self, SyncError> {
-        let mut context = Vec::with_capacity(32 + room_name.len() + password.len());
-        context.extend_from_slice(b"Syncverse-WatchParty-v2:");
-        context.extend_from_slice(room_name.as_bytes());
-        context.push(b':');
-        context.extend_from_slice(password.as_bytes());
+        let mut pbkdf2_salt = Vec::with_capacity(24 + room_name.len());
+        pbkdf2_salt.extend_from_slice(b"Syncverse-WatchParty-v2:");
+        pbkdf2_salt.extend_from_slice(room_name.as_bytes());
 
-        let key_digest = digest(&SHA256, &context);
-        let unbound_key = UnboundKey::new(&CHACHA20_POLY1305, key_digest.as_ref())
+        let iterations = NonZeroU32::new(PBKDF2_ITERATIONS)
+            .ok_or(SyncError::Crypto(CryptoErrorKind::KeyCreationFailed))?;
+        let mut key_bytes = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            iterations,
+            &pbkdf2_salt,
+            password.as_bytes(),
+            &mut key_bytes,
+        );
+
+        let unbound_key = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
             .map_err(|_| SyncError::Crypto(CryptoErrorKind::KeyCreationFailed))?;
 
-        // Generate 4-byte session salt from key hash prefix
-        let salt_digest = digest(&SHA256, key_digest.as_ref());
+        // Generate 4-byte session salt from derived key hash prefix
+        let salt_digest = digest(&SHA256, &key_bytes);
         let mut salt = [0u8; 4];
         salt.copy_from_slice(&salt_digest.as_ref()[..4]);
+
+        // Use a random 32-bit sender epoch in the upper half and start the low 32-bit sequence
+        // counter at 1. This guarantees unique nonces across host and all clients sharing the
+        // room key while enabling per-sender 64-packet sliding-window anti-replay tracking.
+        let sender_epoch = random_u32();
+        let initial_counter = ((sender_epoch as u64) << 32) | 1;
 
         Ok(Self {
             sealing_key: LessSafeKey::new(unbound_key),
             salt,
-            // Random start: host and client share the room key, so a fixed start of 1 would make
-            // both directions reuse the same (key, nonce) pairs (keystream reuse). Wrapping
-            // collision odds with a random 64-bit start are negligible.
-            packet_counter: AtomicU64::new(random_u64()),
+            packet_counter: AtomicU64::new(initial_counter),
+            replay_windows: Mutex::new(HashMap::new()),
         })
     }
 
@@ -100,11 +195,33 @@ impl RoomCryptoSession {
 
     /// Decrypts and authenticates a ciphertext buffer using the provided nonce counter and AAD.
     ///
-    /// Verifies the Poly1305 authentication tag in constant time. Returns the decrypted plaintext
-    /// or `SyncError::Crypto` if verification fails.
-    pub fn decrypt(&self, counter: u64, ciphertext_and_tag: &[u8], aad: &[u8]) -> Result<Vec<u8>, SyncError> {
+    /// Enforces a 64-packet sliding-window anti-replay check per sender epoch and verifies the
+    /// Poly1305 authentication tag in constant time. The replay window is only advanced after
+    /// authentication succeeds so forged datagrams cannot poison the window.
+    pub fn decrypt(
+        &self,
+        counter: u64,
+        ciphertext_and_tag: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, SyncError> {
         if ciphertext_and_tag.len() < AEAD_TAG_LEN {
             return Err(SyncError::Crypto(CryptoErrorKind::CiphertextTooShort));
+        }
+
+        let epoch = (counter >> 32) as u32;
+        let seq = counter as u32;
+
+        // Fast pre-check against replay window before paying decryption cost
+        {
+            let guard = self
+                .replay_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(win) = guard.get(&epoch) {
+                if !win.is_fresh(seq) {
+                    return Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected));
+                }
+            }
         }
 
         let nonce_bytes = self.make_nonce(counter);
@@ -116,8 +233,27 @@ impl RoomCryptoSession {
             .sealing_key
             .open_in_place(nonce, Aad::from(aad), &mut in_out)
             .map_err(|_| SyncError::Crypto(CryptoErrorKind::AuthenticationFailed))?;
+        let plaintext = decrypted_slice.to_vec();
 
-        Ok(decrypted_slice.to_vec())
+        // Commit counter to replay window only after AEAD verification succeeded
+        {
+            let mut guard = self
+                .replay_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.contains_key(&epoch) && guard.len() >= MAX_TRACKED_EPOCHS {
+                // Evict an arbitrary stale epoch to bound memory
+                if let Some(&evict_key) = guard.keys().next() {
+                    guard.remove(&evict_key);
+                }
+            }
+            let win = guard.entry(epoch).or_insert_with(ReplayWindow::new);
+            if !win.record(seq) {
+                return Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected));
+            }
+        }
+
+        Ok(plaintext)
     }
 }
 
@@ -149,7 +285,10 @@ mod tests {
 
         let (counter, ciphertext) = session1.encrypt(plaintext, aad).unwrap();
         let decrypt_res = session2.decrypt(counter, &ciphertext, aad);
-        assert!(decrypt_res.is_err(), "Decryption with wrong password must fail authentication");
+        assert!(
+            decrypt_res.is_err(),
+            "Decryption with wrong password must fail authentication"
+        );
     }
 
     #[test]
@@ -163,6 +302,77 @@ mod tests {
         ciphertext[0] ^= 0x01;
 
         let res = session.decrypt(counter, &ciphertext, aad);
-        assert!(res.is_err(), "Tampered ciphertext must fail Poly1305 authentication");
+        assert!(
+            res.is_err(),
+            "Tampered ciphertext must fail Poly1305 authentication"
+        );
+    }
+
+    #[test]
+    fn test_crypto_anti_replay_sliding_window() {
+        let sender = RoomCryptoSession::from_password("replay-room", "pw").unwrap();
+        let receiver = RoomCryptoSession::from_password("replay-room", "pw").unwrap();
+        let aad = b"AAD";
+
+        // Generate 70 sequential packets
+        let mut packets = Vec::new();
+        for i in 0..70u32 {
+            let msg = format!("pkt-{}", i);
+            let (ctr, ct) = sender.encrypt(msg.as_bytes(), aad).unwrap();
+            packets.push((ctr, ct, msg));
+        }
+
+        // Receive packet 0 -> OK
+        assert_eq!(
+            receiver.decrypt(packets[0].0, &packets[0].1, aad).unwrap(),
+            packets[0].2.as_bytes()
+        );
+        // Replay packet 0 -> ReplayDetected
+        assert_eq!(
+            receiver.decrypt(packets[0].0, &packets[0].1, aad),
+            Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected))
+        );
+
+        // Receive packet 69 (advances window head to 69; window covers [6..=69])
+        assert_eq!(
+            receiver.decrypt(packets[69].0, &packets[69].1, aad).unwrap(),
+            packets[69].2.as_bytes()
+        );
+
+        // Out-of-order packet 10 is within 64-packet window -> OK
+        assert_eq!(
+            receiver.decrypt(packets[10].0, &packets[10].1, aad).unwrap(),
+            packets[10].2.as_bytes()
+        );
+        // Replaying packet 10 -> ReplayDetected
+        assert_eq!(
+            receiver.decrypt(packets[10].0, &packets[10].1, aad),
+            Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected))
+        );
+
+        // Packet 5 is 64 behind 69 (outside window) -> ReplayDetected
+        assert_eq!(
+            receiver.decrypt(packets[5].0, &packets[5].1, aad),
+            Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected))
+        );
+    }
+
+    #[test]
+    fn test_forged_packet_does_not_poison_replay_window() {
+        let sender = RoomCryptoSession::from_password("forge-room", "pw").unwrap();
+        let receiver = RoomCryptoSession::from_password("forge-room", "pw").unwrap();
+        let aad = b"AAD";
+
+        let (ctr, valid_ct) = sender.encrypt(b"hello", aad).unwrap();
+        let mut forged = valid_ct.clone();
+        forged[0] ^= 0xFF;
+
+        // Forged packet with same counter fails authentication
+        assert_eq!(
+            receiver.decrypt(ctr, &forged, aad),
+            Err(SyncError::Crypto(CryptoErrorKind::AuthenticationFailed))
+        );
+        // Legitimate packet with that counter must still succeed
+        assert_eq!(receiver.decrypt(ctr, &valid_ct, aad).unwrap(), b"hello");
     }
 }

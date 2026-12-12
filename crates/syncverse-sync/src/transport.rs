@@ -133,7 +133,7 @@ impl UdpSyncTransport {
     pub fn send_packet(&self, packet: &WirePacket, target: SocketAddr) -> Result<usize, SyncError> {
         let bytes = match &self.crypto {
             Some(crypto) => packet.to_encrypted_bytes(crypto)?,
-            None => packet.to_bytes(),
+            None => packet.try_to_bytes()?,
         };
         Ok(self.socket.send_to(&bytes, target)?)
     }
@@ -146,7 +146,7 @@ impl UdpSyncTransport {
         packet: &WirePacket,
         target: SocketAddr,
     ) -> Result<usize, SyncError> {
-        Ok(self.socket.send_to(&packet.to_bytes(), target)?)
+        Ok(self.socket.send_to(&packet.try_to_bytes()?, target)?)
     }
 
     fn intercept(&self, data: &[u8], addr: SocketAddr) -> bool {
@@ -289,6 +289,21 @@ impl ClientSession {
             hello_nonce: 0,
         }
     }
+}
+
+/// Maximum age of an unanswered NTP probe before it is evicted from `pending_probes` (10 seconds).
+const PENDING_PROBE_TTL_NS: u64 = 10_000_000_000;
+
+/// Upper bound on queued internal event vectors to prevent unbounded memory growth.
+const MAX_PENDING_EVENTS: usize = 1024;
+
+/// Pushes an item onto a queue `Vec`, evicting the oldest entry if `max` is reached.
+#[inline]
+fn push_bounded<T>(vec: &mut Vec<T>, item: T, max: usize) {
+    if vec.len() >= max {
+        vec.remove(0);
+    }
+    vec.push(item);
 }
 
 /// Host watch-party server managing UDP transport, NTP timekeeping, and barrier synchronization.
@@ -479,10 +494,27 @@ impl HostServer {
         let probe_id = self.next_probe_id;
         self.next_probe_id = self.next_probe_id.wrapping_add(1);
         let t1 = self.current_server_nanos();
+        // Expire unanswered probes older than 10 seconds
+        self.pending_probes
+            .retain(|_, (_, sent_ns)| t1.saturating_sub(*sent_ns) <= PENDING_PROBE_TTL_NS);
         self.pending_probes.insert(probe_id, (target, t1));
         let packet = WirePacket::ntp_request(probe_id, t1);
         self.transport.send_packet(&packet, target)?;
         Ok(probe_id)
+    }
+
+    /// Sends an NTP RTT probe to every connected client so `client.rtt_ms` stays populated.
+    ///
+    /// Returns the number of probes successfully transmitted.
+    pub fn probe_all_clients_rtt(&mut self) -> usize {
+        let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        let mut sent = 0;
+        for addr in targets {
+            if self.send_ntp_probe_to(addr).is_ok() {
+                sent += 1;
+            }
+        }
+        sent
     }
 
     /// Returns the maximum RTT across all connected clients: $\max_i(\text{RTT}_i)$.
@@ -560,9 +592,12 @@ impl HostServer {
             }
             let is_new_client = !self.clients.contains_key(&addr);
             if is_new_client {
+                if self.clients.len() >= self.max_clients {
+                    return Ok(res);
+                }
                 let id = self.alloc_client_id(0);
                 self.clients.insert(addr, ClientSession::new(addr, id, 0));
-                self.newly_joined_peers.push(addr);
+                push_bounded(&mut self.newly_joined_peers, addr, MAX_PENDING_EVENTS);
             } else if let Some(c) = self.clients.get_mut(&addr) {
                 c.last_seen = now;
             }
@@ -575,14 +610,19 @@ impl HostServer {
                     self.transport.send_packet(&resp, addr)?;
                 }
                 PacketPayload::NtpProbeResponse(resp) => {
+                    let t4 = self.current_server_nanos();
+                    self.pending_probes
+                        .retain(|_, (_, sent_ns)| t4.saturating_sub(*sent_ns) <= PENDING_PROBE_TTL_NS);
                     if let Some((target, t1)) = self.pending_probes.remove(&resp.probe_id) {
-                        if target == addr {
-                            let t4 = self.current_server_nanos();
-                            let server_delay = t4.saturating_sub(t1);
-                            let client_proc = resp.t3_server_send_ns.saturating_sub(resp.t2_server_recv_ns);
-                            let rtt_ns = server_delay.saturating_sub(client_proc);
-                            let rtt_ms = rtt_ns / 1_000_000;
-                            self.update_client_rtt(addr, rtt_ms);
+                        if target == addr && t4 >= t1 {
+                            let server_delay = t4 - t1;
+                            let client_proc =
+                                resp.t3_server_send_ns.saturating_sub(resp.t2_server_recv_ns);
+                            if server_delay >= client_proc {
+                                let rtt_ns = server_delay - client_proc;
+                                let rtt_ms = (rtt_ns + 500_000) / 1_000_000;
+                                self.update_client_rtt(addr, rtt_ms);
+                            }
                         }
                     }
                 }
@@ -597,15 +637,19 @@ impl HostServer {
                     self.ref_media_pts_ms = seek.target_pts_ms;
                     let peer_id = self.clients.get(&addr).map(|c| c.client_id).unwrap_or(0);
                     let rate_q16 = (self.target_speed.clamp(0.1, 8.0) * 65536.0).round() as u32;
-                    self.pending_peer_controls.push((
-                        addr,
-                        PeerControlPayload {
-                            peer_id,
-                            action: PeerControlAction::Seek,
-                            media_pts_ms: seek.target_pts_ms,
-                            rate_q16,
-                        },
-                    ));
+                    push_bounded(
+                        &mut self.pending_peer_controls,
+                        (
+                            addr,
+                            PeerControlPayload {
+                                peer_id,
+                                action: PeerControlAction::Seek,
+                                media_pts_ms: seek.target_pts_ms,
+                                rate_q16,
+                            },
+                        ),
+                        MAX_PENDING_EVENTS,
+                    );
                     self.broadcast_room_state()?;
                 }
                 PacketPayload::PeerControl(ctrl) => {
@@ -613,11 +657,11 @@ impl HostServer {
                         self.newly_joined_peers.retain(|&a| a != addr);
                         self.send_welcome_to_peer(addr)?;
                     } else {
-                        self.pending_peer_controls.push((addr, *ctrl));
+                        push_bounded(&mut self.pending_peer_controls, (addr, *ctrl), MAX_PENDING_EVENTS);
                     }
                 }
                 PacketPayload::ChatMessage(chat) => {
-                    self.chat_messages.push(chat.clone());
+                    push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
                     // Relay chat message to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -631,7 +675,7 @@ impl HostServer {
                 }
                 PacketPayload::PeerStatus(status) => {
                     if let Some(client) = self.clients.get_mut(&addr) {
-                        client.client_id = status.client_id;
+                        // Do NOT overwrite host-assigned client.client_id from peer-supplied status
                         client.has_media = status.has_media;
                         client.is_user_ready = status.is_ready;
                         client.duration_ms = status.duration_ms;
@@ -652,7 +696,7 @@ impl HostServer {
                     }
                 }
                 PacketPayload::Reaction(reaction) => {
-                    self.reactions.push(reaction.clone());
+                    push_bounded(&mut self.reactions, reaction.clone(), MAX_PENDING_EVENTS);
                     // Relay reaction to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -877,7 +921,12 @@ impl HostServer {
 
     fn build_room_state_packet(&self) -> WirePacket {
         let wall_ms = self.current_server_wall_ms();
-        let speed_q16 = (self.target_speed.clamp(0.1, 8.0) * 65536.0).round() as u32;
+        let clamped_speed = if self.target_speed.is_finite() {
+            self.target_speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let speed_q16 = (clamped_speed * 65536.0).round() as u32;
         WirePacket::room_state(
             self.room_sequence,
             self.ref_media_pts_ms,
@@ -975,16 +1024,7 @@ impl HostServer {
     /// Broadcasts authoritative `RoomState` updates to all registered clients.
     pub fn broadcast_room_state(&mut self) -> Result<usize, SyncError> {
         self.room_sequence = self.room_sequence.wrapping_add(1);
-        let wall_ms = self.current_server_wall_ms();
-        let speed_q16 = (self.target_speed * 65536.0) as u32;
-
-        let packet = WirePacket::room_state(
-            self.room_sequence,
-            self.ref_media_pts_ms,
-            speed_q16,
-            wall_ms,
-            self.is_paused,
-        );
+        let packet = self.build_room_state_packet();
 
         let mut sent_count = 0;
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
@@ -1172,6 +1212,7 @@ pub struct ClientNode {
     filter: Rfc5905Filter,
     pll: PllSpeedController,
     barrier: BarrierStateMachine,
+    barrier_session_id: Option<u32>,
     pending_probes: HashMap<u32, u64>,
     next_probe_id: u32,
     latest_room_state: Option<RoomState>,
@@ -1237,6 +1278,7 @@ impl ClientNode {
             filter: Rfc5905Filter::default(),
             pll: PllSpeedController::new(),
             barrier: BarrierStateMachine::default(),
+            barrier_session_id: None,
             pending_probes: HashMap::new(),
             next_probe_id: 1,
             latest_room_state: None,
@@ -1510,6 +1552,9 @@ impl ClientNode {
         self.next_probe_id = self.next_probe_id.wrapping_add(1);
 
         let t1 = self.current_local_nanos();
+        // Expire unanswered probes older than 10 seconds
+        self.pending_probes
+            .retain(|_, sent_ns| t1.saturating_sub(*sent_ns) <= PENDING_PROBE_TTL_NS);
         self.pending_probes.insert(probe_id, t1);
 
         let packet = WirePacket::ntp_request(probe_id, t1);
@@ -1633,8 +1678,24 @@ impl ClientNode {
                     }
                     PacketPayload::BarrierPrepare(prep) => {
                         if (packet.flags & FLAG_BARRIER_COMMIT) != 0 {
-                            // Phase 3: Server commit confirmation
-                            self.barrier.commit(prep.target_unpause_server_ms);
+                            // Phase 3: Server commit confirmation (must match active barrier session if armed)
+                            let session_matches = self
+                                .barrier_session_id
+                                .is_none_or(|sid| sid == prep.session_id);
+                            if session_matches {
+                                self.barrier_session_id = Some(prep.session_id);
+                                if self.scheduled_unpause_local_ms.is_none() {
+                                    let theta_hat_ms =
+                                        self.filter.get_filtered_offset().unwrap_or(0.0)
+                                            / 1_000_000.0;
+                                    let target_local_ms = ((prep.target_unpause_server_ms as f64)
+                                        - theta_hat_ms)
+                                        .max(0.0)
+                                        as u64;
+                                    self.scheduled_unpause_local_ms = Some(target_local_ms);
+                                }
+                                self.barrier.commit(prep.target_unpause_server_ms);
+                            }
                         } else {
                             // Phase 1: Server prepare broadcast
                             // Translate target server timestamp to local wall time:
@@ -1642,8 +1703,10 @@ impl ClientNode {
                             let theta_hat_ms =
                                 self.filter.get_filtered_offset().unwrap_or(0.0) / 1_000_000.0;
                             let target_local_ms =
-                                ((prep.target_unpause_server_ms as f64) - theta_hat_ms).max(0.0) as u64;
+                                ((prep.target_unpause_server_ms as f64) - theta_hat_ms).max(0.0)
+                                    as u64;
 
+                            self.barrier_session_id = Some(prep.session_id);
                             self.scheduled_unpause_local_ms = Some(target_local_ms);
                             self.barrier.client_ready(self.client_id as u64);
 
@@ -1661,27 +1724,32 @@ impl ClientNode {
                         self.pll.reset();
                     }
                     PacketPayload::ChatMessage(chat) => {
-                        self.chat_messages.push(chat.clone());
+                        push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
                     }
                     PacketPayload::PeerStatus(status) => {
                         self.peer_statuses.insert(status.client_id, status.clone());
-                        self.pending_peer_statuses.push(status.clone());
+                        push_bounded(
+                            &mut self.pending_peer_statuses,
+                            status.clone(),
+                            MAX_PENDING_EVENTS,
+                        );
                     }
                     PacketPayload::NtpProbeRequest(req) => {
                         let t2 = self.current_local_nanos();
                         let t3 = self.current_local_nanos();
-                        let resp = WirePacket::ntp_response(req.probe_id, req.t1_client_send_ns, t2, t3);
+                        let resp =
+                            WirePacket::ntp_response(req.probe_id, req.t1_client_send_ns, t2, t3);
                         let _ = self.transport.send_packet(&resp, self.host_addr);
                     }
                     PacketPayload::Reaction(reaction) => {
-                        self.reactions.push(reaction.clone());
+                        push_bounded(&mut self.reactions, reaction.clone(), MAX_PENDING_EVENTS);
                     }
                     PacketPayload::Bye(bye)
                         if bye.reason == ByeReason::Leave && bye.client_id != self.client_id =>
                     {
                         // Host relays "peer X left" so room lists drop departed peers.
                         self.peer_statuses.remove(&bye.client_id);
-                        self.departed_peers.push(bye.client_id);
+                        push_bounded(&mut self.departed_peers, bye.client_id, MAX_PENDING_EVENTS);
                     }
                     _ => {}
                 }
@@ -1908,11 +1976,16 @@ impl ClientNode {
         self.scheduled_unpause_local_ms
     }
 
-    /// Checks if the scheduled local unpause instant has arrived.
+    /// Checks if the scheduled local unpause instant has arrived and the barrier is committed.
     pub fn check_scheduled_unpause(&mut self) -> bool {
+        if !matches!(self.barrier.phase(), BarrierPhase::Committed { .. }) {
+            return false;
+        }
         if let Some(target_ms) = self.scheduled_unpause_local_ms {
             if self.current_local_wall_ms() >= target_ms {
                 self.scheduled_unpause_local_ms = None;
+                self.barrier_session_id = None;
+                self.barrier = BarrierStateMachine::default();
                 self.is_playing = true;
                 return true;
             }
@@ -2257,7 +2330,8 @@ mod tests {
         while c2.poll_and_process().unwrap().is_some() {}
         assert_eq!(c2.latest_room_state().unwrap().tau_ref_media_ms, 12_345);
         assert_eq!(c2.get_peer_status(0).unwrap().username, "HostUser");
-        assert_eq!(c2.get_peer_status(10).unwrap().username, "Alice");
+        // Host preserves its assigned client_id (1) rather than letting PeerStatus overwrite it with 10
+        assert_eq!(c2.get_peer_status(1).unwrap().username, "Alice");
 
         // 3. PeerControl & SeekCommand queuing on Host
         c2.send_peer_control(PeerControlAction::Pause, 12_500, 1.0)

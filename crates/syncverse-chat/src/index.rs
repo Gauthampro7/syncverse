@@ -9,10 +9,19 @@ pub const STOP_WORDS: &[&str] = &[
     "in", "of", "it", "this", "that", "with", "as", "by",
 ];
 
-/// Returns true if a character belongs to the CJK Unified Ideographs block (U+4E00..U+9FFF).
+/// Returns true if a character belongs to CJK Ideographs (Basic / Extension A / Compatibility),
+/// Japanese Hiragana/Katakana, or Korean Hangul syllables.
 #[inline]
 pub fn is_cjk(ch: char) -> bool {
-    matches!(ch as u32, 0x4E00..=0x9FFF)
+    matches!(
+        ch as u32,
+        0x3040..=0x309F // Hiragana
+        | 0x30A0..=0x30FF // Katakana
+        | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
 }
 
 /// Tokenizes text into search tokens adhering to the OpenSpec specification:
@@ -26,8 +35,6 @@ pub fn tokenize_spec(text: &str) -> Vec<String> {
     let n = chars.len();
     let mut tokens = Vec::new();
     let mut i = 0;
-
-    let stop_words_set: BTreeSet<&str> = STOP_WORDS.iter().copied().collect();
 
     while i < n {
         let ch = chars[i];
@@ -61,7 +68,7 @@ pub fn tokenize_spec(text: &str) -> Vec<String> {
             }
             if !word.is_empty() {
                 let char_len = word.chars().count();
-                if (2..=48).contains(&char_len) && !stop_words_set.contains(word.as_str()) {
+                if (2..=48).contains(&char_len) && !STOP_WORDS.contains(&word.as_str()) {
                     tokens.push(word);
                 }
             }
@@ -89,15 +96,21 @@ impl InvertedIndexFts {
         Self::default()
     }
 
-    /// Indexes a chat record into both the inverted FTS index and spatial timeline index.
+    /// Indexes a chat record into both the inverted FTS index (body + sender_name) and spatial timeline index.
     pub fn insert(&mut self, record: ChatRecord) -> usize {
         let idx = self.records.len();
 
-        // 1. Index full-text tokens if text message
+        // 1. Index full-text tokens from both payload text and sender_name
+        let mut unique_tokens = BTreeSet::new();
         if let Ok(text) = std::str::from_utf8(&record.payload) {
-            let tokens = tokenize_spec(text);
-            let mut unique_tokens = BTreeSet::new();
-            for token in tokens {
+            for token in tokenize_spec(text) {
+                if unique_tokens.insert(token.clone()) {
+                    self.postings.entry(token).or_default().push(idx);
+                }
+            }
+        }
+        if !record.sender_name.is_empty() {
+            for token in tokenize_spec(&record.sender_name) {
                 if unique_tokens.insert(token.clone()) {
                     self.postings.entry(token).or_default().push(idx);
                 }
@@ -116,57 +129,68 @@ impl InvertedIndexFts {
         idx
     }
 
-    /// Executes a multi-term Boolean AND search across posting lists.
-    ///
-    /// Returns matching chat records in chronological order.
-    pub fn search(&self, query: &str) -> Vec<&ChatRecord> {
+    /// Executes a multi-term Boolean AND search across posting lists, intersecting the
+    /// shortest posting lists first, and returns `(true_record_index, &ChatRecord)` pairs.
+    pub fn search_with_indices(&self, query: &str) -> Vec<(usize, &ChatRecord)> {
         let query_tokens = tokenize_spec(query);
         if query_tokens.is_empty() {
             return Vec::new();
         }
 
-        let mut matching_indices: Option<Vec<usize>> = None;
-
-        for term in query_tokens {
-            let term_postings = match self.postings.get(&term) {
-                Some(p) => p,
+        let mut lists: Vec<&Vec<usize>> = Vec::with_capacity(query_tokens.len());
+        for term in &query_tokens {
+            match self.postings.get(term) {
+                Some(p) => lists.push(p),
                 None => return Vec::new(), // Term not found anywhere -> AND query yields empty
-            };
-
-            matching_indices = match matching_indices {
-                None => Some(term_postings.clone()),
-                Some(current) => {
-                    // Linear two-pointer intersection in O(|L1| + |L2|)
-                    let mut intersected = Vec::new();
-                    let mut i = 0;
-                    let mut j = 0;
-                    while i < current.len() && j < term_postings.len() {
-                        if current[i] == term_postings[j] {
-                            intersected.push(current[i]);
-                            i += 1;
-                            j += 1;
-                        } else if current[i] < term_postings[j] {
-                            i += 1;
-                        } else {
-                            j += 1;
-                        }
-                    }
-                    Some(intersected)
-                }
-            };
+            }
         }
 
-        matching_indices
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|&idx| {
+        // Intersect shortest posting lists first to minimize work
+        lists.sort_by_key(|p| p.len());
+
+        let mut current: Vec<usize> = lists[0].clone();
+        for term_postings in &lists[1..] {
+            if current.is_empty() {
+                break;
+            }
+            // Linear two-pointer intersection in O(|L1| + |L2|)
+            let mut intersected = Vec::with_capacity(current.len().min(term_postings.len()));
+            let mut i = 0;
+            let mut j = 0;
+            while i < current.len() && j < term_postings.len() {
+                if current[i] == term_postings[j] {
+                    intersected.push(current[i]);
+                    i += 1;
+                    j += 1;
+                } else if current[i] < term_postings[j] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            current = intersected;
+        }
+
+        current
+            .into_iter()
+            .filter_map(|idx| {
                 let rec = &self.records[idx];
                 if rec.flags & 1 == 0 {
-                    Some(rec)
+                    Some((idx, rec))
                 } else {
                     None
                 }
             })
+            .collect()
+    }
+
+    /// Executes a multi-term Boolean AND search across posting lists.
+    ///
+    /// Returns matching chat records in chronological order.
+    pub fn search(&self, query: &str) -> Vec<&ChatRecord> {
+        self.search_with_indices(query)
+            .into_iter()
+            .map(|(_, rec)| rec)
             .collect()
     }
 

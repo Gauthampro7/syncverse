@@ -51,6 +51,9 @@ pub enum CryptoErrorKind {
     /// Plaintext packet received on an encrypted transport.
     #[error("unencrypted packet rejected on encrypted room session")]
     PlaintextRejected,
+    /// Replayed or out-of-window packet nonce counter rejected by anti-replay filter.
+    #[error("replayed or out-of-window packet counter rejected")]
+    ReplayDetected,
 }
 
 /// Error variants encountered during network clock synchronization.
