@@ -8,6 +8,7 @@ pub mod dialogs;
 pub mod drag_drop;
 pub mod effects_dialog;
 pub mod file_dialog;
+pub mod gpu_video;
 pub mod inhibit;
 pub mod jump_time;
 pub mod media_info;
@@ -40,6 +41,11 @@ pub use dialogs::{
 pub use drag_drop::{is_supported_media, DragDropHandler, SUPPORTED_EXTENSIONS};
 pub use effects_dialog::{EffectsAction, EffectsDialog, EffectsTab};
 pub use file_dialog::FileDialogManager;
+pub use gpu_video::{
+    convert_planar_frame_cpu, create_gpu_video_paint_callback, init_gpu_video_resources,
+    GpuVideoCallback, GpuVideoPresenter, GpuVideoResources, ToneMapOperator, VideoShaderUniforms,
+    GPU_VIDEO_WGSL,
+};
 pub use inhibit::IdleInhibitor;
 pub use jump_time::{parse_time_input, JumpToTimeDialog};
 pub use media_info::{format_file_size, MediaInfoContext, MediaInfoDialog};
@@ -68,5 +74,6 @@ pub use updater::{
 };
 pub use video_effects::VideoColorAdjustments;
 pub use viewport::{
-    VideoTextureBuffer, VideoViewport, ViewportAction, ViewportDisplayMode, ViewportGeometry,
+    VideoFrameSource, VideoTextureBuffer, VideoViewport, ViewportAction, ViewportDisplayMode,
+    ViewportGeometry,
 };

@@ -1,0 +1,1630 @@
+//! Hardware-accelerated `wgpu` planar YUV/NV12/P010LE video rendering pipeline with
+//! ITU-R BT.601/BT.709/BT.2020 matrices, PQ/HLG HDR-to-SDR tone-mapping, GPU color
+//! adjustments, and automatic CPU RGBA `egui::TextureHandle` fallback.
+
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use eframe::egui_wgpu;
+use eframe::wgpu;
+use egui::{Color32, ColorImage, PaintCallback, Rect, TextureHandle, TextureOptions, Ui};
+use syncverse_codecs::{
+    PlanarPixelFormat, VideoColorRange, VideoColorSpace, VideoColorimetry, VideoFramePlanar,
+    VideoFrameRGBA, VideoTransferFunction,
+};
+
+use crate::gui::video_effects::VideoColorAdjustments;
+
+/// Pixel format discriminant for 8-bit tri-planar YUV 4:2:0 (`I420`).
+pub const SHADER_PIXEL_FORMAT_I420: u32 = 0;
+/// Pixel format discriminant for 8-bit bi-planar `NV12`.
+pub const SHADER_PIXEL_FORMAT_NV12: u32 = 1;
+/// Pixel format discriminant for 10-bit MSB-aligned bi-planar `P010LE`.
+pub const SHADER_PIXEL_FORMAT_P010LE: u32 = 2;
+
+/// Color space discriminant for ITU-R BT.601.
+pub const SHADER_COLOR_SPACE_BT601: u32 = 0;
+/// Color space discriminant for ITU-R BT.709.
+pub const SHADER_COLOR_SPACE_BT709: u32 = 1;
+/// Color space discriminant for ITU-R BT.2020 (NCL / CL).
+pub const SHADER_COLOR_SPACE_BT2020: u32 = 2;
+
+/// Color range discriminant for TV/Video limited range (`16..=235`, `16..=240`).
+pub const SHADER_RANGE_LIMITED: u32 = 0;
+/// Color range discriminant for PC/JPEG full range (`0..=255`).
+pub const SHADER_RANGE_FULL: u32 = 1;
+
+/// Transfer function discriminant for SDR gamma.
+pub const SHADER_TRANSFER_SDR: u32 = 0;
+/// Transfer function discriminant for PQ (SMPTE ST 2084 / HDR10).
+pub const SHADER_TRANSFER_PQ: u32 = 1;
+/// Transfer function discriminant for HLG (ARIB STD-B67 / BT.2100).
+pub const SHADER_TRANSFER_HLG: u32 = 2;
+/// Transfer function discriminant for linear light.
+pub const SHADER_TRANSFER_LINEAR: u32 = 3;
+
+/// Default SDR reference diffuse white luminance in nits (ITU-R BT.2408).
+pub const DEFAULT_SDR_WHITE_NITS: f32 = 203.0;
+/// Default HDR mastering peak luminance in nits.
+pub const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
+
+/// HDR-to-SDR tone-mapping operator applied in both the WGSL shader and CPU fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToneMapOperator {
+    /// No tone-mapping (used for SDR content or pass-through).
+    None,
+    /// Hable / Uncharted 2 filmic shoulder curve (default for HDR content).
+    #[default]
+    Hable,
+    /// Extended Reinhard luminance tone-mapping operator.
+    Reinhard,
+}
+
+impl ToneMapOperator {
+    /// Returns the WGSL uniform scalar discriminant for this operator.
+    #[inline]
+    pub const fn as_shader_f32(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Hable => 1.0,
+            Self::Reinhard => 2.0,
+        }
+    }
+}
+
+/// WGSL vertex + fragment shader performing planar YUV (`I420`/`NV12`/`P010LE`) → RGB
+/// conversion with BT.601/BT.709/BT.2020 matrices, limited/full range scaling,
+/// PQ/HLG HDR-to-SDR tone-mapping (Hable & Reinhard), and GPU color adjustments.
+pub const GPU_VIDEO_WGSL: &str = r#"
+struct VideoUniforms {
+    // x: pixel_format (0=I420, 1=NV12, 2=P010LE)
+    // y: color_space  (0=BT.601, 1=BT.709, 2=BT.2020)
+    // z: color_range  (0=Limited, 1=Full)
+    // w: transfer_fn  (0=SDR, 1=PQ, 2=HLG, 3=Linear)
+    color_params: vec4<u32>,
+    // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard)
+    // y: sdr_white_nits (203.0)
+    // z: hdr_peak_nits (1000.0)
+    // w: output_is_srgb (1.0 if sRGB framebuffer, 0.0 if gamma)
+    tonemap_params: vec4<f32>,
+    // x: brightness, y: contrast, z: saturation, w: inv_gamma
+    adjustments: vec4<f32>,
+    // xy: y plane active UV scale, zw: chroma plane active UV scale
+    tex_uv_scale: vec4<f32>,
+    // x: width, y: height, z: chroma_width, w: chroma_height
+    frame_dims: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: VideoUniforms;
+@group(0) @binding(1) var tex_y: texture_2d<f32>;
+@group(0) @binding(2) var tex_uv: texture_2d<f32>;
+@group(0) @binding(3) var tex_v: texture_2d<f32>;
+@group(0) @binding(4) var video_sampler: sampler;
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
+    var positions = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+    );
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 1.0),
+    );
+
+    var out: VertexOut;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.uv = uvs[vertex_index];
+    return out;
+}
+
+fn decode_u16_le(lo_norm: f32, hi_norm: f32) -> f32 {
+    return (lo_norm * 255.0 + hi_norm * 65280.0) / 65535.0;
+}
+
+fn sample_p010_y(uv: vec2<f32>) -> f32 {
+    let dims = max(u.frame_dims.xy, vec2<f32>(1.0, 1.0));
+    let coord = clamp(uv * dims - vec2<f32>(0.5, 0.5), vec2<f32>(0.0, 0.0), dims - vec2<f32>(1.0, 1.0));
+    let p0 = vec2<i32>(floor(coord));
+    let p1 = min(p0 + vec2<i32>(1, 1), vec2<i32>(dims) - vec2<i32>(1, 1));
+    let f = fract(coord);
+
+    let s00 = textureLoad(tex_y, p0, 0);
+    let s10 = textureLoad(tex_y, vec2<i32>(p1.x, p0.y), 0);
+    let s01 = textureLoad(tex_y, vec2<i32>(p0.x, p1.y), 0);
+    let s11 = textureLoad(tex_y, p1, 0);
+
+    let y00 = decode_u16_le(s00.x, s00.y);
+    let y10 = decode_u16_le(s10.x, s10.y);
+    let y01 = decode_u16_le(s01.x, s01.y);
+    let y11 = decode_u16_le(s11.x, s11.y);
+
+    return mix(mix(y00, y10, f.x), mix(y01, y11, f.x), f.y);
+}
+
+fn sample_p010_uv(uv: vec2<f32>) -> vec2<f32> {
+    let dims = max(u.frame_dims.zw, vec2<f32>(1.0, 1.0));
+    let coord = clamp(uv * dims - vec2<f32>(0.5, 0.5), vec2<f32>(0.0, 0.0), dims - vec2<f32>(1.0, 1.0));
+    let p0 = vec2<i32>(floor(coord));
+    let p1 = min(p0 + vec2<i32>(1, 1), vec2<i32>(dims) - vec2<i32>(1, 1));
+    let f = fract(coord);
+
+    let s00 = textureLoad(tex_uv, p0, 0);
+    let s10 = textureLoad(tex_uv, vec2<i32>(p1.x, p0.y), 0);
+    let s01 = textureLoad(tex_uv, vec2<i32>(p0.x, p1.y), 0);
+    let s11 = textureLoad(tex_uv, p1, 0);
+
+    let c00 = vec2<f32>(decode_u16_le(s00.x, s00.y), decode_u16_le(s00.z, s00.w));
+    let c10 = vec2<f32>(decode_u16_le(s10.x, s10.y), decode_u16_le(s10.z, s10.w));
+    let c01 = vec2<f32>(decode_u16_le(s01.x, s01.y), decode_u16_le(s01.z, s01.w));
+    let c11 = vec2<f32>(decode_u16_le(s11.x, s11.y), decode_u16_le(s11.z, s11.w));
+
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+fn pq_eotf_nits(v_in: vec3<f32>) -> vec3<f32> {
+    let m1: f32 = 0.1593017578125;
+    let m2: f32 = 78.84375;
+    let c1: f32 = 0.8359375;
+    let c2: f32 = 18.8515625;
+    let c3: f32 = 18.6875;
+
+    let v = clamp(v_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let p = pow(v, vec3<f32>(1.0 / m2));
+    let num = max(p - vec3<f32>(c1), vec3<f32>(0.0));
+    let den = max(vec3<f32>(c2) - vec3<f32>(c3) * p, vec3<f32>(1e-6));
+    return pow(num / den, vec3<f32>(1.0 / m1)) * 10000.0;
+}
+
+fn hlg_inverse_oetf_channel(v: f32) -> f32 {
+    let a: f32 = 0.17883277;
+    let b: f32 = 0.28466892;
+    let c: f32 = 0.55991073;
+    let clamped = clamp(v, 0.0, 1.0);
+    if (clamped <= 0.5) {
+        return (clamped * clamped) / 3.0;
+    }
+    return (exp((clamped - c) / a) + b) / 12.0;
+}
+
+fn hlg_inverse_oetf(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        hlg_inverse_oetf_channel(v.x),
+        hlg_inverse_oetf_channel(v.y),
+        hlg_inverse_oetf_channel(v.z),
+    );
+}
+
+fn hable_partial(x: vec3<f32>) -> vec3<f32> {
+    let a: f32 = 0.15;
+    let b: f32 = 0.50;
+    let c: f32 = 0.10;
+    let d: f32 = 0.20;
+    let e: f32 = 0.02;
+    let f: f32 = 0.30;
+    return ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - (e / f);
+}
+
+fn tonemap_hable(color: vec3<f32>) -> vec3<f32> {
+    let exposure_bias: f32 = 2.0;
+    let curr = hable_partial(max(color, vec3<f32>(0.0)) * exposure_bias);
+    let white_scale = vec3<f32>(1.0) / hable_partial(vec3<f32>(11.2));
+    return clamp(curr * white_scale, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn tonemap_reinhard(color: vec3<f32>) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    return clamp(c / (vec3<f32>(1.0) + c), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(rgb.x),
+        linear_to_srgb_channel(rgb.y),
+        linear_to_srgb_channel(rgb.z),
+    );
+}
+
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(rgb.x),
+        srgb_to_linear_channel(rgb.y),
+        srgb_to_linear_channel(rgb.z),
+    );
+}
+
+fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
+    let r =  1.6604910 * rgb.x - 0.5876411 * rgb.y - 0.0728499 * rgb.z;
+    let g = -0.1245505 * rgb.x + 1.1328999 * rgb.y - 0.0083494 * rgb.z;
+    let b = -0.0181508 * rgb.x - 0.1005789 * rgb.y + 1.1187297 * rgb.z;
+    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let y_uv = in.uv * u.tex_uv_scale.xy;
+    let c_uv = in.uv * u.tex_uv_scale.zw;
+
+    var y_raw: f32 = 0.0;
+    var cb_raw: f32 = 0.5;
+    var cr_raw: f32 = 0.5;
+
+    let fmt = u.color_params.x;
+    if (fmt == 0u) {
+        // I420 (8-bit tri-planar)
+        y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        cb_raw = textureSample(tex_uv, video_sampler, c_uv).x;
+        cr_raw = textureSample(tex_v, video_sampler, c_uv).x;
+    } else if (fmt == 1u) {
+        // NV12 (8-bit bi-planar)
+        y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        let uv_sample = textureSample(tex_uv, video_sampler, c_uv).xy;
+        cb_raw = uv_sample.x;
+        cr_raw = uv_sample.y;
+    } else {
+        // P010LE (10-bit MSB-aligned bi-planar packed in Rg8Unorm / Rgba8Unorm)
+        y_raw = sample_p010_y(in.uv);
+        let uv_sample = sample_p010_uv(in.uv);
+        cb_raw = uv_sample.x;
+        cr_raw = uv_sample.y;
+    }
+
+    // Quantization range rescaling (0 = Limited, 1 = Full)
+    var y_val: f32 = y_raw;
+    var cb: f32 = cb_raw - 0.5;
+    var cr: f32 = cr_raw - 0.5;
+    if (u.color_params.z == 0u) {
+        y_val = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+        cb = (cb_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+        cr = (cr_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+    }
+
+    // YCbCr -> R'G'B' matrix (0 = BT.601, 1 = BT.709, 2 = BT.2020)
+    var rgb: vec3<f32>;
+    let space = u.color_params.y;
+    if (space == 0u) {
+        rgb = vec3<f32>(
+            y_val + 1.402000 * cr,
+            y_val - 0.344136 * cb - 0.714136 * cr,
+            y_val + 1.772000 * cb,
+        );
+    } else if (space == 2u) {
+        rgb = vec3<f32>(
+            y_val + 1.474600 * cr,
+            y_val - 0.164553 * cb - 0.571353 * cr,
+            y_val + 1.881400 * cb,
+        );
+    } else {
+        rgb = vec3<f32>(
+            y_val + 1.574800 * cr,
+            y_val - 0.187324 * cb - 0.468124 * cr,
+            y_val + 1.855600 * cb,
+        );
+    }
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // HDR EOTF + BT.2020->BT.709 gamut mapping + SDR tone-mapping
+    let transfer = u.color_params.w;
+    if (transfer == 1u || transfer == 2u || transfer == 3u) {
+        let sdr_white = max(u.tonemap_params.y, 80.0);
+        var linear_rgb: vec3<f32>;
+        if (transfer == 1u) {
+            linear_rgb = pq_eotf_nits(rgb) / sdr_white;
+        } else if (transfer == 2u) {
+            linear_rgb = hlg_inverse_oetf(rgb) * (max(u.tonemap_params.z, 203.0) / sdr_white);
+        } else {
+            linear_rgb = rgb;
+        }
+
+        if (space == 2u) {
+            linear_rgb = bt2020_to_bt709(linear_rgb);
+        }
+
+        let tm_mode = u.tonemap_params.x;
+        if (tm_mode > 1.5) {
+            linear_rgb = tonemap_reinhard(linear_rgb);
+        } else if (tm_mode > 0.5) {
+            linear_rgb = tonemap_hable(linear_rgb);
+        } else {
+            linear_rgb = clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        rgb = linear_to_srgb(linear_rgb);
+    }
+
+    // GPU-side Brightness / Contrast / Gamma / Saturation adjustments
+    let brightness = u.adjustments.x;
+    let contrast = u.adjustments.y;
+    let saturation = u.adjustments.z;
+    let inv_gamma = u.adjustments.w;
+
+    rgb = clamp((rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5 + brightness), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (abs(inv_gamma - 1.0) > 0.001) {
+        rgb = pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(inv_gamma));
+    }
+    if (abs(saturation - 1.0) > 0.001) {
+        let luma = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+        rgb = clamp(mix(vec3<f32>(luma), rgb, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    // Convert to linear light if presenting into an sRGB-aware framebuffer
+    if (u.tonemap_params.w > 0.5) {
+        rgb = srgb_to_linear(rgb);
+    }
+
+    return vec4<f32>(rgb, 1.0);
+}
+"#;
+
+/// 16-byte WGSL std140-aligned uniform buffer uploaded to the GPU video shader.
+///
+/// Exact memory size: `5 * 16 = 80` bytes (strictly aligned to 16-byte uniform boundaries).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct VideoShaderUniforms {
+    /// `[pixel_format, color_space, color_range, transfer_fn]`.
+    pub color_params: [u32; 4],
+    /// `[tonemap_mode, sdr_white_nits, hdr_peak_nits, output_is_srgb]`.
+    pub tonemap_params: [f32; 4],
+    /// `[brightness, contrast, saturation, inv_gamma]`.
+    pub adjustments: [f32; 4],
+    /// `[y_u_scale, y_v_scale, chroma_u_scale, chroma_v_scale]`.
+    pub tex_uv_scale: [f32; 4],
+    /// `[width, height, chroma_width, chroma_height]`.
+    pub frame_dims: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>() == 80);
+const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>().is_multiple_of(16));
+
+impl VideoShaderUniforms {
+    /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`80` bytes).
+    pub const SIZE_BYTES: usize = 80;
+
+    /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, and tone-mapper.
+    pub fn from_frame(
+        frame: &VideoFramePlanar,
+        adjustments: &VideoColorAdjustments,
+        tonemap: ToneMapOperator,
+        output_is_srgb: bool,
+    ) -> Self {
+        let pixel_format = match frame.format {
+            PlanarPixelFormat::Yuv420p8 => SHADER_PIXEL_FORMAT_I420,
+            PlanarPixelFormat::Nv12 => SHADER_PIXEL_FORMAT_NV12,
+            PlanarPixelFormat::P010Le => SHADER_PIXEL_FORMAT_P010LE,
+        };
+
+        let effective_space = frame.colorimetry.effective_color_space(frame.height);
+        let color_space = match effective_space {
+            VideoColorSpace::Bt601 => SHADER_COLOR_SPACE_BT601,
+            VideoColorSpace::Bt709 | VideoColorSpace::Unspecified => SHADER_COLOR_SPACE_BT709,
+            VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl => SHADER_COLOR_SPACE_BT2020,
+        };
+
+        let color_range = if frame.colorimetry.is_full_range() {
+            SHADER_RANGE_FULL
+        } else {
+            SHADER_RANGE_LIMITED
+        };
+
+        let transfer_fn = match frame.colorimetry.transfer {
+            VideoTransferFunction::Sdr | VideoTransferFunction::Unspecified => SHADER_TRANSFER_SDR,
+            VideoTransferFunction::Pq => SHADER_TRANSFER_PQ,
+            VideoTransferFunction::Hlg => SHADER_TRANSFER_HLG,
+            VideoTransferFunction::Linear => SHADER_TRANSFER_LINEAR,
+        };
+
+        let effective_tonemap = if frame.colorimetry.is_hdr() {
+            tonemap
+        } else {
+            ToneMapOperator::None
+        };
+
+        let adj = if adjustments.enabled {
+            let gamma = adjustments.gamma.clamp(0.2, 2.5);
+            let inv_gamma = if (gamma - 1.0).abs() > 0.005 {
+                1.0 / gamma
+            } else {
+                1.0
+            };
+            [
+                adjustments.brightness.clamp(-1.0, 1.0),
+                adjustments.contrast.clamp(0.0, 2.0),
+                adjustments.saturation.clamp(0.0, 3.0),
+                inv_gamma,
+            ]
+        } else {
+            [0.0, 1.0, 1.0, 1.0]
+        };
+
+        let chroma_w = frame.width.div_ceil(2).max(1);
+        let chroma_h = frame.height.div_ceil(2).max(1);
+
+        Self {
+            color_params: [pixel_format, color_space, color_range, transfer_fn],
+            tonemap_params: [
+                effective_tonemap.as_shader_f32(),
+                DEFAULT_SDR_WHITE_NITS,
+                DEFAULT_HDR_PEAK_NITS,
+                if output_is_srgb { 1.0 } else { 0.0 },
+            ],
+            adjustments: adj,
+            tex_uv_scale: [1.0, 1.0, 1.0, 1.0],
+            frame_dims: [
+                frame.width.max(1) as f32,
+                frame.height.max(1) as f32,
+                chroma_w as f32,
+                chroma_h as f32,
+            ],
+        }
+    }
+
+    /// Serializes the uniform struct into little-endian bytes conforming to WGSL std140 layout
+    /// without using any `unsafe` transmutation.
+    pub fn to_bytes(&self) -> [u8; Self::SIZE_BYTES] {
+        let mut out = [0u8; Self::SIZE_BYTES];
+        let mut offset = 0usize;
+
+        for word in self.color_params {
+            out[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            offset += 4;
+        }
+        for group in [
+            self.tonemap_params,
+            self.adjustments,
+            self.tex_uv_scale,
+            self.frame_dims,
+        ] {
+            for val in group {
+                out[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+                offset += 4;
+            }
+        }
+        debug_assert_eq!(offset, Self::SIZE_BYTES);
+        out
+    }
+}
+
+/// Cached GPU texture geometry key used to detect when plane textures need reallocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlaneTextureKey {
+    width: u32,
+    height: u32,
+    format: PlanarPixelFormat,
+}
+
+/// Persistent `wgpu` pipeline and plane textures stored inside `egui_wgpu::CallbackResources`.
+pub struct GpuVideoResources {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    tex_y: wgpu::Texture,
+    tex_uv: wgpu::Texture,
+    tex_v: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    current_key: Option<PlaneTextureKey>,
+    target_is_srgb: bool,
+}
+
+impl GpuVideoResources {
+    /// Creates the `wgpu` shader module, bind group layout, render pipeline, and initial dummy textures.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("syncverse_gpu_video_shader"),
+            source: wgpu::ShaderSource::Wgsl(GPU_VIDEO_WGSL.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("syncverse_gpu_video_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(VideoShaderUniforms::SIZE_BYTES as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("syncverse_gpu_video_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("syncverse_gpu_video_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("syncverse_gpu_video_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("syncverse_gpu_video_uniforms"),
+            size: VideoShaderUniforms::SIZE_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let tex_y = Self::create_plane_texture(device, "syncverse_y", 1, 1, wgpu::TextureFormat::R8Unorm);
+        let tex_uv = Self::create_plane_texture(device, "syncverse_uv", 1, 1, wgpu::TextureFormat::R8Unorm);
+        let tex_v = Self::create_plane_texture(device, "syncverse_v", 1, 1, wgpu::TextureFormat::R8Unorm);
+
+        let bind_group = Self::create_bind_group(
+            device,
+            &bind_group_layout,
+            &uniform_buffer,
+            &tex_y,
+            &tex_uv,
+            &tex_v,
+            &sampler,
+        );
+
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            uniform_buffer,
+            tex_y,
+            tex_uv,
+            tex_v,
+            bind_group,
+            current_key: None,
+            target_is_srgb: target_format.is_srgb(),
+        }
+    }
+
+    /// Returns whether the bound `wgpu` presentation target uses an sRGB framebuffer.
+    #[inline]
+    pub fn target_is_srgb(&self) -> bool {
+        self.target_is_srgb
+    }
+
+    fn create_plane_texture(
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn create_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        uniform_buffer: &wgpu::Buffer,
+        tex_y: &wgpu::Texture,
+        tex_uv: &wgpu::Texture,
+        tex_v: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("syncverse_gpu_video_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view_y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view_uv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view_v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    /// Ensures plane textures match `frame` dimensions/format and uploads plane data + uniforms.
+    fn upload_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &VideoFramePlanar,
+        adjustments: &VideoColorAdjustments,
+        tonemap: ToneMapOperator,
+    ) {
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+
+        let key = PlaneTextureKey {
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+        };
+        let chroma_w = frame.width.div_ceil(2).max(1);
+        let chroma_h = frame.height.div_ceil(2).max(1);
+
+        if self.current_key != Some(key) {
+            let (fmt_y, fmt_uv, fmt_v, v_w, v_h) = match frame.format {
+                PlanarPixelFormat::Yuv420p8 => (
+                    wgpu::TextureFormat::R8Unorm,
+                    wgpu::TextureFormat::R8Unorm,
+                    wgpu::TextureFormat::R8Unorm,
+                    chroma_w,
+                    chroma_h,
+                ),
+                PlanarPixelFormat::Nv12 => (
+                    wgpu::TextureFormat::R8Unorm,
+                    wgpu::TextureFormat::Rg8Unorm,
+                    wgpu::TextureFormat::R8Unorm,
+                    1,
+                    1,
+                ),
+                PlanarPixelFormat::P010Le => (
+                    wgpu::TextureFormat::Rg8Unorm,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureFormat::R8Unorm,
+                    1,
+                    1,
+                ),
+            };
+
+            self.tex_y = Self::create_plane_texture(device, "syncverse_y", frame.width, frame.height, fmt_y);
+            self.tex_uv = Self::create_plane_texture(device, "syncverse_uv", chroma_w, chroma_h, fmt_uv);
+            self.tex_v = Self::create_plane_texture(device, "syncverse_v", v_w, v_h, fmt_v);
+            self.bind_group = Self::create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &self.tex_y,
+                &self.tex_uv,
+                &self.tex_v,
+                &self.sampler,
+            );
+            self.current_key = Some(key);
+        }
+
+        // Upload plane 0 (Y)
+        let y_bytes = frame.y_plane.as_slice();
+        let y_min_bytes = frame.stride_y.saturating_mul(frame.height as usize);
+        if y_bytes.len() >= y_min_bytes && frame.stride_y > 0 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_y,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &y_bytes[..y_min_bytes],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(frame.stride_y as u32),
+                    rows_per_image: Some(frame.height),
+                },
+                wgpu::Extent3d {
+                    width: frame.width,
+                    height: frame.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        // Upload plane 1 (U for I420, interleaved UV for NV12/P010LE)
+        let uv_bytes = frame.uv_plane.as_slice();
+        let uv_min_bytes = frame.stride_uv.saturating_mul(chroma_h as usize);
+        if uv_bytes.len() >= uv_min_bytes && frame.stride_uv > 0 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.tex_uv,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &uv_bytes[..uv_min_bytes],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(frame.stride_uv as u32),
+                    rows_per_image: Some(chroma_h),
+                },
+                wgpu::Extent3d {
+                    width: chroma_w,
+                    height: chroma_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        // Upload plane 2 (V for I420)
+        if frame.format == PlanarPixelFormat::Yuv420p8 {
+            if let Some(ref v_plane) = frame.v_plane {
+                let v_bytes = v_plane.as_slice();
+                let v_min_bytes = frame.stride_v.saturating_mul(chroma_h as usize);
+                if v_bytes.len() >= v_min_bytes && frame.stride_v > 0 {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.tex_v,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &v_bytes[..v_min_bytes],
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(frame.stride_v as u32),
+                            rows_per_image: Some(chroma_h),
+                        },
+                        wgpu::Extent3d {
+                            width: chroma_w,
+                            height: chroma_h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+        }
+
+        let uniforms = VideoShaderUniforms::from_frame(
+            frame,
+            adjustments,
+            tonemap,
+            self.target_is_srgb,
+        );
+        queue.write_buffer(&self.uniform_buffer, 0, &uniforms.to_bytes());
+    }
+}
+
+/// Initializes [`GpuVideoResources`] on the `eframe` `wgpu` render state at application startup.
+///
+/// Returns `true` if the target surface is sRGB-encoded.
+pub fn init_gpu_video_resources(render_state: &egui_wgpu::RenderState) -> bool {
+    let resources = GpuVideoResources::new(&render_state.device, render_state.target_format);
+    let is_srgb = resources.target_is_srgb();
+    render_state
+        .renderer
+        .write()
+        .callback_resources
+        .insert(resources);
+    is_srgb
+}
+
+/// Custom `egui_wgpu` paint callback rendering a planar [`VideoFramePlanar`] directly on the GPU.
+pub struct GpuVideoCallback {
+    /// Planar YUV/NV12/P010LE video frame to upload and present.
+    pub frame: Arc<VideoFramePlanar>,
+    /// GPU-side brightness/contrast/saturation/gamma adjustments.
+    pub adjustments: VideoColorAdjustments,
+    /// HDR-to-SDR tone-mapping operator.
+    pub tonemap: ToneMapOperator,
+}
+
+impl egui_wgpu::CallbackTrait for GpuVideoCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(res) = callback_resources.get_mut::<GpuVideoResources>() {
+            res.upload_frame(device, queue, &self.frame, &self.adjustments, self.tonemap);
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(res) = callback_resources.get::<GpuVideoResources>() {
+            render_pass.set_pipeline(&res.pipeline);
+            render_pass.set_bind_group(0, &res.bind_group, &[]);
+            render_pass.draw(0..6, 0..1);
+        }
+    }
+}
+
+/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] targeting `video_rect`.
+pub fn create_gpu_video_paint_callback(
+    video_rect: Rect,
+    frame: Arc<VideoFramePlanar>,
+    adjustments: VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+) -> PaintCallback {
+    egui_wgpu::Callback::new_paint_callback(
+        video_rect,
+        GpuVideoCallback {
+            frame,
+            adjustments,
+            tonemap,
+        },
+    )
+}
+
+// =============================================================================
+// CPU Reference Colorimetry, HDR Tone-Mapping & Automatic Fallback Path
+// =============================================================================
+
+/// Converts normalized YCbCr (`[0.0, 1.0]`) into clamped R'G'B' (`[0.0, 1.0]`)
+/// using ITU-R BT.601, BT.709, or BT.2020 NCL color matrices and limited/full range.
+pub fn yuv_to_rgb_f32(
+    y_raw: f32,
+    cb_raw: f32,
+    cr_raw: f32,
+    space: VideoColorSpace,
+    full_range: bool,
+) -> [f32; 3] {
+    let (y, cb, cr) = if full_range {
+        (y_raw, cb_raw - 0.5, cr_raw - 0.5)
+    } else {
+        (
+            (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
+            (cb_raw - 128.0 / 255.0) * (255.0 / 224.0),
+            (cr_raw - 128.0 / 255.0) * (255.0 / 224.0),
+        )
+    };
+
+    let (r, g, b) = match space {
+        VideoColorSpace::Bt601 => (
+            y + 1.402 * cr,
+            y - 0.344_136 * cb - 0.714_136 * cr,
+            y + 1.772 * cb,
+        ),
+        VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl => (
+            y + 1.474_6 * cr,
+            y - 0.164_553 * cb - 0.571_353 * cr,
+            y + 1.881_4 * cb,
+        ),
+        VideoColorSpace::Bt709 | VideoColorSpace::Unspecified => (
+            y + 1.574_8 * cr,
+            y - 0.187_324 * cb - 0.468_124 * cr,
+            y + 1.855_6 * cb,
+        ),
+    };
+
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+/// Evaluates the SMPTE ST 2084 (PQ) electro-optical transfer function, returning luminance in nits (`0..=10000`).
+pub fn pq_eotf_to_nits(v: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.843_75;
+    const C1: f32 = 0.835_937_5;
+    const C2: f32 = 18.851_563;
+    const C3: f32 = 18.687_5;
+
+    let clamped = v.clamp(0.0, 1.0);
+    let p = clamped.powf(1.0 / M2);
+    let num = (p - C1).max(0.0);
+    let den = (C2 - C3 * p).max(1e-6);
+    (num / den).powf(1.0 / M1) * 10_000.0
+}
+
+/// Evaluates the ARIB STD-B67 / BT.2100 HLG inverse OETF, returning normalized scene-referred linear light (`[0.0, 1.0]`).
+pub fn hlg_inverse_oetf(v: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 0.284_668_92;
+    const C: f32 = 0.559_910_7;
+
+    let clamped = v.clamp(0.0, 1.0);
+    if clamped <= 0.5 {
+        (clamped * clamped) / 3.0
+    } else {
+        (((clamped - C) / A).exp() + B) / 12.0
+    }
+}
+
+/// Maps linear BT.2020 wide-gamut RGB into linear BT.709 / sRGB primaries.
+pub fn bt2020_to_bt709_linear(rgb: [f32; 3]) -> [f32; 3] {
+    let r = 1.660_491 * rgb[0] - 0.587_641_1 * rgb[1] - 0.072_849_9 * rgb[2];
+    let g = -0.124_550_5 * rgb[0] + 1.132_899_9 * rgb[1] - 0.008_349_4 * rgb[2];
+    let b = -0.018_150_8 * rgb[0] - 0.100_578_9 * rgb[1] + 1.118_729_7 * rgb[2];
+    [r.max(0.0), g.max(0.0), b.max(0.0)]
+}
+
+#[inline]
+fn hable_partial_scalar(x: f32) -> f32 {
+    const A: f32 = 0.15;
+    const B: f32 = 0.50;
+    const C: f32 = 0.10;
+    const D: f32 = 0.20;
+    const E: f32 = 0.02;
+    const F: f32 = 0.30;
+    ((x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F)) - (E / F)
+}
+
+/// Applies the Hable (Uncharted 2) filmic tone-mapping curve to linear HDR RGB values.
+pub fn tonemap_hable(rgb: [f32; 3]) -> [f32; 3] {
+    let white_scale = 1.0 / hable_partial_scalar(11.2);
+    [
+        (hable_partial_scalar(rgb[0].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
+        (hable_partial_scalar(rgb[1].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
+        (hable_partial_scalar(rgb[2].max(0.0) * 2.0) * white_scale).clamp(0.0, 1.0),
+    ]
+}
+
+/// Applies the Reinhard tone-mapping operator `c / (1 + c)` to linear HDR RGB values.
+pub fn tonemap_reinhard(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        (rgb[0].max(0.0) / (1.0 + rgb[0].max(0.0))).clamp(0.0, 1.0),
+        (rgb[1].max(0.0) / (1.0 + rgb[1].max(0.0))).clamp(0.0, 1.0),
+        (rgb[2].max(0.0) / (1.0 + rgb[2].max(0.0))).clamp(0.0, 1.0),
+    ]
+}
+
+/// Converts a single linear-light channel `[0.0, 1.0]` to sRGB display-encoded gamma.
+pub fn linear_to_srgb(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Applies [`VideoColorAdjustments`] (contrast, brightness, gamma, saturation) in floating-point RGB.
+pub fn apply_color_adjustments_f32(rgb: [f32; 3], adj: &VideoColorAdjustments) -> [f32; 3] {
+    if !adj.enabled || adj.is_identity() {
+        return rgb;
+    }
+
+    let brightness = adj.brightness.clamp(-1.0, 1.0);
+    let contrast = adj.contrast.clamp(0.0, 2.0);
+    let saturation = adj.saturation.clamp(0.0, 3.0);
+    let gamma = adj.gamma.clamp(0.2, 2.5);
+    let inv_gamma = if (gamma - 1.0).abs() > 0.005 {
+        1.0 / gamma
+    } else {
+        1.0
+    };
+
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let mut v = ((rgb[i] - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0);
+        if (inv_gamma - 1.0).abs() > 0.001 && v > 0.0 {
+            v = v.powf(inv_gamma);
+        }
+        out[i] = v;
+    }
+
+    if (saturation - 1.0).abs() > 0.001 {
+        let luma = 0.299 * out[0] + 0.587 * out[1] + 0.114 * out[2];
+        for c in &mut out {
+            *c = (luma + (*c - luma) * saturation).clamp(0.0, 1.0);
+        }
+    }
+
+    out
+}
+
+/// Converts a [`VideoFramePlanar`] (`I420`/`NV12`/`P010LE`) into a packed [`VideoFrameRGBA`] on CPU.
+///
+/// Mirrors the exact colorimetry, HDR-to-SDR tone-mapping, and picture adjustments of [`GPU_VIDEO_WGSL`]
+/// so headless tests and non-`wgpu` backends render identical output.
+pub fn convert_planar_frame_cpu(
+    frame: &VideoFramePlanar,
+    adjustments: &VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+) -> VideoFrameRGBA {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut out = VideoFrameRGBA::new(frame.width, frame.height, frame.pts_ms);
+    out.generation = frame.generation;
+
+    if w == 0 || h == 0 {
+        return out;
+    }
+
+    let space = frame.colorimetry.effective_color_space(frame.height);
+    let full_range = frame.colorimetry.is_full_range();
+    let transfer = frame.colorimetry.transfer;
+    let is_hdr_transfer = matches!(
+        transfer,
+        VideoTransferFunction::Pq | VideoTransferFunction::Hlg | VideoTransferFunction::Linear
+    );
+    let y_buf = frame.y_plane.as_slice();
+    let uv_buf = frame.uv_plane.as_slice();
+    let v_buf = frame.v_plane.as_ref().map(|b| b.as_slice());
+
+    let dst_stride = out.stride;
+    let dst = out.data.as_mut_slice();
+
+    for py in 0..h {
+        let cy = py / 2;
+        let dst_row = &mut dst[py * dst_stride..py * dst_stride + w * 4];
+
+        for px in 0..w {
+            let cx = px / 2;
+            let (y_norm, cb_norm, cr_norm) = match frame.format {
+                PlanarPixelFormat::Yuv420p8 => {
+                    let y_idx = py * frame.stride_y + px;
+                    let c_idx = cy * frame.stride_uv + cx;
+                    let v_idx = cy * frame.stride_v + cx;
+                    let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
+                    let u_v = uv_buf.get(c_idx).copied().unwrap_or(128) as f32 / 255.0;
+                    let v_v = v_buf
+                        .and_then(|b| b.get(v_idx).copied())
+                        .unwrap_or(128) as f32
+                        / 255.0;
+                    (y_v, u_v, v_v)
+                }
+                PlanarPixelFormat::Nv12 => {
+                    let y_idx = py * frame.stride_y + px;
+                    let uv_idx = cy * frame.stride_uv + cx * 2;
+                    let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
+                    let u_v = uv_buf.get(uv_idx).copied().unwrap_or(128) as f32 / 255.0;
+                    let v_v = uv_buf.get(uv_idx + 1).copied().unwrap_or(128) as f32 / 255.0;
+                    (y_v, u_v, v_v)
+                }
+                PlanarPixelFormat::P010Le => {
+                    let y_idx = py * frame.stride_y + px * 2;
+                    let uv_idx = cy * frame.stride_uv + cx * 4;
+                    let y_word = u16::from_le_bytes([
+                        y_buf.get(y_idx).copied().unwrap_or(0),
+                        y_buf.get(y_idx + 1).copied().unwrap_or(16),
+                    ]);
+                    let u_word = u16::from_le_bytes([
+                        uv_buf.get(uv_idx).copied().unwrap_or(0),
+                        uv_buf.get(uv_idx + 1).copied().unwrap_or(128),
+                    ]);
+                    let v_word = u16::from_le_bytes([
+                        uv_buf.get(uv_idx + 2).copied().unwrap_or(0),
+                        uv_buf.get(uv_idx + 3).copied().unwrap_or(128),
+                    ]);
+                    (
+                        y_word as f32 / 65535.0,
+                        u_word as f32 / 65535.0,
+                        v_word as f32 / 65535.0,
+                    )
+                }
+            };
+
+            let mut rgb = yuv_to_rgb_f32(y_norm, cb_norm, cr_norm, space, full_range);
+
+            if is_hdr_transfer {
+                let mut lin = match transfer {
+                    VideoTransferFunction::Pq => [
+                        pq_eotf_to_nits(rgb[0]) / DEFAULT_SDR_WHITE_NITS,
+                        pq_eotf_to_nits(rgb[1]) / DEFAULT_SDR_WHITE_NITS,
+                        pq_eotf_to_nits(rgb[2]) / DEFAULT_SDR_WHITE_NITS,
+                    ],
+                    VideoTransferFunction::Hlg => {
+                        let scale = DEFAULT_HDR_PEAK_NITS / DEFAULT_SDR_WHITE_NITS;
+                        [
+                            hlg_inverse_oetf(rgb[0]) * scale,
+                            hlg_inverse_oetf(rgb[1]) * scale,
+                            hlg_inverse_oetf(rgb[2]) * scale,
+                        ]
+                    }
+                    _ => rgb,
+                };
+                if matches!(space, VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl) {
+                    lin = bt2020_to_bt709_linear(lin);
+                }
+                let mapped = match tonemap {
+                    ToneMapOperator::Hable => tonemap_hable(lin),
+                    ToneMapOperator::Reinhard => tonemap_reinhard(lin),
+                    ToneMapOperator::None => [
+                        lin[0].clamp(0.0, 1.0),
+                        lin[1].clamp(0.0, 1.0),
+                        lin[2].clamp(0.0, 1.0),
+                    ],
+                };
+                rgb = [
+                    linear_to_srgb(mapped[0]),
+                    linear_to_srgb(mapped[1]),
+                    linear_to_srgb(mapped[2]),
+                ];
+            }
+
+            rgb = apply_color_adjustments_f32(rgb, adjustments);
+
+            let o = px * 4;
+            dst_row[o] = (rgb[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dst_row[o + 1] = (rgb[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dst_row[o + 2] = (rgb[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            dst_row[o + 3] = 255;
+        }
+    }
+
+    out
+}
+
+/// Presenter managing GPU `wgpu` custom paint callbacks with automatic CPU RGBA fallback.
+pub struct GpuVideoPresenter {
+    wgpu_available: bool,
+    fallback_texture: Option<TextureHandle>,
+    fallback_packed_rgba: Vec<u8>,
+    last_fallback_key: Option<(u64, u64, u32, u32)>,
+    tonemap: ToneMapOperator,
+}
+
+impl Default for GpuVideoPresenter {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl GpuVideoPresenter {
+    /// Creates a new `GpuVideoPresenter`.
+    ///
+    /// Pass `wgpu_available = true` when `eframe::CreationContext::wgpu_render_state` is present
+    /// and [`init_gpu_video_resources`] has succeeded; otherwise falls back automatically to CPU RGBA.
+    pub fn new(wgpu_available: bool) -> Self {
+        Self {
+            wgpu_available,
+            fallback_texture: None,
+            fallback_packed_rgba: Vec::new(),
+            last_fallback_key: None,
+            tonemap: ToneMapOperator::Hable,
+        }
+    }
+
+    /// Returns `true` if GPU `wgpu` custom shader rendering is active.
+    #[inline]
+    pub fn is_wgpu_available(&self) -> bool {
+        self.wgpu_available
+    }
+
+    /// Enables or disables the `wgpu` paint callback path.
+    pub fn set_wgpu_available(&mut self, available: bool) {
+        self.wgpu_available = available;
+    }
+
+    /// Returns the active HDR-to-SDR tone-mapping operator.
+    #[inline]
+    pub fn tonemap_operator(&self) -> ToneMapOperator {
+        self.tonemap
+    }
+
+    /// Sets the HDR-to-SDR tone-mapping operator (e.g. Hable vs Reinhard).
+    pub fn set_tonemap_operator(&mut self, op: ToneMapOperator) {
+        self.tonemap = op;
+        self.last_fallback_key = None;
+    }
+
+    /// Resets cached fallback textures (e.g. when switching media files).
+    pub fn reset(&mut self) {
+        self.fallback_texture = None;
+        self.last_fallback_key = None;
+    }
+
+    /// Returns `true` if a CPU fallback texture is currently loaded.
+    #[inline]
+    pub fn has_fallback_texture(&self) -> bool {
+        self.fallback_texture.is_some()
+    }
+
+    /// Paints `frame` into `video_rect` clipped by `clip_rect`, automatically selecting the
+    /// `wgpu` custom shader callback when available or the CPU RGBA `egui::TextureHandle` fallback.
+    pub fn paint_planar(
+        &mut self,
+        ui: &mut Ui,
+        clip_rect: Rect,
+        video_rect: Rect,
+        frame: &Arc<VideoFramePlanar>,
+        adjustments: VideoColorAdjustments,
+    ) {
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+
+        let painter = ui.painter().with_clip_rect(clip_rect);
+        if self.wgpu_available {
+            let cb = create_gpu_video_paint_callback(
+                video_rect,
+                Arc::clone(frame),
+                adjustments,
+                self.tonemap,
+            );
+            painter.add(cb);
+        } else {
+            let key = (frame.pts_ms, frame.generation, frame.width, frame.height);
+            if self.last_fallback_key != Some(key) || self.fallback_texture.is_none() {
+                let rgba = convert_planar_frame_cpu(frame, &adjustments, self.tonemap);
+                let w = rgba.width as usize;
+                let h = rgba.height as usize;
+                let total = w * h * 4;
+                self.fallback_packed_rgba.clear();
+                self.fallback_packed_rgba.reserve(total);
+                if rgba.stride == w * 4 {
+                    self.fallback_packed_rgba
+                        .extend_from_slice(&rgba.data[..total]);
+                } else {
+                    for y in 0..h {
+                        let start = y * rgba.stride;
+                        self.fallback_packed_rgba
+                            .extend_from_slice(&rgba.data[start..start + w * 4]);
+                    }
+                }
+                let img = ColorImage::from_rgba_unmultiplied([w, h], &self.fallback_packed_rgba);
+                if let Some(ref mut tex) = self.fallback_texture {
+                    if tex.size() == [w, h] {
+                        tex.set(img, TextureOptions::LINEAR);
+                    } else {
+                        *tex = ui.ctx().load_texture(
+                            "syncverse_video_cpu_fallback",
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                    }
+                } else {
+                    self.fallback_texture = Some(ui.ctx().load_texture(
+                        "syncverse_video_cpu_fallback",
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                self.last_fallback_key = Some(key);
+            }
+
+            if let Some(ref tex) = self.fallback_texture {
+                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                painter.image(tex.id(), video_rect, uv, Color32::WHITE);
+            }
+        }
+    }
+}
+
+/// Helper constructing default SDR BT.709 colorimetry for tests and callers.
+pub fn sdr_bt709_colorimetry() -> VideoColorimetry {
+    VideoColorimetry {
+        color_space: VideoColorSpace::Bt709,
+        color_range: VideoColorRange::Limited,
+        transfer: VideoTransferFunction::Sdr,
+        primaries: syncverse_codecs::VideoColorPrimaries::Bt709,
+        bit_depth: 8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syncverse_codecs::VideoColorPrimaries;
+
+    #[test]
+    fn test_wgsl_shader_contains_required_entrypoints_and_features() {
+        assert!(GPU_VIDEO_WGSL.contains("struct VideoUniforms"));
+        assert!(GPU_VIDEO_WGSL.contains("@vertex"));
+        assert!(GPU_VIDEO_WGSL.contains("fn vs_main("));
+        assert!(GPU_VIDEO_WGSL.contains("@fragment"));
+        assert!(GPU_VIDEO_WGSL.contains("fn fs_main("));
+        assert!(GPU_VIDEO_WGSL.contains("sample_p010_y"));
+        assert!(GPU_VIDEO_WGSL.contains("sample_p010_uv"));
+        assert!(GPU_VIDEO_WGSL.contains("pq_eotf_nits"));
+        assert!(GPU_VIDEO_WGSL.contains("hlg_inverse_oetf"));
+        assert!(GPU_VIDEO_WGSL.contains("tonemap_hable"));
+        assert!(GPU_VIDEO_WGSL.contains("tonemap_reinhard"));
+        assert!(GPU_VIDEO_WGSL.contains("bt2020_to_bt709"));
+
+        // Verify balanced braces in WGSL source
+        let open_braces = GPU_VIDEO_WGSL.chars().filter(|&c| c == '{').count();
+        let close_braces = GPU_VIDEO_WGSL.chars().filter(|&c| c == '}').count();
+        assert_eq!(open_braces, close_braces, "WGSL shader braces must be balanced");
+    }
+
+    #[test]
+    fn test_uniform_buffer_16_byte_std140_alignment_and_serialization() {
+        assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
+        assert_eq!(VideoShaderUniforms::SIZE_BYTES, 80);
+
+        let colorimetry = VideoColorimetry {
+            color_space: VideoColorSpace::Bt2020Ncl,
+            color_range: VideoColorRange::Limited,
+            transfer: VideoTransferFunction::Pq,
+            primaries: VideoColorPrimaries::Bt2020,
+            bit_depth: 10,
+        };
+        let frame = VideoFramePlanar::new(1920, 1080, 1000, 1, PlanarPixelFormat::P010Le, colorimetry);
+        let adj = VideoColorAdjustments {
+            enabled: true,
+            brightness: 0.1,
+            contrast: 1.25,
+            saturation: 1.15,
+            gamma: 2.0,
+        };
+
+        let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Hable, false);
+        assert_eq!(
+            uniforms.color_params,
+            [
+                SHADER_PIXEL_FORMAT_P010LE,
+                SHADER_COLOR_SPACE_BT2020,
+                SHADER_RANGE_LIMITED,
+                SHADER_TRANSFER_PQ,
+            ]
+        );
+        assert_eq!(uniforms.tonemap_params[0], ToneMapOperator::Hable.as_shader_f32());
+        assert!((uniforms.adjustments[0] - 0.1).abs() < 1e-5);
+        assert!((uniforms.adjustments[1] - 1.25).abs() < 1e-5);
+        assert!((uniforms.adjustments[2] - 1.15).abs() < 1e-5);
+        assert!((uniforms.adjustments[3] - 0.5).abs() < 1e-5); // inv_gamma = 1 / 2.0
+
+        let bytes = uniforms.to_bytes();
+        assert_eq!(bytes.len(), 80);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHADER_PIXEL_FORMAT_P010LE);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), SHADER_COLOR_SPACE_BT2020);
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), SHADER_RANGE_LIMITED);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), SHADER_TRANSFER_PQ);
+    }
+
+    #[test]
+    fn test_color_matrix_math_bt601_bt709_bt2020_and_range() {
+        // Limited-range reference black (Y=16/255, Cb=128/255, Cr=128/255) -> (0, 0, 0)
+        for space in [
+            VideoColorSpace::Bt601,
+            VideoColorSpace::Bt709,
+            VideoColorSpace::Bt2020Ncl,
+        ] {
+            let black = yuv_to_rgb_f32(16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, space, false);
+            assert!(black[0].abs() < 1e-4 && black[1].abs() < 1e-4 && black[2].abs() < 1e-4);
+
+            // Limited-range reference white (Y=235/255, Cb=128/255, Cr=128/255) -> (1, 1, 1)
+            let white = yuv_to_rgb_f32(235.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, space, false);
+            assert!((white[0] - 1.0).abs() < 1e-4);
+            assert!((white[1] - 1.0).abs() < 1e-4);
+            assert!((white[2] - 1.0).abs() < 1e-4);
+
+            // Full-range reference white (Y=1.0, Cb=0.5, Cr=0.5) -> (1, 1, 1)
+            let full_white = yuv_to_rgb_f32(1.0, 0.5, 0.5, space, true);
+            assert!((full_white[0] - 1.0).abs() < 1e-4);
+            assert!((full_white[1] - 1.0).abs() < 1e-4);
+            assert!((full_white[2] - 1.0).abs() < 1e-4);
+        }
+
+        // Non-clamping red chroma differs distinctly between BT.601 and BT.709 matrices
+        let red_601 = yuv_to_rgb_f32(0.5, 0.3, 0.75, VideoColorSpace::Bt601, true);
+        let red_709 = yuv_to_rgb_f32(0.5, 0.3, 0.75, VideoColorSpace::Bt709, true);
+        assert!((red_601[0] - red_709[0]).abs() > 0.03);
+    }
+
+    #[test]
+    fn test_hdr_pq_hlg_and_tonemapping_curves() {
+        // PQ ST 2084: 0 -> 0 nits, 1.0 -> 10000 nits, ~0.58 -> ~203 nits
+        assert!(pq_eotf_to_nits(0.0).abs() < 1e-4);
+        assert!((pq_eotf_to_nits(1.0) - 10_000.0).abs() < 1.0);
+        let nits_mid = pq_eotf_to_nits(0.58069);
+        assert!(nits_mid > 180.0 && nits_mid < 230.0, "PQ 0.58 should be ~203 nits, got {nits_mid}");
+
+        // HLG: monotonic [0, 1] -> [0, 1]
+        assert_eq!(hlg_inverse_oetf(0.0), 0.0);
+        assert!((hlg_inverse_oetf(0.5) - (1.0 / 12.0)).abs() < 1e-5);
+        assert!((hlg_inverse_oetf(1.0) - 1.0).abs() < 1e-3);
+
+        // Hable and Reinhard compress high HDR peaks into [0, 1] monotonically
+        let h_lo = tonemap_hable([0.5, 0.5, 0.5]);
+        let h_hi = tonemap_hable([5.0, 5.0, 5.0]);
+        assert!(h_lo[0] > 0.0 && h_lo[0] < h_hi[0] && h_hi[0] <= 1.0);
+
+        let r_lo = tonemap_reinhard([1.0, 1.0, 1.0]);
+        let r_hi = tonemap_reinhard([10.0, 10.0, 10.0]);
+        assert!((r_lo[0] - 0.5).abs() < 1e-5);
+        assert!(r_hi[0] > r_lo[0] && r_hi[0] < 1.0);
+    }
+
+    #[test]
+    fn test_cpu_fallback_planar_i420_nv12_p010le_and_headless_paint() {
+        // 1. I420 white frame
+        let mut i420 = VideoFramePlanar::new(
+            4,
+            4,
+            100,
+            1,
+            PlanarPixelFormat::Yuv420p8,
+            sdr_bt709_colorimetry(),
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                i420.y_plane[y * i420.stride_y + x] = 235;
+            }
+        }
+        for y in 0..2 {
+            for x in 0..2 {
+                i420.uv_plane[y * i420.stride_uv + x] = 128;
+                i420.v_plane.as_mut().unwrap()[y * i420.stride_v + x] = 128;
+            }
+        }
+        let rgba_i420 = convert_planar_frame_cpu(&i420, &VideoColorAdjustments::default(), ToneMapOperator::Hable);
+        assert_eq!(rgba_i420.width, 4);
+        assert_eq!(rgba_i420.height, 4);
+        assert!(rgba_i420.data[0] >= 254 && rgba_i420.data[1] >= 254 && rgba_i420.data[2] >= 254);
+
+        // 2. NV12 mid-gray frame
+        let mut nv12 = VideoFramePlanar::new(
+            4,
+            4,
+            200,
+            1,
+            PlanarPixelFormat::Nv12,
+            sdr_bt709_colorimetry(),
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                nv12.y_plane[y * nv12.stride_y + x] = 126;
+            }
+        }
+        for y in 0..2 {
+            for x in 0..2 {
+                nv12.uv_plane[y * nv12.stride_uv + x * 2] = 128;
+                nv12.uv_plane[y * nv12.stride_uv + x * 2 + 1] = 128;
+            }
+        }
+        let rgba_nv12 = convert_planar_frame_cpu(&nv12, &VideoColorAdjustments::default(), ToneMapOperator::Hable);
+        assert!((rgba_nv12.data[0] as i32 - 128).abs() <= 2);
+
+        // 3. P010LE HDR PQ frame with Reinhard tone-mapping
+        let hdr_color = VideoColorimetry {
+            color_space: VideoColorSpace::Bt2020Ncl,
+            color_range: VideoColorRange::Limited,
+            transfer: VideoTransferFunction::Pq,
+            primaries: VideoColorPrimaries::Bt2020,
+            bit_depth: 10,
+        };
+        let mut p010 = VideoFramePlanar::new(4, 4, 300, 2, PlanarPixelFormat::P010Le, hdr_color);
+        let y_word: u16 = 500 << 6;
+        let c_word: u16 = 512 << 6;
+        for y in 0..4 {
+            for x in 0..4 {
+                let off = y * p010.stride_y + x * 2;
+                p010.y_plane[off..off + 2].copy_from_slice(&y_word.to_le_bytes());
+            }
+        }
+        for y in 0..2 {
+            for x in 0..2 {
+                let off = y * p010.stride_uv + x * 4;
+                p010.uv_plane[off..off + 2].copy_from_slice(&c_word.to_le_bytes());
+                p010.uv_plane[off + 2..off + 4].copy_from_slice(&c_word.to_le_bytes());
+            }
+        }
+        let rgba_hdr = convert_planar_frame_cpu(&p010, &VideoColorAdjustments::default(), ToneMapOperator::Reinhard);
+        assert!(rgba_hdr.data[0] > 40 && rgba_hdr.data[0] < 245);
+        assert_eq!(rgba_hdr.data[3], 255);
+
+        // 4. Headless egui CPU fallback path via GpuVideoPresenter
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let mut presenter = GpuVideoPresenter::new(false);
+        assert!(!presenter.is_wgpu_available());
+        let arc_frame = Arc::new(i420);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            presenter.paint_planar(ui, rect, rect, &arc_frame, VideoColorAdjustments::default());
+        });
+        out.textures_delta.clear();
+        assert!(presenter.has_fallback_texture());
+    }
+}

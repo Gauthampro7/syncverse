@@ -3516,6 +3516,7 @@ dependencies = [
  "syncverse-codecs",
  "syncverse-common",
  "syncverse-demux",
+ "syncverse-sync",
  "thiserror 2.0.21",
  "ureq",
  "zbus",

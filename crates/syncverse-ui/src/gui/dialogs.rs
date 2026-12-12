@@ -1,13 +1,15 @@
 //! Modal dialogs for watch-party hosting, connecting, keyboard shortcuts, audio/video/subtitle configuration, and engine information.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, RichText, Vec2};
+use syncverse_sync::invite::{InviteError, RoomInvite, INVITE_SCHEME};
 
 use crate::command::PlayerCommand;
 use crate::gui::aspect_ratio::AspectRatioOverride;
 use crate::gui::sidebar::{RoomMember, SidebarState};
+use crate::gui::theme::CopyFeedback;
 
 /// Computes the viewport-clamped maximum size for modal windows so none overflow compact,
 /// ultra-tiny (`0x0`), or high-DPI screens.
@@ -68,8 +70,8 @@ pub struct HostPartyDialog {
     pub is_hosting_pending: bool,
     /// Inline status badge for the latest hole-punch attempt (`(message, is_ok)`).
     pub punch_status: Option<(String, bool)>,
-    /// Transient copy button confirmation `(button_id, expiry_instant)`.
-    copied_until: Option<(u8, Instant)>,
+    /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
+    copy_feedback: CopyFeedback,
 }
 
 impl Default for HostPartyDialog {
@@ -93,7 +95,7 @@ impl Default for HostPartyDialog {
             is_upnp_mapping: false,
             is_hosting_pending: false,
             punch_status: None,
-            copied_until: None,
+            copy_feedback: CopyFeedback::new(),
         }
     }
 }
@@ -107,10 +109,48 @@ impl HostPartyDialog {
         self.is_hosting_pending = false;
     }
 
-    fn is_copied(&self, id: u8, now: Instant) -> bool {
-        self.copied_until
-            .map(|(cid, until)| cid == id && now < until)
-            .unwrap_or(false)
+    /// Returns a reference to the transient copy confirmation tracker.
+    pub fn copy_feedback(&self) -> &CopyFeedback {
+        &self.copy_feedback
+    }
+
+    /// Builds a shareable [`RoomInvite`] from the dialog's public (STUN) or local LAN endpoint,
+    /// room name, and optional password.
+    pub fn build_invite(&self) -> RoomInvite {
+        let (host, port) = self
+            .public_addr
+            .as_deref()
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+            .map(|sa| (sa.ip().to_string(), sa.port()))
+            .unwrap_or_else(|| {
+                let h = self.local_ip.trim();
+                let host = if h.is_empty() { "127.0.0.1" } else { h };
+                (host.to_string(), self.port.max(1))
+            });
+
+        let room = {
+            let trimmed = self.room_name.trim();
+            if trimmed.is_empty() {
+                "Watch Party"
+            } else {
+                trimmed
+            }
+        };
+        let password = {
+            let trimmed = self.password.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        RoomInvite::new(host, port, room, password)
+    }
+
+    /// Encodes the current host configuration as a shareable `syncverse://...` invite link.
+    pub fn invite_link(&self) -> String {
+        self.build_invite().encode()
     }
 
     /// Renders the Host Party modal dialog if open.
@@ -122,15 +162,6 @@ impl HostPartyDialog {
     ) {
         if !self.is_open {
             return;
-        }
-
-        let now = Instant::now();
-        if let Some((_, until)) = self.copied_until {
-            if now < until {
-                ctx.request_repaint_after(until.saturating_duration_since(now));
-            } else {
-                self.copied_until = None;
-            }
         }
 
         let mut is_open = self.is_open;
@@ -209,43 +240,48 @@ impl HostPartyDialog {
                     ui.horizontal_wrapped(|ui| {
                         let lan_addr = format!("{}:{}", self.local_ip, self.port);
                         ui.label(format!("LAN / Wi-Fi / VPN: {}", lan_addr));
-                        let lan_copied = self.is_copied(1, now);
-                        let copy_label = if lan_copied {
-                            RichText::new("✓ Copied")
-                                .strong()
-                                .color(Color32::from_rgb(74, 222, 128))
-                        } else {
-                            RichText::new("📋 Copy")
-                        };
-                        if ui
-                            .button(copy_label)
+                        if self
+                            .copy_feedback
+                            .copy_button(ui, "host_lan", "📋 Copy")
                             .on_hover_text("Copy LAN address to clipboard")
                             .clicked()
                         {
                             ui.ctx().copy_text(lan_addr);
-                            self.copied_until = Some((1, now + Duration::from_millis(1800)));
+                            self.copy_feedback.trigger("host_lan");
                         }
                     });
 
                     ui.horizontal_wrapped(|ui| {
                         let loopback_addr = format!("127.0.0.1:{}", self.port);
                         ui.label(format!("Localhost: {}", loopback_addr));
-                        let lo_copied = self.is_copied(2, now);
-                        let copy_label = if lo_copied {
-                            RichText::new("✓ Copied")
-                                .strong()
-                                .color(Color32::from_rgb(74, 222, 128))
-                        } else {
-                            RichText::new("📋 Copy")
-                        };
-                        if ui
-                            .button(copy_label)
+                        if self
+                            .copy_feedback
+                            .copy_button(ui, "host_localhost", "📋 Copy")
                             .on_hover_text("Copy localhost address to clipboard")
                             .clicked()
                         {
                             ui.ctx().copy_text(loopback_addr);
-                            self.copied_until = Some((2, now + Duration::from_millis(1800)));
+                            self.copy_feedback.trigger("host_localhost");
                         }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let invite_uri = self.invite_link();
+                        if self
+                            .copy_feedback
+                            .copy_button(ui, "host_invite_link", "🔗 Copy Invite Link")
+                            .on_hover_text(format!("Copy shareable invite code: {}", invite_uri))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(invite_uri);
+                            self.copy_feedback.trigger("host_invite_link");
+                        }
+                        ui.label(
+                            RichText::new("One-click syncverse:// room invite")
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
                     });
 
                     ui.label(
@@ -301,17 +337,13 @@ impl HostPartyDialog {
                                     .monospace()
                                     .color(Color32::from_rgb(74, 222, 128)),
                             );
-                            let pub_copied = self.is_copied(3, now);
-                            let copy_label = if pub_copied {
-                                RichText::new("✓ Copied")
-                                    .strong()
-                                    .color(Color32::from_rgb(74, 222, 128))
-                            } else {
-                                RichText::new("📋 Copy")
-                            };
-                            if ui.button(copy_label).clicked() {
+                            if self
+                                .copy_feedback
+                                .copy_button(ui, "host_public_addr", "📋 Copy")
+                                .clicked()
+                            {
                                 ui.ctx().copy_text(pub_addr.clone());
-                                self.copied_until = Some((3, now + Duration::from_millis(1800)));
+                                self.copy_feedback.trigger("host_public_addr");
                             }
                         }
                     });
@@ -460,10 +492,16 @@ pub struct ConnectPartyDialog {
     pub use_hole_punch: bool,
     /// True while a STUN public-address probe is in flight.
     pub is_probing_stun: bool,
+    /// Quick-paste `syncverse://...` invite link input buffer.
+    pub invite_link_input: String,
+    /// True once a pasted `syncverse://...` invite link was cleanly decoded and applied.
+    pub invite_parsed: bool,
+    /// Inline parse error when an invalid `syncverse://...` invite link is pasted.
+    pub invite_error: Option<String>,
     /// True while a room connection handshake is in flight.
     pub is_connecting_pending: bool,
-    /// Transient expiry for the "✓ Copied" public address button morph.
-    copied_until: Option<Instant>,
+    /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
+    copy_feedback: CopyFeedback,
 }
 
 impl Default for ConnectPartyDialog {
@@ -480,8 +518,11 @@ impl Default for ConnectPartyDialog {
             nat_error: None,
             use_hole_punch: false,
             is_probing_stun: false,
+            invite_link_input: String::new(),
+            invite_parsed: false,
+            invite_error: None,
             is_connecting_pending: false,
-            copied_until: None,
+            copy_feedback: CopyFeedback::new(),
         }
     }
 }
@@ -491,7 +532,34 @@ impl ConnectPartyDialog {
     pub fn open(&mut self) {
         self.is_open = true;
         self.error_msg = None;
+        self.invite_error = None;
         self.is_connecting_pending = false;
+    }
+
+    /// Parses a `syncverse://...` room invite code and auto-fills host address, port,
+    /// room name, and optional password.
+    pub fn try_apply_invite(&mut self, uri: &str) -> Result<RoomInvite, InviteError> {
+        match RoomInvite::decode(uri) {
+            Ok(invite) => {
+                let host_fmt = if invite.host.contains(':') && !invite.host.starts_with('[') {
+                    format!("[{}]:{}", invite.host, invite.port)
+                } else {
+                    format!("{}:{}", invite.host, invite.port)
+                };
+                self.host_addr = host_fmt;
+                self.room_name = invite.room.clone();
+                self.password = invite.password.clone().unwrap_or_default();
+                self.invite_parsed = true;
+                self.invite_error = None;
+                self.error_msg = None;
+                Ok(invite)
+            }
+            Err(err) => {
+                self.invite_parsed = false;
+                self.invite_error = Some(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     /// Dispatches the connect command (and optional hole punch in the correct order:
@@ -547,19 +615,6 @@ impl ConnectPartyDialog {
             return;
         }
 
-        let now = Instant::now();
-        let is_copied = if let Some(until) = self.copied_until {
-            if now < until {
-                ctx.request_repaint_after(until.saturating_duration_since(now));
-                true
-            } else {
-                self.copied_until = None;
-                false
-            }
-        } else {
-            false
-        };
-
         let mut is_open = self.is_open;
         let mut close_clicked = false;
         let screen = ctx.content_rect();
@@ -585,15 +640,63 @@ impl ConnectPartyDialog {
                 );
                 ui.separator();
 
+                // Quick-paste syncverse:// invite link row
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Invite Link:").strong());
+                    let invite_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.invite_link_input)
+                                .hint_text("syncverse://host:port/room?pw=...")
+                                .desired_width(input_w),
+                        )
+                        .on_hover_text("Paste a syncverse:// invite link to auto-fill room details");
+                    if invite_resp.changed() {
+                        let raw = self.invite_link_input.trim().to_string();
+                        if raw.is_empty() {
+                            self.invite_parsed = false;
+                            self.invite_error = None;
+                        } else {
+                            let _ = self.try_apply_invite(&raw);
+                        }
+                    }
+                    if self.invite_parsed {
+                        ui.label(
+                            RichText::new("✓ Invite parsed")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(74, 222, 128)),
+                        );
+                    }
+                });
+                if let Some(ref inv_err) = self.invite_error {
+                    ui.label(
+                        RichText::new(format!("⚠ {}", inv_err))
+                            .small()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    );
+                }
+                ui.add_space(4.0);
+
                 egui::Grid::new("connect_party_grid")
                     .num_columns(2)
                     .spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Host Address:").strong());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.host_addr).desired_width(input_w),
-                        )
-                        .on_hover_text("e.g. 192.168.1.50:18242 or 127.0.0.1:18242");
+                        let host_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.host_addr)
+                                    .desired_width(input_w),
+                            )
+                            .on_hover_text(
+                                "e.g. 192.168.1.50:18242, 127.0.0.1:18242, or paste a syncverse:// link",
+                            );
+                        if host_resp.changed()
+                            && self.host_addr.trim().starts_with(INVITE_SCHEME)
+                        {
+                            let raw = self.host_addr.trim().to_string();
+                            self.invite_link_input = raw.clone();
+                            let _ = self.try_apply_invite(&raw);
+                        }
                         ui.end_row();
 
                         ui.label(RichText::new("Your Username:").strong());
@@ -637,16 +740,13 @@ impl ConnectPartyDialog {
                                     .monospace()
                                     .color(Color32::from_rgb(74, 222, 128)),
                             );
-                            let copy_label = if is_copied {
-                                RichText::new("✓ Copied")
-                                    .strong()
-                                    .color(Color32::from_rgb(74, 222, 128))
-                            } else {
-                                RichText::new("📋 Copy")
-                            };
-                            if ui.button(copy_label).clicked() {
+                            if self
+                                .copy_feedback
+                                .copy_button(ui, "connect_public_addr", "📋 Copy")
+                                .clicked()
+                            {
                                 ui.ctx().copy_text(pub_addr.clone());
-                                self.copied_until = Some(now + Duration::from_millis(1800));
+                                self.copy_feedback.trigger("connect_public_addr");
                             }
                         }
                     });

@@ -10,6 +10,7 @@ syncverse-common = { path = "../syncverse-common" }
 syncverse-demux = { path = "../syncverse-demux" }
 syncverse-codecs = { path = "../syncverse-codecs" }
 syncverse-clock = { path = "../syncverse-clock" }
+syncverse-sync = { path = "../syncverse-sync" }
 syncverse-chat = { path = "../syncverse-chat" }
 thiserror.workspace = true
 eframe = "0.37"

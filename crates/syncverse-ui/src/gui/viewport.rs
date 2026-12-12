@@ -2,16 +2,49 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use egui::{
     Align2, Color32, Context, CornerRadius, FontId, Rect, RichText, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
-use syncverse_codecs::VideoFrameRGBA;
+use syncverse_codecs::{VideoFramePlanar, VideoFrameRGBA};
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
+use crate::gui::gpu_video::{convert_planar_frame_cpu, GpuVideoPresenter, ToneMapOperator};
 use crate::gui::video_effects::VideoColorAdjustments;
-use crate::overlay::{TransportGlyph, TransportGlyphKind};
+use crate::overlay::TransportGlyph;
+
+/// Type-erased consumer interface for SPSC video frame ring buffers of any capacity `N`.
+pub trait VideoFrameSource: Send + Sync {
+    /// Pops the next decoded RGBA frame without blocking, if available.
+    fn try_pop(&self) -> Option<VideoFrameRGBA>;
+    /// Returns the number of queued frames currently buffered in the ring.
+    fn len(&self) -> usize;
+    /// Returns the fixed capacity of the ring buffer.
+    fn capacity(&self) -> usize;
+    /// Returns `true` if the ring buffer is currently empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<const N: usize> VideoFrameSource for SpscRingBuffer<VideoFrameRGBA, N> {
+    #[inline]
+    fn try_pop(&self) -> Option<VideoFrameRGBA> {
+        SpscRingBuffer::try_pop(self)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        SpscRingBuffer::len(self)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        N
+    }
+}
 
 /// Geometric display mode for the video viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +334,8 @@ pub struct ViewportAction {
 pub struct VideoViewport {
     texture: Option<TextureHandle>,
     texture_buffer: VideoTextureBuffer,
+    gpu_presenter: GpuVideoPresenter,
+    planar_frame: Option<Arc<VideoFramePlanar>>,
     current_pts_ms: Option<u64>,
     last_uploaded_generation: Option<u64>,
     video_width: u32,
@@ -329,6 +364,8 @@ impl VideoViewport {
         Self {
             texture: None,
             texture_buffer: VideoTextureBuffer::new(),
+            gpu_presenter: GpuVideoPresenter::new(false),
+            planar_frame: None,
             current_pts_ms: None,
             last_uploaded_generation: None,
             video_width: 0,
@@ -346,15 +383,75 @@ impl VideoViewport {
         }
     }
 
-    /// Consumes incoming video frames from SPSC ring buffer according to MasterClock pacing.
+    /// Enables or disables the `wgpu` custom shader paint path for planar video frames.
+    pub fn set_wgpu_enabled(&mut self, enabled: bool) {
+        self.gpu_presenter.set_wgpu_available(enabled);
+    }
+
+    /// Returns `true` when GPU `wgpu` custom shader presentation is enabled.
+    pub fn is_wgpu_enabled(&self) -> bool {
+        self.gpu_presenter.is_wgpu_available()
+    }
+
+    /// Sets the HDR-to-SDR tone-mapping operator used for planar HDR frames.
+    pub fn set_tonemap_operator(&mut self, op: ToneMapOperator) {
+        self.gpu_presenter.set_tonemap_operator(op);
+    }
+
+    /// Returns the active HDR-to-SDR tone-mapping operator.
+    pub fn tonemap_operator(&self) -> ToneMapOperator {
+        self.gpu_presenter.tonemap_operator()
+    }
+
+    /// Uploads a planar YUV/NV12/P010LE frame for direct GPU shader rendering
+    /// (with automatic CPU RGBA fallback when `wgpu` is unavailable).
+    pub fn upload_planar_frame(&mut self, frame: Arc<VideoFramePlanar>) {
+        if self.current_pts_ms == Some(frame.pts_ms)
+            && self.last_uploaded_generation == Some(frame.generation)
+            && self.planar_frame.is_some()
+        {
+            return;
+        }
+        let now = Instant::now();
+        self.recent_upload_times.push_back(now);
+        while let Some(&front) = self.recent_upload_times.front() {
+            if now.saturating_duration_since(front) > Duration::from_secs(1)
+                || self.recent_upload_times.len() > 120
+            {
+                self.recent_upload_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.current_pts_ms = Some(frame.pts_ms);
+        self.last_uploaded_generation = Some(frame.generation);
+        self.video_width = frame.width;
+        self.video_height = frame.height;
+        self.planar_frame = Some(frame);
+        self.last_frame = None;
+    }
+
+    /// Consumes incoming video frames from an SPSC ring buffer of any capacity `N`
+    /// according to `MasterClock` pacing.
     ///
     /// Filters frames against `clock.seek_generation()` so stale pre-seek frames are discarded
     /// immediately without flashing, never mutates `MasterClock` from the UI thread, and avoids
     /// busy repaint loops when paused or waiting for frames.
-    pub fn update_playback(
+    pub fn update_playback<const N: usize>(
         &mut self,
         ctx: &Context,
-        video_ring: &SpscRingBuffer<VideoFrameRGBA, 32>,
+        video_ring: &SpscRingBuffer<VideoFrameRGBA, N>,
+        clock: &MasterClock,
+        now: Instant,
+    ) {
+        self.update_playback_source(ctx, video_ring, clock, now);
+    }
+
+    /// Consumes incoming video frames from any [`VideoFrameSource`] according to `MasterClock` pacing.
+    pub fn update_playback_source(
+        &mut self,
+        ctx: &Context,
+        video_ring: &dyn VideoFrameSource,
         clock: &MasterClock,
         now: Instant,
     ) {
@@ -455,6 +552,8 @@ impl VideoViewport {
     /// Resets the viewport state and texture handle for a newly opened media stream.
     pub fn reset(&mut self) {
         self.texture = None;
+        self.gpu_presenter.reset();
+        self.planar_frame = None;
         self.pending_frame = None;
         self.last_frame = None;
         self.current_pts_ms = None;
@@ -469,9 +568,9 @@ impl VideoViewport {
         self.recent_upload_times.clear();
     }
 
-    /// Returns `true` when at least one video frame texture has been uploaded for the current stream.
+    /// Returns `true` when at least one video frame texture or planar GPU frame has been uploaded for the current stream.
     pub fn has_texture(&self) -> bool {
-        self.texture.is_some()
+        self.texture.is_some() || self.planar_frame.is_some()
     }
 
     /// Returns the live measured presentation frame rate (FPS) over the trailing 1-second window.
@@ -526,6 +625,7 @@ impl VideoViewport {
         self.last_uploaded_generation = Some(frame.generation);
         self.video_width = frame.width;
         self.video_height = frame.height;
+        self.planar_frame = None;
         self.last_frame = Some(frame);
     }
 
@@ -558,7 +658,16 @@ impl VideoViewport {
 
     /// Returns a copy of the most recently presented video frame for lossless screenshot saving.
     pub fn capture_frame(&self) -> Option<VideoFrameRGBA> {
-        self.last_frame.clone()
+        if let Some(ref frame) = self.last_frame {
+            return Some(frame.clone());
+        }
+        self.planar_frame.as_ref().map(|planar| {
+            convert_planar_frame_cpu(
+                planar,
+                &self.video_adjustments,
+                self.gpu_presenter.tonemap_operator(),
+            )
+        })
     }
 
     /// Returns the currently active video dimensions `(width, height)`.
@@ -673,6 +782,18 @@ impl VideoViewport {
         glyph: TransportGlyph,
         current_time_secs: f64,
     ) {
+        Self::render_transport_glyph_with_caption(ui, viewport_rect, glyph, current_time_secs, None);
+    }
+
+    /// Renders a transient [`TransportGlyph`] indicator with an optional short caption
+    /// (e.g. `"85%"`, `"1.25x"`, `"+1f"`) clipped strictly to `viewport_rect`.
+    pub fn render_transport_glyph_with_caption(
+        ui: &Ui,
+        viewport_rect: Rect,
+        glyph: TransportGlyph,
+        current_time_secs: f64,
+        caption: Option<&str>,
+    ) {
         if viewport_rect.width() < 24.0 || viewport_rect.height() < 24.0 {
             return;
         }
@@ -680,27 +801,20 @@ impl VideoViewport {
         if alpha <= 0.001 {
             return;
         }
-        let dt = (current_time_secs - glyph.start_time_secs).max(0.0);
-        let progress = (dt / 0.6).clamp(0.0, 1.0) as f32;
-        let scale = 0.9 + 0.25 * progress;
-
-        let (symbol, center) = match glyph.kind {
-            TransportGlyphKind::Play => ("▶", viewport_rect.center()),
-            TransportGlyphKind::Pause => ("⏸", viewport_rect.center()),
-            TransportGlyphKind::SeekBackward => (
-                "⏪",
-                egui::pos2(
-                    viewport_rect.left() + viewport_rect.width() * 0.28,
-                    viewport_rect.center().y,
-                ),
-            ),
-            TransportGlyphKind::SeekForward => (
-                "⏩",
-                egui::pos2(
-                    viewport_rect.left() + viewport_rect.width() * 0.72,
-                    viewport_rect.center().y,
-                ),
-            ),
+        let scale = glyph.scale(current_time_secs);
+        let symbol = glyph.kind.symbol();
+        let center = if glyph.kind.is_left_aligned() {
+            egui::pos2(
+                viewport_rect.left() + viewport_rect.width() * 0.28,
+                viewport_rect.center().y,
+            )
+        } else if glyph.kind.is_right_aligned() {
+            egui::pos2(
+                viewport_rect.left() + viewport_rect.width() * 0.72,
+                viewport_rect.center().y,
+            )
+        } else {
+            viewport_rect.center()
         };
 
         let max_radius = (viewport_rect.width().min(viewport_rect.height()) * 0.22).max(12.0);
@@ -719,13 +833,27 @@ impl VideoViewport {
             radius,
             Stroke::new(1.5, Color32::from_rgba_unmultiplied(56, 189, 248, bg_alpha)),
         );
+        let symbol_pos = if caption.is_some() {
+            egui::pos2(center.x, center.y - radius * 0.14)
+        } else {
+            center
+        };
         painter.text(
-            center,
+            symbol_pos,
             Align2::CENTER_CENTER,
             symbol,
             FontId::proportional((radius * 0.85).clamp(12.0, 34.0)),
             Color32::from_rgba_unmultiplied(248, 250, 252, fg_alpha),
         );
+        if let Some(text) = caption {
+            painter.text(
+                egui::pos2(center.x, center.y + radius * 0.45),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::monospace((radius * 0.34).clamp(10.0, 14.0)),
+                Color32::from_rgba_unmultiplied(226, 232, 240, fg_alpha),
+            );
+        }
     }
 
     /// Renders the video viewport widget into egui with automatic pillarbox/letterbox fill.
@@ -805,14 +933,20 @@ impl VideoViewport {
         };
         self.last_video_rect = video_rect;
 
-        // 4. Render video frame texture if available, else loading card or interactive Welcome Hub
+        // 4. Render video frame (planar GPU shader or RGBA texture) if available, else loading card or interactive Welcome Hub
         let mut hub_button_clicked = false;
-        if let Some(ref texture) = self.texture {
+        let has_frame = self.planar_frame.is_some() || self.texture.is_some();
+        if has_frame {
             if let Some(v_rect) = video_rect {
-                let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                ui.painter()
-                    .with_clip_rect(rect)
-                    .image(texture.id(), v_rect, uv, Color32::WHITE);
+                if let Some(ref planar) = self.planar_frame {
+                    self.gpu_presenter
+                        .paint_planar(ui, rect, v_rect, planar, self.video_adjustments);
+                } else if let Some(ref texture) = self.texture {
+                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter()
+                        .with_clip_rect(rect)
+                        .image(texture.id(), v_rect, uv, Color32::WHITE);
+                }
             }
             // Grab / Grabbing cursor cue when zoomed and panning
             if self.zoom_mode != ZoomMode::Fit {
@@ -836,12 +970,12 @@ impl VideoViewport {
             if response.clicked_by(egui::PointerButton::Middle) {
                 action.toggle_mute = true;
             }
-            if self.texture.is_none() && hub.loading_filename.is_none() {
+            if !has_frame && hub.loading_filename.is_none() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
 
-        let is_empty = self.texture.is_none();
+        let is_empty = !has_frame;
         if !hub_button_clicked {
             if response.double_clicked() {
                 // Double-click toggles fullscreen: cancel any pending single-click
