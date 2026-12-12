@@ -27,7 +27,30 @@ pub struct MprisPlaybackState {
 mod linux_mpris {
     use super::*;
     use std::collections::HashMap;
-    use zbus::zvariant::Value;
+    use zbus::zvariant::{ObjectPath, Value};
+
+    pub const PRIMARY_BUS_NAME: &str = "org.mpris.MediaPlayer2.syncverse";
+    pub const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
+    pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
+    pub const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
+
+    /// Signal payload sent from `MprisManager::update` to the background D-Bus thread.
+    pub struct MprisPropertyUpdate {
+        pub status: Option<String>,
+        pub metadata: Option<HashMap<String, Value<'static>>>,
+        pub volume: Option<f64>,
+    }
+
+    /// Builds the MPRIS v2 metadata dictionary with a spec-compliant `ObjectPath` track ID.
+    pub fn build_metadata(st: &MprisPlaybackState) -> HashMap<String, Value<'static>> {
+        let mut map = HashMap::new();
+        map.insert("xesam:title".to_string(), Value::from(st.title.clone()));
+        map.insert("mpris:length".to_string(), Value::from(st.duration_us));
+        if let Ok(track_id) = ObjectPath::try_from("/org/syncverse/current_track") {
+            map.insert("mpris:trackid".to_string(), Value::from(track_id));
+        }
+        map
+    }
 
     pub struct MediaPlayer2Root;
 
@@ -54,6 +77,11 @@ mod linux_mpris {
         #[zbus(property)]
         fn identity(&self) -> &str {
             "Syncverse"
+        }
+
+        #[zbus(property)]
+        fn desktop_entry(&self) -> &str {
+            "syncverse"
         }
 
         #[zbus(property)]
@@ -144,13 +172,11 @@ mod linux_mpris {
 
         #[zbus(property)]
         fn metadata(&self) -> HashMap<String, Value<'static>> {
-            let mut map = HashMap::new();
             if let Ok(st) = self.state.lock() {
-                map.insert("xesam:title".to_string(), Value::from(st.title.clone()));
-                map.insert("mpris:length".to_string(), Value::from(st.duration_us));
-                map.insert("mpris:trackid".to_string(), Value::from("/org/syncverse/current_track"));
+                build_metadata(&st)
+            } else {
+                HashMap::new()
             }
-            map
         }
 
         #[zbus(property)]
@@ -213,6 +239,8 @@ mod linux_mpris {
 /// Manages the MPRIS v2 D-Bus background connection and telemetry updates.
 pub struct MprisManager {
     state: Arc<Mutex<MprisPlaybackState>>,
+    #[cfg(target_os = "linux")]
+    notify_tx: Option<Sender<linux_mpris::MprisPropertyUpdate>>,
     _handle: Option<std::thread::JoinHandle<()>>,
     last_title: String,
     last_playing: Option<bool>,
@@ -235,6 +263,8 @@ impl MprisManager {
         #[cfg(target_os = "linux")]
         {
             let s_clone = state.clone();
+            let (notify_tx, notify_rx) =
+                std::sync::mpsc::channel::<linux_mpris::MprisPropertyUpdate>();
             let handle = std::thread::Builder::new()
                 .name("syncverse-mpris".to_string())
                 .spawn(move || {
@@ -242,19 +272,70 @@ impl MprisManager {
                     let player = linux_mpris::MediaPlayer2Player::new(command_tx, s_clone);
 
                     let conn_res = zbus::blocking::connection::Builder::session()
-                        .and_then(|b| b.name("org.mpris.MediaPlayer2.syncverse"))
-                        .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", root))
-                        .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
+                        .and_then(|b| b.serve_at(linux_mpris::MPRIS_OBJECT_PATH, root))
+                        .and_then(|b| b.serve_at(linux_mpris::MPRIS_OBJECT_PATH, player))
                         .and_then(|b| b.build());
 
                     if let Ok(conn) = conn_res {
-                        conn.closed();
+                        let primary_taken = !matches!(
+                            conn.request_name_with_flags(
+                                linux_mpris::PRIMARY_BUS_NAME,
+                                zbus::fdo::RequestNameFlags::DoNotQueue.into(),
+                            ),
+                            Ok(zbus::fdo::RequestNameReply::PrimaryOwner)
+                                | Ok(zbus::fdo::RequestNameReply::AlreadyOwner)
+                        );
+                        if primary_taken {
+                            let fallback_name = format!(
+                                "{}.instance{}",
+                                linux_mpris::PRIMARY_BUS_NAME,
+                                std::process::id()
+                            );
+                            let _ = conn.request_name(fallback_name.as_str());
+                        }
+
+                        while let Ok(update) = notify_rx.recv() {
+                            let mut changed: std::collections::HashMap<
+                                &str,
+                                zbus::zvariant::Value<'static>,
+                            > = std::collections::HashMap::new();
+                            if let Some(status) = update.status {
+                                changed.insert(
+                                    "PlaybackStatus",
+                                    zbus::zvariant::Value::from(status),
+                                );
+                            }
+                            if let Some(metadata) = update.metadata {
+                                changed.insert(
+                                    "Metadata",
+                                    zbus::zvariant::Value::from(metadata),
+                                );
+                            }
+                            if let Some(volume) = update.volume {
+                                changed.insert("Volume", zbus::zvariant::Value::from(volume));
+                            }
+                            if !changed.is_empty() {
+                                let invalidated: Vec<&str> = Vec::new();
+                                let _ = conn.emit_signal(
+                                    None::<zbus::names::BusName<'_>>,
+                                    linux_mpris::MPRIS_OBJECT_PATH,
+                                    linux_mpris::DBUS_PROPERTIES_INTERFACE,
+                                    "PropertiesChanged",
+                                    &(
+                                        linux_mpris::MPRIS_PLAYER_INTERFACE,
+                                        changed,
+                                        invalidated,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 })
                 .ok();
 
             Self {
                 state,
+                notify_tx: Some(notify_tx),
                 _handle: handle,
                 last_title: String::new(),
                 last_playing: None,
@@ -283,7 +364,8 @@ impl MprisManager {
     ///
     /// Caches the last published quantized state (`position_ms / 1000`, `volume` in milli-units)
     /// so redundant per-frame UI updates return immediately without locking the shared mutex
-    /// or allocating strings.
+    /// or allocating strings. Emits `PropertiesChanged` signals on D-Bus when playback status,
+    /// metadata, or volume changes.
     pub fn update(
         &mut self,
         title: &str,
@@ -304,6 +386,8 @@ impl MprisManager {
             return;
         }
 
+        let volume_changed = self.last_vol_milli != vol_milli;
+
         self.last_title.clear();
         self.last_title.push_str(title);
         self.last_playing = Some(is_playing);
@@ -311,10 +395,16 @@ impl MprisManager {
         self.last_dur_ms = duration_ms;
         self.last_vol_milli = vol_milli;
 
+        let mut status_changed: Option<String> = None;
+        let mut metadata_changed = false;
+        #[cfg(target_os = "linux")]
+        let mut metadata_snapshot = None;
+
         if let Ok(mut st) = self.state.lock() {
             if st.title != title {
                 st.title.clear();
                 st.title.push_str(title);
+                metadata_changed = true;
             }
             let target_status = if is_playing {
                 "Playing"
@@ -326,10 +416,65 @@ impl MprisManager {
             if st.status != target_status {
                 st.status.clear();
                 st.status.push_str(target_status);
+                status_changed = Some(target_status.to_string());
+            }
+            let duration_us = (duration_ms as i64) * 1000;
+            if st.duration_us != duration_us {
+                st.duration_us = duration_us;
+                metadata_changed = true;
             }
             st.position_us = (position_ms as i64) * 1000;
-            st.duration_us = (duration_ms as i64) * 1000;
             st.volume = volume as f64;
+
+            #[cfg(target_os = "linux")]
+            if metadata_changed {
+                metadata_snapshot = Some(linux_mpris::build_metadata(&st));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref tx) = self.notify_tx {
+            let vol_opt = if volume_changed {
+                Some(volume as f64)
+            } else {
+                None
+            };
+            if status_changed.is_some() || metadata_snapshot.is_some() || vol_opt.is_some() {
+                let _ = tx.send(linux_mpris::MprisPropertyUpdate {
+                    status: status_changed,
+                    metadata: metadata_snapshot,
+                    volume: vol_opt,
+                });
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (status_changed, metadata_changed, volume_changed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_metadata_uses_object_path_trackid() {
+        let state = MprisPlaybackState {
+            title: "Big Buck Bunny".to_string(),
+            status: "Playing".to_string(),
+            position_us: 10_000_000,
+            duration_us: 600_000_000,
+            volume: 0.75,
+        };
+        let meta = linux_mpris::build_metadata(&state);
+        match meta.get("mpris:trackid") {
+            Some(zbus::zvariant::Value::ObjectPath(path)) => {
+                assert_eq!(path.as_str(), "/org/syncverse/current_track");
+            }
+            other => panic!("expected ObjectPath for mpris:trackid, got {other:?}"),
         }
     }
 }

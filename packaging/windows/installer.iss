@@ -49,9 +49,10 @@ OutputBaseFilename=Syncverse-Setup-v{#MyAppVersion}-x64
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 
-; Clean uninstallation
+; Clean uninstallation & shell association refresh
 CloseApplications=yes
 RestartApplications=no
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -112,6 +113,16 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mp4\shell\open\command"
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.webm"; ValueType: string; ValueName: ""; ValueData: "WebM Video File"; Flags: uninsdeletekey; Tasks: associate_media
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.webm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.webm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.avi)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.avi"; ValueType: string; ValueName: ""; ValueData: "AVI Video File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.avi\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.avi\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.mov)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mov"; ValueType: string; ValueName: ""; ValueData: "QuickTime Movie File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mov\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mov\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
 
 ; Right-click "Play with Syncverse" context menu for all video files
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\video\shell\Syncverse"; ValueType: string; ValueName: ""; ValueData: "Play with Syncverse"; Flags: uninsdeletekey

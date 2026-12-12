@@ -3,23 +3,11 @@ Version=1.5
 Type=Application
 Name=Syncverse
 GenericName=Synchronized Media Player
-Comment=Zero-dependency standalone synchronized watch-party media player
+Comment=Standalone native desktop media player and synchronized watch-party platform
 Exec=syncverse %U
 Icon=syncverse
+StartupWMClass=syncverse
 Terminal=false
-Categories=AudioVideo;Player;Video;
-MimeType=video/x-matroska;video/mp4;video/webm;video/quicktime;
-Keywords=video;movie;player;sync;watchparty;terminal;
-Actions=HostParty;ConnectParty;Inspect;
-
-[Desktop Action HostParty]
-Name=Host Watch Party Room
-Exec=syncverse party host
-
-[Desktop Action ConnectParty]
-Name=Connect to Watch Party
-Exec=syncverse party connect 127.0.0.1:18242
-
-[Desktop Action Inspect]
-Name=Inspect Media Container
-Exec=syncverse inspect %U
+Categories=AudioVideo;Player;Video;Audio;
+MimeType=video/x-matroska;video/mp4;video/webm;video/quicktime;video/x-msvideo;video/mp2t;video/x-flv;video/ogg;audio/ogg;audio/mpeg;audio/flac;audio/wav;audio/x-wav;audio/aac;audio/opus;audio/x-mpegurl;application/vnd.apple.mpegurl;
+Keywords=video;movie;audio;player;sync;watchparty;

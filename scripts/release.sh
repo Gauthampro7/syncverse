@@ -44,7 +44,7 @@ git add -A
 if git diff-index --quiet HEAD --; then
     echo "No uncommitted changes."
 else
-    git commit -m "feat(release): release version ${VERSION} with DSP audio suite and subtitle engine (${TAG})"
+    git commit -m "chore(release): release Syncverse ${VERSION} (${TAG})"
 fi
 
 if git rev-parse "${TAG}" >/dev/null 2>&1; then
