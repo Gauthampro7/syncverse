@@ -1,11 +1,17 @@
 //! GPU-accelerated video rendering viewport and aspect ratio preservation.
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use egui::{Color32, Context, Rect, TextureHandle, TextureOptions, Ui, Vec2};
+use egui::{
+    Align2, Color32, Context, CornerRadius, FontId, Rect, RichText, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
 use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
 use syncverse_codecs::VideoFrameRGBA;
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 use crate::gui::video_effects::VideoColorAdjustments;
+use crate::overlay::{TransportGlyph, TransportGlyphKind};
 
 /// Geometric display mode for the video viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +266,16 @@ impl VideoTextureBuffer {
     }
 }
 
+/// Optional context passed to [`VideoViewport`] when rendering the empty-state
+/// interactive Welcome Hub or in-progress media loading spinner card.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WelcomeHubContext<'a> {
+    /// Recently opened media file paths (MRU order) displayed as quick-launch entries.
+    pub recent_files: &'a [PathBuf],
+    /// When `Some`, displays a sleek loading spinner card for the given filename instead of the hub.
+    pub loading_filename: Option<&'a str>,
+}
+
 /// Actions emitted by the video viewport widget to the parent window application.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ViewportAction {
@@ -267,8 +283,14 @@ pub struct ViewportAction {
     pub toggle_fullscreen: bool,
     /// User clicked: toggle play/pause.
     pub toggle_play_pause: bool,
-    /// User clicked empty viewport: open media file picker.
+    /// User clicked empty viewport or "Open Media" hub button: open media file picker.
     pub open_file: bool,
+    /// User clicked "Host Watch Party" in the empty-state Welcome Hub.
+    pub host_party: bool,
+    /// User clicked "Join Room" in the empty-state Welcome Hub.
+    pub join_party: bool,
+    /// User clicked a recent file entry at the given index in the Welcome Hub.
+    pub open_recent_index: Option<usize>,
     /// User middle-clicked: toggle audio mute.
     pub toggle_mute: bool,
     /// Vertical mouse scroll delta over viewport.
@@ -292,6 +314,7 @@ pub struct VideoViewport {
     pending_click: Option<(Instant, bool)>,
     last_double_click: Option<Instant>,
     video_adjustments: VideoColorAdjustments,
+    recent_upload_times: VecDeque<Instant>,
 }
 
 impl Default for VideoViewport {
@@ -319,6 +342,7 @@ impl VideoViewport {
             pending_click: None,
             last_double_click: None,
             video_adjustments: VideoColorAdjustments::default(),
+            recent_upload_times: VecDeque::with_capacity(64),
         }
     }
 
@@ -442,6 +466,22 @@ impl VideoViewport {
         self.last_video_rect = None;
         self.pending_click = None;
         self.last_double_click = None;
+        self.recent_upload_times.clear();
+    }
+
+    /// Returns `true` when at least one video frame texture has been uploaded for the current stream.
+    pub fn has_texture(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    /// Returns the live measured presentation frame rate (FPS) over the trailing 1-second window.
+    pub fn measured_fps(&self, now: Instant) -> f32 {
+        let count = self
+            .recent_upload_times
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) <= Duration::from_secs(1))
+            .count();
+        count as f32
     }
 
     /// Uploads an owned frame's RGBA data to the `egui::TextureHandle` with zero heap clones.
@@ -468,6 +508,18 @@ impl VideoViewport {
             }
         } else {
             self.texture = Some(ctx.load_texture("video_surface", color_image, TextureOptions::LINEAR));
+        }
+
+        let now = Instant::now();
+        self.recent_upload_times.push_back(now);
+        while let Some(&front) = self.recent_upload_times.front() {
+            if now.saturating_duration_since(front) > Duration::from_secs(1)
+                || self.recent_upload_times.len() > 120
+            {
+                self.recent_upload_times.pop_front();
+            } else {
+                break;
+            }
         }
 
         self.current_pts_ms = Some(frame.pts_ms);
@@ -611,9 +663,74 @@ impl VideoViewport {
         }
     }
 
+    /// Renders a transient centered/third-aligned [`TransportGlyph`] indicator over `viewport_rect`.
+    ///
+    /// Uses the 600ms exponential opacity fade (`0.8 * e^(-5t)`) with a subtle scale-up (`0.9 -> 1.15`),
+    /// clipped strictly to `viewport_rect` so it never bleeds across panel borders.
+    pub fn render_transport_glyph(
+        ui: &Ui,
+        viewport_rect: Rect,
+        glyph: TransportGlyph,
+        current_time_secs: f64,
+    ) {
+        if viewport_rect.width() < 24.0 || viewport_rect.height() < 24.0 {
+            return;
+        }
+        let alpha = glyph.opacity(current_time_secs);
+        if alpha <= 0.001 {
+            return;
+        }
+        let dt = (current_time_secs - glyph.start_time_secs).max(0.0);
+        let progress = (dt / 0.6).clamp(0.0, 1.0) as f32;
+        let scale = 0.9 + 0.25 * progress;
+
+        let (symbol, center) = match glyph.kind {
+            TransportGlyphKind::Play => ("▶", viewport_rect.center()),
+            TransportGlyphKind::Pause => ("⏸", viewport_rect.center()),
+            TransportGlyphKind::SeekBackward => (
+                "⏪",
+                egui::pos2(
+                    viewport_rect.left() + viewport_rect.width() * 0.28,
+                    viewport_rect.center().y,
+                ),
+            ),
+            TransportGlyphKind::SeekForward => (
+                "⏩",
+                egui::pos2(
+                    viewport_rect.left() + viewport_rect.width() * 0.72,
+                    viewport_rect.center().y,
+                ),
+            ),
+        };
+
+        let max_radius = (viewport_rect.width().min(viewport_rect.height()) * 0.22).max(12.0);
+        let radius = (34.0 * scale).min(max_radius);
+        let bg_alpha = (alpha * 195.0).round().clamp(0.0, 255.0) as u8;
+        let fg_alpha = ((alpha / 0.8) * 255.0).round().clamp(0.0, 255.0) as u8;
+
+        let painter = ui.painter().with_clip_rect(viewport_rect);
+        painter.circle_filled(
+            center,
+            radius,
+            Color32::from_rgba_unmultiplied(15, 23, 42, bg_alpha),
+        );
+        painter.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(56, 189, 248, bg_alpha)),
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            symbol,
+            FontId::proportional((radius * 0.85).clamp(12.0, 34.0)),
+            Color32::from_rgba_unmultiplied(248, 250, 252, fg_alpha),
+        );
+    }
+
     /// Renders the video viewport widget into egui with automatic pillarbox/letterbox fill.
     pub fn show(&mut self, ui: &mut Ui) -> ViewportAction {
-        self.show_with_context_menu(ui, |_| {})
+        self.show_with_hub_and_context_menu(ui, WelcomeHubContext::default(), |_| {})
     }
 
     /// Renders the video viewport widget into egui with an optional right-click context menu.
@@ -622,10 +739,21 @@ impl VideoViewport {
         ui: &mut Ui,
         context_menu: F,
     ) -> ViewportAction {
+        self.show_with_hub_and_context_menu(ui, WelcomeHubContext::default(), context_menu)
+    }
+
+    /// Renders the video viewport widget with the interactive Welcome Hub / loading spinner
+    /// when no video frame is active, and an optional right-click context menu.
+    pub fn show_with_hub_and_context_menu<F: FnOnce(&mut Ui)>(
+        &mut self,
+        ui: &mut Ui,
+        hub: WelcomeHubContext<'_>,
+        context_menu: F,
+    ) -> ViewportAction {
         let mut action = ViewportAction::default();
         let available_rect = ui.available_rect_before_wrap();
-        let available_w = available_rect.width();
-        let available_h = available_rect.height();
+        let available_w = available_rect.width().max(0.0);
+        let available_h = available_rect.height().max(0.0);
 
         // 1. Allocate full interactive space (drag only active when zoomed so clicks in Fit mode aren't swallowed)
         let sense = if self.zoom_mode == ZoomMode::Fit {
@@ -633,7 +761,7 @@ impl VideoViewport {
         } else {
             egui::Sense::click_and_drag()
         };
-        let (rect, response) = ui.allocate_exact_size(available_rect.size(), sense);
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(available_w, available_h), sense);
 
         // Context menu on right click
         response.context_menu(context_menu);
@@ -677,22 +805,29 @@ impl VideoViewport {
         };
         self.last_video_rect = video_rect;
 
-        // 4. Render video frame texture if available (clipped to viewport rect to prevent bleed)
+        // 4. Render video frame texture if available, else loading card or interactive Welcome Hub
+        let mut hub_button_clicked = false;
         if let Some(ref texture) = self.texture {
             if let Some(v_rect) = video_rect {
                 let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                ui.painter().with_clip_rect(rect).image(texture.id(), v_rect, uv, Color32::WHITE);
+                ui.painter()
+                    .with_clip_rect(rect)
+                    .image(texture.id(), v_rect, uv, Color32::WHITE);
             }
-        } else {
-            // Sleek centered placeholder when no media is playing
-            let center = rect.center();
-            ui.painter().text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                "Syncverse\nDrop video file here or click to open",
-                egui::FontId::proportional(18.0),
-                Color32::from_rgb(100, 116, 139),
-            );
+            // Grab / Grabbing cursor cue when zoomed and panning
+            if self.zoom_mode != ZoomMode::Fit {
+                if response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+        } else if available_w >= 48.0 && available_h >= 48.0 {
+            if let Some(loading_name) = hub.loading_filename {
+                self.render_loading_card(ui, rect, loading_name);
+            } else {
+                hub_button_clicked = self.render_welcome_hub(ui, rect, hub.recent_files, &mut action);
+            }
         }
 
         // 5. Handle mouse click and scroll events
@@ -701,23 +836,35 @@ impl VideoViewport {
             if response.clicked_by(egui::PointerButton::Middle) {
                 action.toggle_mute = true;
             }
+            if self.texture.is_none() && hub.loading_filename.is_none() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
         }
 
         let is_empty = self.texture.is_none();
-        if response.double_clicked() {
-            // Double-click toggles fullscreen: cancel any pending single-click
-            self.pending_click = None;
-            self.last_double_click = Some(Instant::now());
-            action.toggle_fullscreen = true;
-        } else if response.clicked() {
-            let is_trailing_click = self
-                .last_double_click
-                .map(|t| t.elapsed() < Duration::from_millis(300))
-                .unwrap_or(false);
-            if !is_trailing_click {
-                // Single-click: stage for delayed dispatch to avoid spurious toggle on double-click
-                self.pending_click = Some((Instant::now(), is_empty));
-                ui.ctx().request_repaint_after(Duration::from_millis(260));
+        if !hub_button_clicked {
+            if response.double_clicked() {
+                // Double-click toggles fullscreen: cancel any pending single-click
+                self.pending_click = None;
+                self.last_double_click = Some(Instant::now());
+                action.toggle_fullscreen = true;
+            } else if response.clicked() {
+                let is_trailing_click = self
+                    .last_double_click
+                    .map(|t| t.elapsed() < Duration::from_millis(300))
+                    .unwrap_or(false);
+                if !is_trailing_click {
+                    if is_empty {
+                        // Instant (0ms) click-to-open when viewport is empty and idle
+                        if hub.loading_filename.is_none() {
+                            action.open_file = true;
+                        }
+                    } else {
+                        // Video single-click: stage for delayed dispatch to avoid spurious toggle on double-click
+                        self.pending_click = Some((Instant::now(), false));
+                        ui.ctx().request_repaint_after(Duration::from_millis(260));
+                    }
+                }
             }
         }
 
@@ -733,6 +880,221 @@ impl VideoViewport {
         }
 
         action
+    }
+
+    /// Renders a centered spinner card while a newly opened media file is initializing.
+    fn render_loading_card(&self, ui: &mut Ui, viewport_rect: Rect, filename: &str) {
+        let pad = 12.0;
+        let max_w = (viewport_rect.width() - pad * 2.0).clamp(40.0, 420.0);
+        let max_h = (viewport_rect.height() - pad * 2.0).clamp(40.0, 110.0);
+        let card_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(max_w, max_h))
+            .intersect(viewport_rect);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            ui.shrink_clip_rect(viewport_rect);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_max_width((card_rect.width() - 32.0).max(20.0));
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Loading {}...", filename))
+                                    .strong()
+                                    .color(Color32::from_rgb(226, 232, 240)),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+        });
+    }
+
+    /// Renders the responsive empty-state Interactive Welcome Hub clipped cleanly inside `viewport_rect`.
+    ///
+    /// Returns `true` if the user clicked an interactive button inside the hub.
+    fn render_welcome_hub(
+        &self,
+        ui: &mut Ui,
+        viewport_rect: Rect,
+        recent_files: &[PathBuf],
+        action: &mut ViewportAction,
+    ) -> bool {
+        let mut interacted = false;
+        let pad = if viewport_rect.width() < 400.0 || viewport_rect.height() < 260.0 {
+            8.0
+        } else {
+            16.0
+        };
+        let avail_w = (viewport_rect.width() - pad * 2.0).max(40.0);
+        let avail_h = (viewport_rect.height() - pad * 2.0).max(40.0);
+
+        let compact = avail_w < 380.0 || avail_h < 220.0;
+        let ultra_compact = avail_h < 150.0;
+
+        let card_w = avail_w.min(480.0);
+        let desired_h = if ultra_compact {
+            avail_h
+        } else if compact {
+            avail_h.min(220.0)
+        } else if recent_files.is_empty() {
+            avail_h.min(210.0)
+        } else {
+            avail_h.min(340.0)
+        };
+        let card_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(card_w, desired_h))
+            .intersect(viewport_rect);
+
+        // Paint sleek card frame clipped strictly to viewport_rect
+        let painter = ui.painter().with_clip_rect(viewport_rect);
+        painter.rect_filled(
+            card_rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 232),
+        );
+        painter.rect_stroke(
+            card_rect,
+            CornerRadius::same(12),
+            Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            StrokeKind::Inside,
+        );
+
+        let inner_margin = if compact { 10.0 } else { 18.0 };
+        let inner_rect = card_rect.shrink(inner_margin);
+        if inner_rect.width() < 24.0 || inner_rect.height() < 24.0 {
+            return false;
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+            ui.shrink_clip_rect(inner_rect.intersect(viewport_rect));
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+            // Header
+            let title_size = if ultra_compact {
+                14.0
+            } else if compact {
+                16.0
+            } else {
+                22.0
+            };
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("🎬 Syncverse")
+                        .size(title_size)
+                        .strong()
+                        .color(Color32::from_rgb(241, 245, 249)),
+                );
+                if !compact {
+                    ui.label(
+                        RichText::new("Standalone Media Player & Watch Party")
+                            .small()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                }
+            });
+
+            ui.add_space(if compact { 6.0 } else { 12.0 });
+
+            // Primary Action Buttons
+            ui.horizontal_wrapped(|ui| {
+                let open_btn = egui::Button::new(
+                    RichText::new("📂 Open Media")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(14, 165, 233));
+                if ui
+                    .add(open_btn)
+                    .on_hover_text("Open a local video or audio file (Ctrl+O)")
+                    .clicked()
+                {
+                    action.open_file = true;
+                    interacted = true;
+                }
+
+                let host_btn = egui::Button::new(
+                    RichText::new("🌐 Host Watch Party")
+                        .strong()
+                        .color(Color32::from_rgb(74, 222, 128)),
+                );
+                if ui
+                    .add(host_btn)
+                    .on_hover_text("Host a synchronized watch-party room")
+                    .clicked()
+                {
+                    action.host_party = true;
+                    interacted = true;
+                }
+
+                let join_btn = egui::Button::new(
+                    RichText::new("🔗 Join Room")
+                        .strong()
+                        .color(Color32::from_rgb(96, 165, 250)),
+                );
+                if ui
+                    .add(join_btn)
+                    .on_hover_text("Join a friend's watch-party room")
+                    .clicked()
+                {
+                    action.join_party = true;
+                    interacted = true;
+                }
+            });
+
+            // Clickable Recent Files (when space permits)
+            if !recent_files.is_empty() && !ultra_compact && ui.available_height() >= 48.0 {
+                ui.add_space(if compact { 4.0 } else { 10.0 });
+                ui.separator();
+                ui.label(
+                    RichText::new("Recent Files")
+                        .small()
+                        .strong()
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+                let max_items = if compact { 2 } else { 4 };
+                for (idx, path) in recent_files.iter().take(max_items).enumerate() {
+                    if ui.available_height() < 22.0 {
+                        break;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Media File");
+                    let btn = ui.add(
+                        egui::Button::new(
+                            RichText::new(format!("📄 {}", name))
+                                .small()
+                                .color(Color32::from_rgb(203, 213, 225)),
+                        )
+                        .truncate()
+                        .frame(false),
+                    );
+                    if btn.on_hover_text(path.to_string_lossy()).clicked() {
+                        action.open_recent_index = Some(idx);
+                        interacted = true;
+                    }
+                }
+            }
+
+            // Footer Hint
+            if !ultra_compact && ui.available_height() >= 20.0 {
+                ui.add_space(if compact { 4.0 } else { 8.0 });
+                ui.label(
+                    RichText::new(
+                        "F1 shortcuts · Drop media/folders/subtitles · Shift+Drop to queue",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(100, 116, 139)),
+                );
+            }
+        });
+
+        interacted
     }
 }
 

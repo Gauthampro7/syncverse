@@ -2,16 +2,20 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, RichText, Vec2};
 
 use crate::command::PlayerCommand;
 use crate::gui::aspect_ratio::AspectRatioOverride;
 use crate::gui::sidebar::{RoomMember, SidebarState};
 
-/// Computes the viewport-clamped maximum size for modal windows so none overflow compact or high-DPI screens.
+/// Computes the viewport-clamped maximum size for modal windows so none overflow compact,
+/// ultra-tiny (`0x0`), or high-DPI screens.
 #[inline]
-fn modal_max_size(ctx: &Context) -> Vec2 {
-    (ctx.content_rect().size() - Vec2::new(24.0, 24.0)).max(Vec2::new(240.0, 160.0))
+pub(crate) fn modal_max_size(ctx: &Context) -> Vec2 {
+    let screen = ctx.content_rect().size();
+    let avail = (screen - Vec2::new(24.0, 24.0)).max(Vec2::splat(64.0));
+    avail.min(screen)
 }
 
 /// Queries the local network interface IP address without external dependencies.
@@ -54,6 +58,18 @@ pub struct HostPartyDialog {
     pub peer_punch_addr: String,
     /// Latest UPnP/NAT-PMP mapping status text.
     pub upnp_status_text: Option<String>,
+    /// True while a STUN public-address probe is in flight.
+    pub is_probing_stun: bool,
+    /// True while a UDP hole-punch burst is in flight.
+    pub is_punching_peer: bool,
+    /// True while UPnP/NAT-PMP router port mapping is in flight.
+    pub is_upnp_mapping: bool,
+    /// True while host server bind/start is pending confirmation.
+    pub is_hosting_pending: bool,
+    /// Inline status badge for the latest hole-punch attempt (`(message, is_ok)`).
+    pub punch_status: Option<(String, bool)>,
+    /// Transient copy button confirmation `(button_id, expiry_instant)`.
+    copied_until: Option<(u8, Instant)>,
 }
 
 impl Default for HostPartyDialog {
@@ -72,6 +88,12 @@ impl Default for HostPartyDialog {
             nat_error: None,
             peer_punch_addr: String::new(),
             upnp_status_text: None,
+            is_probing_stun: false,
+            is_punching_peer: false,
+            is_upnp_mapping: false,
+            is_hosting_pending: false,
+            punch_status: None,
+            copied_until: None,
         }
     }
 }
@@ -82,6 +104,13 @@ impl HostPartyDialog {
         self.is_open = true;
         self.local_ip = get_local_lan_ip();
         self.status_message = None;
+        self.is_hosting_pending = false;
+    }
+
+    fn is_copied(&self, id: u8, now: Instant) -> bool {
+        self.copied_until
+            .map(|(cid, until)| cid == id && now < until)
+            .unwrap_or(false)
     }
 
     /// Renders the Host Party modal dialog if open.
@@ -95,10 +124,21 @@ impl HostPartyDialog {
             return;
         }
 
+        let now = Instant::now();
+        if let Some((_, until)) = self.copied_until {
+            if now < until {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+            } else {
+                self.copied_until = None;
+            }
+        }
+
         let mut is_open = self.is_open;
         let mut close_clicked = false;
         let screen = ctx.content_rect();
         let max_size = modal_max_size(ctx);
+        let input_w = (max_size.x - 150.0).clamp(80.0, 220.0);
+
         egui::Window::new("🌐 Host Watch Party Room")
             .open(&mut is_open)
             .collapsible(false)
@@ -109,16 +149,23 @@ impl HostPartyDialog {
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.add_space(4.0);
-                ui.label(RichText::new("Host a deterministic clock-synchronized watch party.").italics().color(Color32::from_rgb(156, 163, 175)));
+                ui.label(
+                    RichText::new("Host a deterministic clock-synchronized watch party.")
+                        .italics()
+                        .color(Color32::from_rgb(156, 163, 175)),
+                );
                 ui.separator();
 
                 egui::Grid::new("host_party_grid")
                     .num_columns(2)
-                    .spacing([12.0, 10.0])
+                    .spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Room Name:").strong());
-                        ui.text_edit_singleline(&mut self.room_name);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.room_name).desired_width(input_w),
+                        );
                         ui.end_row();
 
                         ui.label(RichText::new("Server Port:").strong());
@@ -126,83 +173,208 @@ impl HostPartyDialog {
                         ui.end_row();
 
                         ui.label(RichText::new("Your Username:").strong());
-                        ui.text_edit_singleline(&mut self.username);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.username).desired_width(input_w),
+                        );
                         ui.end_row();
 
                         ui.label(RichText::new("Room Password:").strong());
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true))
-                            .on_hover_text("Optional password for ChaCha20-Poly1305 end-to-end encryption");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.password)
+                                .password(true)
+                                .desired_width(input_w),
+                        )
+                        .on_hover_text(
+                            "Optional password for ChaCha20-Poly1305 end-to-end encryption",
+                        );
                         ui.end_row();
                     });
 
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.enable_upnp, "Enable UPnP automatic port-forwarding on router")
-                    .on_hover_text("Allows WAN friends to connect automatically without manual router port-forwarding");
+                ui.checkbox(
+                    &mut self.enable_upnp,
+                    "Enable UPnP automatic port-forwarding on router",
+                )
+                .on_hover_text(
+                    "Allows WAN friends to connect automatically without manual router port-forwarding",
+                );
 
                 ui.add_space(8.0);
                 ui.group(|ui| {
-                    ui.label(RichText::new("Your Connection Addresses:").strong().color(Color32::from_rgb(56, 189, 248)));
-                    ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Your Connection Addresses:")
+                            .strong()
+                            .color(Color32::from_rgb(56, 189, 248)),
+                    );
+                    ui.horizontal_wrapped(|ui| {
                         let lan_addr = format!("{}:{}", self.local_ip, self.port);
                         ui.label(format!("LAN / Wi-Fi / VPN: {}", lan_addr));
-                        if ui.button("📋 Copy").on_hover_text("Copy LAN address to clipboard").clicked() {
+                        let lan_copied = self.is_copied(1, now);
+                        let copy_label = if lan_copied {
+                            RichText::new("✓ Copied")
+                                .strong()
+                                .color(Color32::from_rgb(74, 222, 128))
+                        } else {
+                            RichText::new("📋 Copy")
+                        };
+                        if ui
+                            .button(copy_label)
+                            .on_hover_text("Copy LAN address to clipboard")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(lan_addr);
-                            self.status_message = Some("Copied LAN address to clipboard!".to_string());
+                            self.copied_until = Some((1, now + Duration::from_millis(1800)));
                         }
                     });
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let loopback_addr = format!("127.0.0.1:{}", self.port);
                         ui.label(format!("Localhost: {}", loopback_addr));
-                        if ui.button("📋 Copy").on_hover_text("Copy localhost address to clipboard").clicked() {
+                        let lo_copied = self.is_copied(2, now);
+                        let copy_label = if lo_copied {
+                            RichText::new("✓ Copied")
+                                .strong()
+                                .color(Color32::from_rgb(74, 222, 128))
+                        } else {
+                            RichText::new("📋 Copy")
+                        };
+                        if ui
+                            .button(copy_label)
+                            .on_hover_text("Copy localhost address to clipboard")
+                            .clicked()
+                        {
                             ui.ctx().copy_text(loopback_addr);
-                            self.status_message = Some("Copied localhost address to clipboard!".to_string());
+                            self.copied_until = Some((2, now + Duration::from_millis(1800)));
                         }
                     });
 
                     ui.label(
-                        RichText::new("Share this address with friends so they can join your synchronized room.")
-                            .small()
-                            .color(Color32::from_rgb(148, 163, 184)),
+                        RichText::new(
+                            "Share this address with friends so they can join your synchronized room.",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(148, 163, 184)),
                     );
 
-                    if let Some(ref upnp_txt) = self.upnp_status_text {
+                    if self.is_upnp_mapping {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Mapping router port via UPnP...")
+                                    .small()
+                                    .color(Color32::from_rgb(250, 204, 21)),
+                            );
+                        });
+                    } else if let Some(ref upnp_txt) = self.upnp_status_text {
+                        let upnp_color = if upnp_txt.contains("mapped") {
+                            Color32::from_rgb(74, 222, 128)
+                        } else {
+                            Color32::from_rgb(251, 146, 60)
+                        };
                         ui.label(
                             RichText::new(format!("Port Mapping: {}", upnp_txt))
                                 .small()
-                                .color(Color32::from_rgb(148, 163, 184)),
+                                .color(upnp_color),
                         );
                     }
                 });
 
                 ui.add_space(6.0);
                 ui.group(|ui| {
-                    ui.label(RichText::new("WAN / NAT Traversal (STUN & Hole Punch):").strong().color(Color32::from_rgb(56, 189, 248)));
-                    ui.horizontal(|ui| {
-                        if ui.button("🔍 Detect Public Address").clicked() {
+                    ui.label(
+                        RichText::new("WAN / NAT Traversal (STUN & Hole Punch):")
+                            .strong()
+                            .color(Color32::from_rgb(56, 189, 248)),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if self.is_probing_stun {
+                            ui.spinner();
+                            ui.add_enabled(false, egui::Button::new("Probing STUN..."));
+                        } else if ui.button("🔍 Detect Public Address").clicked() {
+                            self.is_probing_stun = true;
+                            self.nat_error = None;
                             let _ = command_tx.send(PlayerCommand::DetectPublicAddress);
                         }
                         if let Some(ref pub_addr) = self.public_addr {
-                            ui.label(pub_addr);
-                            if ui.button("📋 Copy").clicked() {
+                            ui.label(
+                                RichText::new(pub_addr)
+                                    .monospace()
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            );
+                            let pub_copied = self.is_copied(3, now);
+                            let copy_label = if pub_copied {
+                                RichText::new("✓ Copied")
+                                    .strong()
+                                    .color(Color32::from_rgb(74, 222, 128))
+                            } else {
+                                RichText::new("📋 Copy")
+                            };
+                            if ui.button(copy_label).clicked() {
                                 ui.ctx().copy_text(pub_addr.clone());
-                                self.status_message = Some("Copied public address!".to_string());
+                                self.copied_until = Some((3, now + Duration::from_millis(1800)));
                             }
                         }
                     });
                     if let Some(kind) = self.nat_kind {
-                        ui.label(RichText::new(format!("NAT Type: {:?}", kind)).small());
+                        let (badge_color, badge_prefix) = match kind {
+                            crate::event::NatKind::Open
+                            | crate::event::NatKind::EndpointIndependent => {
+                                (Color32::from_rgb(74, 222, 128), "✓")
+                            }
+                            crate::event::NatKind::Symmetric => {
+                                (Color32::from_rgb(248, 113, 113), "⚠")
+                            }
+                            crate::event::NatKind::Unknown => {
+                                (Color32::from_rgb(148, 163, 184), "•")
+                            }
+                        };
+                        ui.label(
+                            RichText::new(format!("{} NAT Type: {:?}", badge_prefix, kind))
+                                .small()
+                                .color(badge_color),
+                        );
                     }
                     if let Some(ref err) = self.nat_error {
-                        ui.label(RichText::new(format!("STUN: {}", err)).small().color(Color32::from_rgb(248, 113, 113)));
+                        ui.label(
+                            RichText::new(format!("✖ STUN: {}", err))
+                                .small()
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Allow peer (hole punch):");
-                        ui.text_edit_singleline(&mut self.peer_punch_addr);
-                        if ui.button("🔓 Punch").clicked() && !self.peer_punch_addr.trim().is_empty() {
-                            let _ = command_tx.send(PlayerCommand::PunchPeer(self.peer_punch_addr.trim().to_string()));
+                        let punch_w = (max_size.x - 60.0).clamp(80.0, 175.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.peer_punch_addr)
+                                .hint_text("ip:port")
+                                .desired_width(punch_w),
+                        );
+                        let can_punch =
+                            !self.peer_punch_addr.trim().is_empty() && !self.is_punching_peer;
+                        if self.is_punching_peer {
+                            ui.spinner();
+                            ui.add_enabled(false, egui::Button::new("Punching..."));
+                        } else if ui
+                            .add_enabled(can_punch, egui::Button::new("🔓 Punch"))
+                            .on_disabled_hover_text("Enter a peer's public ip:port first")
+                            .clicked()
+                        {
+                            self.is_punching_peer = true;
+                            self.punch_status =
+                                Some(("Hole punch packets dispatched...".to_string(), true));
+                            let _ = command_tx.send(PlayerCommand::PunchPeer(
+                                self.peer_punch_addr.trim().to_string(),
+                            ));
                         }
                     });
+                    if let Some((ref status, is_ok)) = self.punch_status {
+                        let color = if is_ok {
+                            Color32::from_rgb(74, 222, 128)
+                        } else {
+                            Color32::from_rgb(248, 113, 113)
+                        };
+                        ui.label(RichText::new(status).small().color(color));
+                    }
                 });
 
                 if let Some(ref msg) = self.status_message {
@@ -213,18 +385,30 @@ impl HostPartyDialog {
                 ui.add_space(10.0);
                 ui.separator();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Cancel").clicked() {
                         close_clicked = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("★ Start Hosting Room").strong().color(Color32::from_rgb(34, 197, 94))).clicked() {
+                        if self.is_hosting_pending {
+                            ui.spinner();
+                            ui.add_enabled(false, egui::Button::new("Starting Room..."));
+                        } else if ui
+                            .button(
+                                RichText::new("★ Start Hosting Room")
+                                    .strong()
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            )
+                            .clicked()
+                        {
                             let pwd = if self.password.trim().is_empty() {
                                 None
                             } else {
                                 Some(self.password.trim().to_string())
                             };
+                            self.is_hosting_pending = true;
+                            self.is_upnp_mapping = self.enable_upnp;
                             let _ = command_tx.send(PlayerCommand::HostParty {
                                 port: self.port,
                                 room: self.room_name.clone(),
@@ -274,6 +458,12 @@ pub struct ConnectPartyDialog {
     pub nat_error: Option<String>,
     /// Whether to run UDP hole punching before connecting.
     pub use_hole_punch: bool,
+    /// True while a STUN public-address probe is in flight.
+    pub is_probing_stun: bool,
+    /// True while a room connection handshake is in flight.
+    pub is_connecting_pending: bool,
+    /// Transient expiry for the "✓ Copied" public address button morph.
+    copied_until: Option<Instant>,
 }
 
 impl Default for ConnectPartyDialog {
@@ -289,6 +479,9 @@ impl Default for ConnectPartyDialog {
             public_addr: None,
             nat_error: None,
             use_hole_punch: false,
+            is_probing_stun: false,
+            is_connecting_pending: false,
+            copied_until: None,
         }
     }
 }
@@ -298,6 +491,49 @@ impl ConnectPartyDialog {
     pub fn open(&mut self) {
         self.is_open = true;
         self.error_msg = None;
+        self.is_connecting_pending = false;
+    }
+
+    /// Dispatches the connect command (and optional hole punch in the correct order:
+    /// `ConnectParty` FIRST so the runtime creates `nat_mux`, THEN `PunchPeer`).
+    pub fn submit_connect(
+        &mut self,
+        sidebar: &mut SidebarState,
+        command_tx: &Sender<PlayerCommand>,
+    ) -> bool {
+        if self.host_addr.trim().is_empty() {
+            self.error_msg = Some("Please provide a host address.".to_string());
+            return false;
+        }
+
+        let pwd = if self.password.trim().is_empty() {
+            None
+        } else {
+            Some(self.password.trim().to_string())
+        };
+        let target_addr = self.host_addr.trim().to_string();
+
+        // CRITICAL ORDERING: emit ConnectParty BEFORE PunchPeer so core binds the socket & nat_mux first.
+        let _ = command_tx.send(PlayerCommand::ConnectParty {
+            addr: target_addr.clone(),
+            room: self.room_name.clone(),
+            username: self.username.clone(),
+            password: pwd,
+        });
+        if self.use_hole_punch {
+            let _ = command_tx.send(PlayerCommand::PunchPeer(target_addr));
+        }
+
+        self.is_connecting_pending = true;
+        sidebar.party_connection_state = Some(crate::event::PartyConnectionState::Connecting);
+        sidebar.members = vec![RoomMember::new(
+            self.username.clone(),
+            true,
+            false,
+            0.0,
+        )];
+        sidebar.local_username = self.username.clone();
+        true
     }
 
     /// Renders the Connect Party modal dialog if open.
@@ -311,10 +547,25 @@ impl ConnectPartyDialog {
             return;
         }
 
+        let now = Instant::now();
+        let is_copied = if let Some(until) = self.copied_until {
+            if now < until {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+                true
+            } else {
+                self.copied_until = None;
+                false
+            }
+        } else {
+            false
+        };
+
         let mut is_open = self.is_open;
         let mut close_clicked = false;
         let screen = ctx.content_rect();
         let max_size = modal_max_size(ctx);
+        let input_w = (max_size.x - 150.0).clamp(80.0, 220.0);
+
         egui::Window::new("🔗 Connect to Watch Party")
             .open(&mut is_open)
             .collapsible(false)
@@ -325,56 +576,113 @@ impl ConnectPartyDialog {
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.add_space(4.0);
-                ui.label(RichText::new("Connect to a friend's watch party room.").italics().color(Color32::from_rgb(156, 163, 175)));
+                ui.label(
+                    RichText::new("Connect to a friend's watch party room.")
+                        .italics()
+                        .color(Color32::from_rgb(156, 163, 175)),
+                );
                 ui.separator();
 
                 egui::Grid::new("connect_party_grid")
                     .num_columns(2)
-                    .spacing([12.0, 10.0])
+                    .spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("Host Address:").strong());
-                        ui.text_edit_singleline(&mut self.host_addr)
-                            .on_hover_text("e.g. 192.168.1.50:18242 or 127.0.0.1:18242");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.host_addr).desired_width(input_w),
+                        )
+                        .on_hover_text("e.g. 192.168.1.50:18242 or 127.0.0.1:18242");
                         ui.end_row();
 
                         ui.label(RichText::new("Your Username:").strong());
-                        ui.text_edit_singleline(&mut self.username);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.username).desired_width(input_w),
+                        );
                         ui.end_row();
 
                         ui.label(RichText::new("Room Name:").strong());
-                        ui.text_edit_singleline(&mut self.room_name);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.room_name).desired_width(input_w),
+                        );
                         ui.end_row();
 
                         ui.label(RichText::new("Room Password:").strong());
-                        ui.add(egui::TextEdit::singleline(&mut self.password).password(true))
-                            .on_hover_text("Optional password for ChaCha20-Poly1305 end-to-end encryption");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.password)
+                                .password(true)
+                                .desired_width(input_w),
+                        )
+                        .on_hover_text(
+                            "Optional password for ChaCha20-Poly1305 end-to-end encryption",
+                        );
                         ui.end_row();
                     });
 
                 ui.add_space(6.0);
                 ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("🔍 Detect My Public Address").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.is_probing_stun {
+                            ui.spinner();
+                            ui.add_enabled(false, egui::Button::new("Probing STUN..."));
+                        } else if ui.button("🔍 Detect My Public Address").clicked() {
+                            self.is_probing_stun = true;
+                            self.nat_error = None;
                             let _ = command_tx.send(PlayerCommand::DetectPublicAddress);
                         }
                         if let Some(ref pub_addr) = self.public_addr {
-                            ui.label(pub_addr);
-                            if ui.button("📋 Copy").clicked() {
+                            ui.label(
+                                RichText::new(pub_addr)
+                                    .monospace()
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            );
+                            let copy_label = if is_copied {
+                                RichText::new("✓ Copied")
+                                    .strong()
+                                    .color(Color32::from_rgb(74, 222, 128))
+                            } else {
+                                RichText::new("📋 Copy")
+                            };
+                            if ui.button(copy_label).clicked() {
                                 ui.ctx().copy_text(pub_addr.clone());
+                                self.copied_until = Some(now + Duration::from_millis(1800));
                             }
                         }
                     });
                     if let Some(kind) = self.nat_kind {
-                        ui.label(RichText::new(format!("NAT Type: {:?}", kind)).small());
+                        let (badge_color, badge_prefix) = match kind {
+                            crate::event::NatKind::Open
+                            | crate::event::NatKind::EndpointIndependent => {
+                                (Color32::from_rgb(74, 222, 128), "✓")
+                            }
+                            crate::event::NatKind::Symmetric => {
+                                (Color32::from_rgb(248, 113, 113), "⚠")
+                            }
+                            crate::event::NatKind::Unknown => {
+                                (Color32::from_rgb(148, 163, 184), "•")
+                            }
+                        };
+                        ui.label(
+                            RichText::new(format!("{} NAT Type: {:?}", badge_prefix, kind))
+                                .small()
+                                .color(badge_color),
+                        );
                     }
                     if let Some(ref err) = self.nat_error {
-                        ui.label(RichText::new(format!("STUN: {}", err)).small().color(Color32::from_rgb(248, 113, 113)));
+                        ui.label(
+                            RichText::new(format!("✖ STUN: {}", err))
+                                .small()
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        );
                     }
                     let punch_allowed = self.nat_kind != Some(crate::event::NatKind::Symmetric);
                     ui.add_enabled(
                         punch_allowed,
                         egui::Checkbox::new(&mut self.use_hole_punch, "Use UDP hole punch"),
+                    )
+                    .on_disabled_hover_text(
+                        "UDP hole punching is unavailable behind Symmetric NAT",
                     );
                 });
 
@@ -386,41 +694,24 @@ impl ConnectPartyDialog {
                 ui.add_space(10.0);
                 ui.separator();
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Cancel").clicked() {
                         close_clicked = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("🔗 Connect to Room").strong().color(Color32::from_rgb(59, 130, 246))).clicked() {
-                            if self.host_addr.trim().is_empty() {
-                                self.error_msg = Some("Please provide a host address.".to_string());
-                                return;
-                            }
-
-                            let pwd = if self.password.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.password.trim().to_string())
-                            };
-                            if self.use_hole_punch {
-                                let _ = command_tx.send(PlayerCommand::PunchPeer(self.host_addr.clone()));
-                            }
-                            let _ = command_tx.send(PlayerCommand::ConnectParty {
-                                addr: self.host_addr.clone(),
-                                room: self.room_name.clone(),
-                                username: self.username.clone(),
-                                password: pwd,
-                            });
-
-                            sidebar.members = vec![RoomMember::new(
-                                self.username.clone(),
-                                true,
-                                false,
-                                0.0,
-                            )];
-                            sidebar.local_username = self.username.clone();
-
+                        if self.is_connecting_pending {
+                            ui.spinner();
+                            ui.add_enabled(false, egui::Button::new("Connecting..."));
+                        } else if ui
+                            .button(
+                                RichText::new("🔗 Connect to Room")
+                                    .strong()
+                                    .color(Color32::from_rgb(59, 130, 246)),
+                            )
+                            .clicked()
+                            && self.submit_connect(sidebar, command_tx)
+                        {
                             close_clicked = true;
                         }
                     });
@@ -578,7 +869,11 @@ impl ShortcutsDialog {
                             ui.label("Toggle Playlist Queue Dialog Window");
                             ui.end_row();
 
-                            ui.label(RichText::new("Ctrl + I / Ctrl + J").monospace().strong());
+                            ui.label(RichText::new("Ctrl + I").monospace().strong());
+                            ui.label("Toggle Stats-for-Nerds Live Overlay");
+                            ui.end_row();
+
+                            ui.label(RichText::new("Ctrl + J").monospace().strong());
                             ui.label("Media Information & Codec Statistics Dialog");
                             ui.end_row();
 
@@ -1260,6 +1555,8 @@ pub struct VideoConfigDialog {
     pub speed: f64,
     /// Selected hardware decoding mode (`"off"`, `"auto"`, `"vaapi"`).
     pub hwdec_mode: String,
+    /// Active hardware/software decode backend currently in use (e.g. `"VA-API"` vs `"Software"`).
+    pub active_hwdec_backend: String,
     /// Active video stream metadata.
     pub metadata: VideoStreamMetadata,
 }
@@ -1271,6 +1568,7 @@ impl Default for VideoConfigDialog {
             aspect_ratio: AspectRatioOverride::Original,
             speed: 1.0,
             hwdec_mode: "off".to_string(),
+            active_hwdec_backend: "Software".to_string(),
             metadata: VideoStreamMetadata::default(),
         }
     }
@@ -1280,6 +1578,11 @@ impl VideoConfigDialog {
     /// Constructs a new `VideoConfigDialog`.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the active hardware decoding backend label (e.g. `"VA-API"` or `"Software"`).
+    pub fn set_active_hwdec_backend(&mut self, backend: impl Into<String>) {
+        self.active_hwdec_backend = backend.into();
     }
 
     /// Opens the video configuration dialog.
@@ -1392,7 +1695,7 @@ impl VideoConfigDialog {
                     ("vaapi", "VA-API"),
                 ];
                 let mut hwdec_changed = false;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (val, label) in hwdec_modes {
                         if ui
                             .radio_value(&mut self.hwdec_mode, val.to_string(), label)
@@ -1405,6 +1708,36 @@ impl VideoConfigDialog {
                 if hwdec_changed {
                     actions.push(VideoConfigAction::SetHwdecMode(self.hwdec_mode.clone()));
                 }
+                ui.horizontal_wrapped(|ui| {
+                    let is_vaapi = self
+                        .active_hwdec_backend
+                        .to_ascii_lowercase()
+                        .contains("va-api")
+                        || self
+                            .active_hwdec_backend
+                            .to_ascii_lowercase()
+                            .contains("vaapi");
+                    let badge_color = if is_vaapi {
+                        Color32::from_rgb(74, 222, 128)
+                    } else {
+                        Color32::from_rgb(148, 163, 184)
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Active Backend: {}",
+                            self.active_hwdec_backend
+                        ))
+                        .small()
+                        .strong()
+                        .color(badge_color),
+                    );
+                    ui.label(
+                        RichText::new("(mode changes apply on next file open)")
+                            .small()
+                            .italics()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -1536,6 +1869,10 @@ pub struct SubtitleConfigDialog {
     is_file_dialog_active: bool,
     /// Transient status message (e.g. "Loaded external subtitle: movie.en.srt").
     pub status_message: Option<String>,
+    /// True while an external subtitle file is currently being parsed in the background.
+    pub is_loading_external: bool,
+    /// True when `status_message` represents an error rather than a success/info state.
+    pub status_is_error: bool,
     /// Subtitle appearance and overlay styling configuration.
     pub overlay_config: crate::gui::subtitle_overlay::SubtitleOverlayConfig,
     /// Font scaling percentage [50.0, 200.0] relative to default baseline (100% = 0.035).
@@ -1557,6 +1894,8 @@ impl Default for SubtitleConfigDialog {
             file_dialog_rx: None,
             is_file_dialog_active: false,
             status_message: None,
+            is_loading_external: false,
+            status_is_error: false,
             overlay_config,
             font_scale_percent: 100.0,
             background_opacity_percent,
@@ -1705,6 +2044,8 @@ impl SubtitleConfigDialog {
                 .and_then(|n| n.to_str())
                 .unwrap_or("external.srt")
                 .to_string();
+            self.is_loading_external = true;
+            self.status_is_error = false;
             self.status_message = Some(format!("Loading external subtitle: {}", filename));
 
             actions.push(SubtitleConfigAction::LoadExternal(path));
@@ -1803,9 +2144,24 @@ impl SubtitleConfigDialog {
                     );
                 });
 
-                if let Some(ref msg) = self.status_message {
+                if self.is_loading_external {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(msg).color(Color32::from_rgb(74, 222, 128)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        let msg = self
+                            .status_message
+                            .as_deref()
+                            .unwrap_or("Loading external subtitle...");
+                        ui.label(RichText::new(msg).color(Color32::from_rgb(250, 204, 21)));
+                    });
+                } else if let Some(ref msg) = self.status_message {
+                    ui.add_space(4.0);
+                    let color = if self.status_is_error {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(74, 222, 128)
+                    };
+                    ui.label(RichText::new(msg).color(color));
                 }
 
                 ui.add_space(8.0);
@@ -1997,14 +2353,20 @@ impl PreferencesDialog {
 
         let mut is_open = self.is_open;
         let mut close_clicked = false;
+        let screen = ctx.content_rect();
+        let max_size = modal_max_size(ctx);
 
         egui::Window::new("⚙ Preferences")
             .open(&mut is_open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
+            .resizable(true)
+            .vscroll(true)
+            .default_width(380.0f32.min(max_size.x))
+            .max_size(max_size)
+            .constrain_to(screen)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.heading("Playback & Persistence");
                 ui.add_space(6.0);
 
@@ -2015,7 +2377,7 @@ impl PreferencesDialog {
                     ("never", "Never resume"),
                 ];
                 let mut policy_changed = false;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (val, label) in policies {
                         if ui
                             .radio_value(&mut self.resume_policy, val.to_string(), label)
@@ -2353,6 +2715,8 @@ mod tests {
             "srt",
         ));
         sub.open();
+        let mut prefs = PreferencesDialog::default();
+        prefs.open();
 
         let mut sidebar = SidebarState::default();
         let (tx, _rx) = channel();
@@ -2366,6 +2730,7 @@ mod tests {
                 let _ = audio.show(ctx);
                 let _ = video.show(ctx);
                 let _ = sub.show(ctx);
+                let _ = prefs.show(ctx);
             });
             out.textures_delta.clear();
         }
@@ -2378,6 +2743,7 @@ mod tests {
             "🔊 Audio Settings",
             "🎬 Video Settings",
             "💬 Subtitle Settings",
+            "⚙ Preferences",
         ] {
             let rect = ctx
                 .memory(|m| m.area_rect(egui::Id::unique(Some(title))))
@@ -2389,6 +2755,62 @@ mod tests {
                 rect,
                 screen
             );
+        }
+    }
+
+    #[test]
+    fn test_connect_party_emits_connect_before_punch_peer() {
+        let mut connect = ConnectPartyDialog {
+            host_addr: "203.0.113.10:18242".to_string(),
+            use_hole_punch: true,
+            ..Default::default()
+        };
+        let mut sidebar = SidebarState::default();
+        let (tx, rx) = channel();
+
+        assert!(connect.submit_connect(&mut sidebar, &tx));
+        let first = rx.try_recv().expect("first command");
+        let second = rx.try_recv().expect("second command");
+        assert!(
+            matches!(first, PlayerCommand::ConnectParty { .. }),
+            "ConnectParty MUST be emitted before PunchPeer, got {:?}",
+            first
+        );
+        assert!(
+            matches!(second, PlayerCommand::PunchPeer(ref addr) if addr == "203.0.113.10:18242"),
+            "PunchPeer MUST follow ConnectParty, got {:?}",
+            second
+        );
+        assert_eq!(
+            sidebar.party_connection_state,
+            Some(crate::event::PartyConnectionState::Connecting)
+        );
+    }
+
+    #[test]
+    fn test_modal_max_size_never_exceeds_screen_including_zero() {
+        for (w, h) in [(0.0, 0.0), (32.0, 32.0), (360.0, 240.0), (1920.0, 1080.0)] {
+            let ctx = Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h));
+            let mut max_sz = Vec2::ZERO;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    max_sz = modal_max_size(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                max_sz.x <= w + 1e-4 && max_sz.y <= h + 1e-4,
+                "modal_max_size {:?} exceeded screen {}x{}",
+                max_sz,
+                w,
+                h
+            );
+            assert!(max_sz.x.is_finite() && max_sz.y.is_finite());
         }
     }
 }
