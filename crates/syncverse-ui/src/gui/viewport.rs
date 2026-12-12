@@ -9,9 +9,12 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
-use syncverse_codecs::{VideoFramePlanar, VideoFrameRGBA};
+use syncverse_codecs::{VideoColorimetry, VideoFramePlanar, VideoFrameRGBA};
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
-use crate::gui::gpu_video::{convert_planar_frame_cpu, GpuVideoPresenter, ToneMapOperator};
+use crate::gui::gpu_video::{
+    convert_planar_frame_cpu, normalize_rotation_degrees, paint_rotated_texture, GpuVideoPresenter,
+    ToneMapOperator,
+};
 use crate::gui::video_effects::VideoColorAdjustments;
 use crate::overlay::TransportGlyph;
 
@@ -32,6 +35,37 @@ pub trait VideoFrameSource: Send + Sync {
 impl<const N: usize> VideoFrameSource for SpscRingBuffer<VideoFrameRGBA, N> {
     #[inline]
     fn try_pop(&self) -> Option<VideoFrameRGBA> {
+        SpscRingBuffer::try_pop(self)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        SpscRingBuffer::len(self)
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        N
+    }
+}
+
+/// Type-erased consumer interface for SPSC planar YUV/NV12/P010LE frame ring buffers of any capacity `N`.
+pub trait PlanarVideoFrameSource: Send + Sync {
+    /// Pops the next decoded planar frame without blocking, if available.
+    fn try_pop(&self) -> Option<VideoFramePlanar>;
+    /// Returns the number of queued planar frames currently buffered in the ring.
+    fn len(&self) -> usize;
+    /// Returns the fixed capacity of the ring buffer.
+    fn capacity(&self) -> usize;
+    /// Returns `true` if the ring buffer is currently empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl<const N: usize> PlanarVideoFrameSource for SpscRingBuffer<VideoFramePlanar, N> {
+    #[inline]
+    fn try_pop(&self) -> Option<VideoFramePlanar> {
         SpscRingBuffer::try_pop(self)
     }
 
@@ -336,10 +370,13 @@ pub struct VideoViewport {
     texture_buffer: VideoTextureBuffer,
     gpu_presenter: GpuVideoPresenter,
     planar_frame: Option<Arc<VideoFramePlanar>>,
+    pending_planar_frame: Option<VideoFramePlanar>,
     current_pts_ms: Option<u64>,
     last_uploaded_generation: Option<u64>,
     video_width: u32,
     video_height: u32,
+    sample_aspect_ratio: (u32, u32),
+    rotation_degrees: i32,
     pending_frame: Option<VideoFrameRGBA>,
     last_frame: Option<VideoFrameRGBA>,
     aspect_override: AspectRatioOverride,
@@ -366,10 +403,13 @@ impl VideoViewport {
             texture_buffer: VideoTextureBuffer::new(),
             gpu_presenter: GpuVideoPresenter::new(false),
             planar_frame: None,
+            pending_planar_frame: None,
             current_pts_ms: None,
             last_uploaded_generation: None,
             video_width: 0,
             video_height: 0,
+            sample_aspect_ratio: (1, 1),
+            rotation_degrees: 0,
             pending_frame: None,
             last_frame: None,
             aspect_override: AspectRatioOverride::Original,
@@ -403,9 +443,25 @@ impl VideoViewport {
         self.gpu_presenter.tonemap_operator()
     }
 
-    /// Uploads a planar YUV/NV12/P010LE frame for direct GPU shader rendering
-    /// (with automatic CPU RGBA fallback when `wgpu` is unavailable).
-    pub fn upload_planar_frame(&mut self, frame: Arc<VideoFramePlanar>) {
+    /// Returns the active planar frame currently bound for GPU/fallback presentation, if any.
+    pub fn current_planar_frame(&self) -> Option<&Arc<VideoFramePlanar>> {
+        self.planar_frame.as_ref()
+    }
+
+    /// Returns the [`VideoColorimetry`] metadata of the active planar frame, if any.
+    pub fn current_colorimetry(&self) -> Option<VideoColorimetry> {
+        self.planar_frame.as_ref().map(|f| f.colorimetry)
+    }
+
+    /// Returns `true` when the CPU software fallback texture for planar frames is currently populated.
+    pub fn has_fallback_texture(&self) -> bool {
+        self.gpu_presenter.has_fallback_texture()
+    }
+
+    /// Uploads a planar YUV/NV12/P010LE frame (`VideoFramePlanar` or `Arc<VideoFramePlanar>`)
+    /// for direct GPU shader rendering (with automatic CPU RGBA fallback when `wgpu` is unavailable).
+    pub fn upload_planar_frame(&mut self, frame: impl Into<Arc<VideoFramePlanar>>) {
+        let frame = frame.into();
         if self.current_pts_ms == Some(frame.pts_ms)
             && self.last_uploaded_generation == Some(frame.generation)
             && self.planar_frame.is_some()
@@ -428,7 +484,127 @@ impl VideoViewport {
         self.video_width = frame.width;
         self.video_height = frame.height;
         self.planar_frame = Some(frame);
+        self.texture = None;
         self.last_frame = None;
+    }
+
+    /// Uploads a planar YUV/NV12/P010LE frame alongside an `egui::Context`, eagerly preparing
+    /// the software CPU fallback `egui::TextureHandle` when `wgpu` is inactive and requesting a repaint.
+    pub fn upload_planar_frame_with_ctx(
+        &mut self,
+        ctx: &Context,
+        frame: impl Into<Arc<VideoFramePlanar>>,
+    ) {
+        self.upload_planar_frame(frame);
+        if !self.gpu_presenter.is_wgpu_available() {
+            if let Some(ref planar) = self.planar_frame {
+                self.gpu_presenter
+                    .prepare_fallback_texture(ctx, planar, self.video_adjustments);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Consumes incoming planar frames from an SPSC ring buffer of any capacity `N`
+    /// according to `MasterClock` pacing.
+    pub fn update_playback_planar<const N: usize>(
+        &mut self,
+        ctx: &Context,
+        video_ring: &SpscRingBuffer<VideoFramePlanar, N>,
+        clock: &MasterClock,
+        now: Instant,
+    ) {
+        self.update_playback_planar_source(ctx, video_ring, clock, now);
+    }
+
+    /// Consumes incoming planar frames from any [`PlanarVideoFrameSource`] according to
+    /// `MasterClock` pacing, discarding stale pre-seek generations.
+    pub fn update_playback_planar_source(
+        &mut self,
+        ctx: &Context,
+        video_ring: &dyn PlanarVideoFrameSource,
+        clock: &MasterClock,
+        now: Instant,
+    ) {
+        let current_gen = clock.seek_generation();
+
+        if self
+            .pending_planar_frame
+            .as_ref()
+            .is_some_and(|f| f.generation != current_gen)
+        {
+            self.pending_planar_frame = None;
+        }
+
+        if !clock.is_playing() {
+            if self.last_uploaded_generation != Some(current_gen) || self.planar_frame.is_none() {
+                let next_frame = if let Some(pending) = self.pending_planar_frame.take() {
+                    Some(pending)
+                } else {
+                    let mut found = None;
+                    while let Some(candidate) = video_ring.try_pop() {
+                        if candidate.generation == current_gen {
+                            found = Some(candidate);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(frame) = next_frame {
+                    self.upload_planar_frame_with_ctx(ctx, frame);
+                }
+            }
+            return;
+        }
+
+        loop {
+            if self.pending_planar_frame.is_none() {
+                self.pending_planar_frame = video_ring.try_pop();
+            }
+
+            let frame = match self.pending_planar_frame.take() {
+                Some(f) => f,
+                None => {
+                    let delay = if self.video_width > 0 {
+                        Duration::from_millis(16)
+                    } else {
+                        Duration::from_millis(100)
+                    };
+                    ctx.request_repaint_after(delay);
+                    break;
+                }
+            };
+
+            if frame.generation != current_gen {
+                continue;
+            }
+
+            if self.planar_frame.is_none() {
+                self.upload_planar_frame_with_ctx(ctx, frame);
+                break;
+            }
+
+            let action = clock.evaluate_presentation_timing(frame.pts_ms, now);
+            match action {
+                PresentationAction::Wait(duration) => {
+                    if duration > Duration::from_millis(1500) {
+                        continue;
+                    }
+                    self.pending_planar_frame = Some(frame);
+                    ctx.request_repaint_after(
+                        duration.clamp(Duration::from_millis(1), Duration::from_millis(40)),
+                    );
+                    break;
+                }
+                PresentationAction::PresentNow | PresentationAction::PresentNowLate => {
+                    self.upload_planar_frame_with_ctx(ctx, frame);
+                    break;
+                }
+                PresentationAction::DropLateFrame => {
+                    continue;
+                }
+            }
+        }
     }
 
     /// Consumes incoming video frames from an SPSC ring buffer of any capacity `N`
@@ -545,6 +721,7 @@ impl VideoViewport {
     /// Discards any pending video frame waiting for presentation.
     pub fn clear_pending(&mut self) {
         self.pending_frame = None;
+        self.pending_planar_frame = None;
         self.current_pts_ms = None;
         self.last_uploaded_generation = None;
     }
@@ -554,12 +731,15 @@ impl VideoViewport {
         self.texture = None;
         self.gpu_presenter.reset();
         self.planar_frame = None;
+        self.pending_planar_frame = None;
         self.pending_frame = None;
         self.last_frame = None;
         self.current_pts_ms = None;
         self.last_uploaded_generation = None;
         self.video_width = 0;
         self.video_height = 0;
+        self.sample_aspect_ratio = (1, 1);
+        self.rotation_degrees = 0;
         self.zoom_mode = ZoomMode::Fit;
         self.pan_offset = Vec2::ZERO;
         self.last_video_rect = None;
@@ -625,7 +805,9 @@ impl VideoViewport {
         self.last_uploaded_generation = Some(frame.generation);
         self.video_width = frame.width;
         self.video_height = frame.height;
-        self.planar_frame = None;
+        if self.planar_frame.take().is_some() {
+            self.gpu_presenter.reset();
+        }
         self.last_frame = Some(frame);
     }
 
@@ -641,12 +823,21 @@ impl VideoViewport {
     }
 
     /// Sets video color adjustments and immediately refreshes the current frame texture.
+    ///
+    /// When `wgpu` planar rendering is active, updates uniforms with zero CPU pixel processing
+    /// and schedules a repaint. In software fallback or RGBA mode, refreshes the `egui` texture.
     pub fn set_video_adjustments(&mut self, ctx: &Context, adjustments: VideoColorAdjustments) {
         self.video_adjustments = adjustments;
         if let Some(frame) = self.last_frame.take() {
             self.current_pts_ms = None;
             self.last_uploaded_generation = None;
             self.upload_frame(ctx, frame);
+            ctx.request_repaint();
+        } else if let Some(ref planar) = self.planar_frame {
+            if !self.gpu_presenter.is_wgpu_available() {
+                self.gpu_presenter
+                    .prepare_fallback_texture(ctx, planar, self.video_adjustments);
+            }
             ctx.request_repaint();
         }
     }
@@ -724,6 +915,58 @@ impl VideoViewport {
         self.video_height = height;
     }
 
+    /// Returns the active Sample Aspect Ratio `(sar_num, sar_den)` (default `(1, 1)`).
+    pub fn sample_aspect_ratio(&self) -> (u32, u32) {
+        self.sample_aspect_ratio
+    }
+
+    /// Sets the anamorphic Sample Aspect Ratio `(num, den)`.
+    ///
+    /// Invalid ratios with a zero numerator or denominator are normalized to `(1, 1)`.
+    pub fn set_sample_aspect_ratio(&mut self, num: u32, den: u32) {
+        if num == 0 || den == 0 {
+            self.sample_aspect_ratio = (1, 1);
+        } else {
+            self.sample_aspect_ratio = (num, den);
+        }
+    }
+
+    /// Returns the active clockwise display rotation in degrees (`0`, `90`, `180`, or `270`).
+    pub fn rotation_degrees(&self) -> i32 {
+        self.rotation_degrees
+    }
+
+    /// Sets the clockwise display rotation in degrees, normalized to `0`, `90`, `180`, or `270`.
+    pub fn set_rotation_degrees(&mut self, degrees: i32) {
+        self.rotation_degrees = normalize_rotation_degrees(degrees);
+    }
+
+    /// Rotates display orientation by `+90°` clockwise and returns the updated angle (`0 | 90 | 180 | 270`).
+    pub fn rotate_cw_90(&mut self) -> i32 {
+        self.rotation_degrees = normalize_rotation_degrees(self.rotation_degrees + 90);
+        self.rotation_degrees
+    }
+
+    /// Returns the effective display dimensions `(display_w, display_h)` after applying
+    /// `sample_aspect_ratio` (`display_w = frame_w * sar_num / sar_den`) and swapping
+    /// width/height when `rotation_degrees` is `90` or `270`.
+    pub fn effective_display_dimensions(&self) -> (f32, f32) {
+        if self.video_width == 0 || self.video_height == 0 {
+            return (0.0, 0.0);
+        }
+        let (sar_num, sar_den) = match self.sample_aspect_ratio {
+            (n, d) if n > 0 && d > 0 => (n as f64, d as f64),
+            _ => (1.0, 1.0),
+        };
+        let display_w = (self.video_width as f64 * sar_num / sar_den) as f32;
+        let display_h = self.video_height as f32;
+        if self.rotation_degrees == 90 || self.rotation_degrees == 270 {
+            (display_h, display_w)
+        } else {
+            (display_w, display_h)
+        }
+    }
+
     /// Sets current video frame pan offset.
     pub fn set_pan_offset(&mut self, offset: Vec2) {
         self.pan_offset = offset;
@@ -739,16 +982,18 @@ impl VideoViewport {
         self.last_video_rect
     }
 
-    /// Computes the active video rectangle for a given available bounding rectangle and current video dimensions.
+    /// Computes the active video rectangle for a given available bounding rectangle and current
+    /// effective display dimensions (including SAR and `90°`/`270°` rotation swaps).
     pub fn compute_video_rect(&self, available_rect: Rect) -> Option<Rect> {
-        if self.video_width == 0 || self.video_height == 0 {
+        let (display_w, display_h) = self.effective_display_dimensions();
+        if display_w <= 0.0 || display_h <= 0.0 {
             return None;
         }
         let geom = ViewportGeometry::compute_with_aspect_and_zoom(
             available_rect.width(),
             available_rect.height(),
-            self.video_width,
-            self.video_height,
+            display_w,
+            display_h,
             self.aspect_override,
             self.zoom_mode,
         );
@@ -897,12 +1142,13 @@ impl VideoViewport {
         // 2. Black background fill (letterbox/pillarbox margins)
         ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
 
-        // 3. Aspect ratio and zoom calculation
+        // 3. Aspect ratio, SAR, rotation, and zoom calculation
+        let (display_w, display_h) = self.effective_display_dimensions();
         let geom = ViewportGeometry::compute_with_aspect_and_zoom(
             available_w,
             available_h,
-            self.video_width,
-            self.video_height,
+            display_w,
+            display_h,
             self.aspect_override,
             self.zoom_mode,
         );
@@ -939,13 +1185,17 @@ impl VideoViewport {
         if has_frame {
             if let Some(v_rect) = video_rect {
                 if let Some(ref planar) = self.planar_frame {
-                    self.gpu_presenter
-                        .paint_planar(ui, rect, v_rect, planar, self.video_adjustments);
+                    self.gpu_presenter.paint_planar_rotated(
+                        ui,
+                        rect,
+                        v_rect,
+                        planar,
+                        self.video_adjustments,
+                        self.rotation_degrees,
+                    );
                 } else if let Some(ref texture) = self.texture {
-                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                    ui.painter()
-                        .with_clip_rect(rect)
-                        .image(texture.id(), v_rect, uv, Color32::WHITE);
+                    let painter = ui.painter().with_clip_rect(rect);
+                    paint_rotated_texture(&painter, texture.id(), v_rect, self.rotation_degrees);
                 }
             }
             // Grab / Grabbing cursor cue when zoomed and panning
@@ -1475,6 +1725,238 @@ mod tests {
         assert_eq!(viewport.pan_offset(), Vec2::ZERO);
         let fit_rect = viewport.compute_video_rect(available).expect("must compute rect");
         assert_eq!(fit_rect.min, egui::pos2(0.0, 0.0));
+    }
+
+    #[test]
+    fn test_sar_anamorphic_display_aspect_calculation() {
+        let mut vp = VideoViewport::new();
+        assert_eq!(vp.sample_aspect_ratio(), (1, 1));
+        assert_eq!(vp.rotation_degrees(), 0);
+
+        // Canonical NTSC anamorphic DVD: 720x480 with SAR 32:27 -> 853.3333x480 = exact 16:9
+        vp.set_video_dimensions(720, 480);
+        vp.set_sample_aspect_ratio(32, 27);
+        assert_eq!(vp.sample_aspect_ratio(), (32, 27));
+        let (dw, dh) = vp.effective_display_dimensions();
+        assert!((dw / dh - (16.0 / 9.0)).abs() < 1e-5);
+
+        let avail_16_9 = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1920.0, 1080.0));
+        let rect = vp.compute_video_rect(avail_16_9).expect("must compute SAR rect");
+        assert!((rect.width() - 1920.0).abs() < 1e-2);
+        assert!((rect.height() - 1080.0).abs() < 1e-2);
+        assert!(rect.min.x.abs() < 1e-2 && rect.min.y.abs() < 1e-2);
+
+        // PAL anamorphic DVD: 720x576 with SAR 64:45 -> 1024x576 = exact 16:9
+        vp.set_video_dimensions(720, 576);
+        vp.set_sample_aspect_ratio(64, 45);
+        let (pal_w, pal_h) = vp.effective_display_dimensions();
+        assert!((pal_w - 1024.0).abs() < 1e-3);
+        assert!((pal_h - 576.0).abs() < 1e-3);
+
+        // Zero numerator/denominator safely normalizes to (1, 1)
+        vp.set_sample_aspect_ratio(0, 27);
+        assert_eq!(vp.sample_aspect_ratio(), (1, 1));
+        vp.set_sample_aspect_ratio(32, 0);
+        assert_eq!(vp.sample_aspect_ratio(), (1, 1));
+    }
+
+    #[test]
+    fn test_rotation_dimension_swap_and_egui_mesh_uvs() {
+        let mut vp = VideoViewport::new();
+        vp.set_video_dimensions(1920, 1080);
+
+        // Normalization & cycling
+        vp.set_rotation_degrees(-90);
+        assert_eq!(vp.rotation_degrees(), 270);
+        assert_eq!(vp.rotate_cw_90(), 0);
+        assert_eq!(vp.rotate_cw_90(), 90);
+
+        // 90° swaps 1920x1080 -> 1080x1920 (portrait 9:16), pillarboxed in 1920x1080
+        let (w90, h90) = vp.effective_display_dimensions();
+        assert_eq!((w90, h90), (1080.0, 1920.0));
+        let avail = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1920.0, 1080.0));
+        let rect90 = vp.compute_video_rect(avail).expect("must compute 90° rect");
+        assert!((rect90.height() - 1080.0).abs() < 1e-3);
+        assert!((rect90.width() - 607.5).abs() < 1e-2);
+        assert!((rect90.min.x - 656.25).abs() < 1e-2);
+
+        // 180° keeps 1920x1080 landscape dimensions
+        vp.set_rotation_degrees(180);
+        assert_eq!(vp.effective_display_dimensions(), (1920.0, 1080.0));
+        let rect180 = vp.compute_video_rect(avail).expect("must compute 180° rect");
+        assert!((rect180.width() - 1920.0).abs() < 1e-3);
+        assert!((rect180.height() - 1080.0).abs() < 1e-3);
+
+        // 270° swaps 1920x1080 -> 1080x1920
+        vp.set_rotation_degrees(270);
+        assert_eq!(vp.effective_display_dimensions(), (1080.0, 1920.0));
+
+        // Combined SAR (720x480 @ 32:27 -> 16:9) + 90° rotation -> 9:16 portrait
+        vp.set_video_dimensions(720, 480);
+        vp.set_sample_aspect_ratio(32, 27);
+        vp.set_rotation_degrees(90);
+        let (sar_rot_w, sar_rot_h) = vp.effective_display_dimensions();
+        assert!((sar_rot_w / sar_rot_h - (9.0 / 16.0)).abs() < 1e-5);
+
+        // RGBA texture path renders rotated Mesh UVs cleanly for 90°/180°/270°
+        let ctx = Context::default();
+        let rgba = VideoFrameRGBA::new(8, 4, 100);
+        vp.set_sample_aspect_ratio(1, 1);
+        vp.upload_frame(&ctx, rgba);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 180.0));
+        for deg in [90, 180, 270] {
+            vp.set_rotation_degrees(deg);
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                vp.show(ui);
+            });
+            let expected_uvs = crate::gui::gpu_video::rotated_quad_uvs(deg);
+            let has_rotated_mesh = out.shapes.iter().any(|cs| {
+                if let egui::epaint::Shape::Mesh(ref mesh) = cs.shape {
+                    mesh.vertices.len() == 4
+                        && mesh
+                            .vertices
+                            .iter()
+                            .zip(expected_uvs.iter())
+                            .all(|(v, &eu)| (v.uv - eu).length() < 1e-5)
+                } else {
+                    false
+                }
+            });
+            assert!(
+                has_rotated_mesh,
+                "RGBA path must emit rotated Mesh UVs for {deg}°"
+            );
+        }
+
+        // reset() restores default SAR (1, 1) and rotation 0°
+        vp.reset();
+        assert_eq!(vp.sample_aspect_ratio(), (1, 1));
+        assert_eq!(vp.rotation_degrees(), 0);
+    }
+
+    #[test]
+    fn test_planar_i420_nv12_p010le_upload_and_cpu_fallback() {
+        use syncverse_codecs::{
+            PlanarPixelFormat, VideoColorPrimaries, VideoColorRange, VideoColorSpace,
+            VideoTransferFunction,
+        };
+
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 180.0));
+        let mut vp = VideoViewport::new();
+        assert!(!vp.is_wgpu_enabled());
+
+        // 1. Owned I420 upload via upload_planar_frame_with_ctx -> eager CPU fallback texture
+        let bt601 = VideoColorimetry {
+            color_space: VideoColorSpace::Bt601,
+            color_range: VideoColorRange::Limited,
+            transfer: VideoTransferFunction::Sdr,
+            primaries: VideoColorPrimaries::Bt601Ntsc,
+            bit_depth: 8,
+        };
+        let mut i420 = VideoFramePlanar::new(8, 8, 100, 1, PlanarPixelFormat::Yuv420p8, bt601);
+        for y in 0..8 {
+            for x in 0..8 {
+                i420.y_plane[y * i420.stride_y + x] = 200;
+            }
+        }
+        vp.upload_planar_frame_with_ctx(&ctx, i420);
+        assert!(vp.has_texture());
+        assert!(vp.has_fallback_texture());
+        assert_eq!(vp.video_dimensions(), (8, 8));
+        assert_eq!(vp.current_colorimetry(), Some(bt601));
+        assert!(vp.capture_frame().is_some());
+
+        // 2. NV12 upload via upload_planar_frame (owned)
+        let bt709 = crate::gui::gpu_video::sdr_bt709_colorimetry();
+        let mut nv12 = VideoFramePlanar::new(16, 8, 200, 1, PlanarPixelFormat::Nv12, bt709);
+        for y in 0..8 {
+            for x in 0..16 {
+                nv12.y_plane[y * nv12.stride_y + x] = 140;
+            }
+        }
+        vp.upload_planar_frame(nv12);
+        assert_eq!(vp.video_dimensions(), (16, 8));
+        assert_eq!(vp.current_colorimetry(), Some(bt709));
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            vp.show(ui);
+        });
+        out.textures_delta.clear();
+        assert!(vp.has_fallback_texture());
+
+        // 3. P010LE HDR upload via Arc<VideoFramePlanar> + wgpu mode (zero CPU fallback)
+        let hdr_pq = VideoColorimetry {
+            color_space: VideoColorSpace::Bt2020Ncl,
+            color_range: VideoColorRange::Limited,
+            transfer: VideoTransferFunction::Pq,
+            primaries: VideoColorPrimaries::Bt2020,
+            bit_depth: 10,
+        };
+        let p010 = Arc::new(VideoFramePlanar::new(
+            16,
+            16,
+            300,
+            2,
+            PlanarPixelFormat::P010Le,
+            hdr_pq,
+        ));
+        vp.reset();
+        vp.set_wgpu_enabled(true);
+        vp.upload_planar_frame_with_ctx(&ctx, p010);
+        assert!(vp.has_texture());
+        assert!(!vp.has_fallback_texture());
+        assert_eq!(vp.current_colorimetry(), Some(hdr_pq));
+
+        let adj = VideoColorAdjustments {
+            enabled: true,
+            brightness: 0.15,
+            contrast: 1.1,
+            saturation: 1.2,
+            gamma: 1.1,
+        };
+        vp.set_video_adjustments(&ctx, adj);
+        assert!(
+            !vp.has_fallback_texture(),
+            "wgpu mode must apply VideoColorAdjustments on GPU without CPU fallback"
+        );
+        let raw_gpu = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let out_gpu = ctx.run_ui(raw_gpu, |ui| {
+            vp.show(ui);
+        });
+        assert!(
+            out_gpu
+                .shapes
+                .iter()
+                .any(|cs| matches!(cs.shape, egui::epaint::Shape::Callback(_))),
+            "wgpu planar viewport must emit PaintCallback"
+        );
+
+        // 4. SPSC ring buffer planar playback consumption respects seek generation
+        let ring: SpscRingBuffer<VideoFramePlanar, 4> = SpscRingBuffer::new();
+        let now = Instant::now();
+        let clock = MasterClock::new(0.0, 1.0, syncverse_clock::PlaybackState::Paused);
+        clock.seek_to(500.0, now);
+        let target_gen = clock.seek_generation();
+        let stale = VideoFramePlanar::new(8, 8, 100, target_gen.saturating_sub(1), PlanarPixelFormat::Yuv420p8, bt709);
+        let fresh = VideoFramePlanar::new(12, 8, 500, target_gen, PlanarPixelFormat::Nv12, bt709);
+        assert!(ring.try_push(stale).is_ok());
+        assert!(ring.try_push(fresh).is_ok());
+
+        vp.reset();
+        vp.update_playback_planar(&ctx, &ring, &clock, now);
+        assert_eq!(vp.video_dimensions(), (12, 8));
+        assert!(vp.has_fallback_texture());
     }
 }
 
