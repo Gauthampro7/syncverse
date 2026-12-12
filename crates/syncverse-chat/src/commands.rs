@@ -295,7 +295,12 @@ impl SlashCommandParser {
                 let command = parts.next().map(|s| s.trim_start_matches('/').to_string());
                 Ok(ParsedSlashCommand::Help { command })
             }
-            "clear" | "cls" => Ok(ParsedSlashCommand::Clear),
+            "clear" | "cls" => {
+                if let Some(arg) = parts.next() {
+                    parse_clear_mode_arg(arg)?;
+                }
+                Ok(ParsedSlashCommand::Clear)
+            }
             "loop" | "repeat" => {
                 let arg = parts.next().map(|s| s.to_lowercase());
                 let enabled = match arg.as_deref() {
@@ -391,6 +396,53 @@ impl SlashCommandParser {
                 other
             ))),
         }
+    }
+}
+
+/// Scope of a `/clear` command log rotation / compaction operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClearMode {
+    /// Clears chat messages while preserving persistent `/bookmark` timeline pins,
+    /// then compacts/rotates `syncplay_chat.bin` via [`crate::ChatStore::compact`].
+    #[default]
+    PreserveBookmarks,
+    /// Clears all records including persistent bookmarks and compacts `syncplay_chat.bin`.
+    All,
+}
+
+fn parse_clear_mode_arg(arg: &str) -> Result<ClearMode, ChatError> {
+    match arg.to_lowercase().as_str() {
+        "all" | "--all" | "--hard" | "hard" => Ok(ClearMode::All),
+        "compact" | "log" | "rotate" | "--keep-bookmarks" | "keep-bookmarks" => {
+            Ok(ClearMode::PreserveBookmarks)
+        }
+        other => Err(ChatError::InvalidCommand(format!(
+            "invalid /clear argument: {} (expected 'all', '--all', 'compact', or '--keep-bookmarks')",
+            other
+        ))),
+    }
+}
+
+/// Parses a `/clear` (or `/cls`) command into its [`ClearMode`] for [`crate::ChatStore`] log rotation.
+///
+/// Returns:
+/// - `None` if `input` is not a `/clear` or `/cls` command.
+/// - `Some(Ok(ClearMode::PreserveBookmarks))` for `/clear`, `/cls`, `/clear compact`, or `/clear --keep-bookmarks`.
+/// - `Some(Ok(ClearMode::All))` for `/clear all` or `/clear --all`.
+/// - `Some(Err(ChatError::InvalidCommand(_)))` for unrecognized `/clear` flags.
+pub fn parse_clear_mode(input: &str) -> Option<Result<ClearMode, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed[1..].split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("clear") && !cmd.eq_ignore_ascii_case("cls") {
+        return None;
+    }
+    match parts.next() {
+        None => Some(Ok(ClearMode::PreserveBookmarks)),
+        Some(arg) => Some(parse_clear_mode_arg(arg)),
     }
 }
 
@@ -591,7 +643,7 @@ pub fn format_help(command: Option<&str>) -> String {
         Some("poll") => "📖 /poll <question> | <opt1> | <opt2> ...\nStarts an interactive watch-party room poll.\nExample: /poll Favorite Character? | Alice | Bob".to_string(),
         Some("vote") => "📖 /vote <number>\nCasts or updates your vote on the active room poll (1-based option number).\nExample: /vote 1".to_string(),
         Some("sync-status") => "📖 /sync-status\nDisplays real-time synchronization metrics (phase error, RTT, PLL zone).".to_string(),
-        Some("clear") | Some("cls") => "📖 /clear\nClears the local watch-party chat view and search index.".to_string(),
+        Some("clear") | Some("cls") => "📖 /clear [all|compact]\nClears the local watch-party chat view, rotates/compacts syncplay_chat.bin (preserving bookmarks by default; pass 'all' to clear bookmarks too).".to_string(),
         Some("loop") | Some("repeat") => "📖 /loop [on|off|toggle]\nToggles or sets video repeat / loop playback mode.\nExample: /loop on, /loop off, /loop".to_string(),
         Some("who") | Some("users") | Some("members") => "📖 /who\nLists all connected watch-party participants, latency (RTT), and readiness.".to_string(),
         Some("mute") | Some("unmute") => "📖 /mute [on|off|toggle]\nMutes or unmutes local audio output.".to_string(),

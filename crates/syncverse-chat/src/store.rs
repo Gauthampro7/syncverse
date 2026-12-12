@@ -2,12 +2,39 @@
 
 use std::path::Path;
 
-use crate::commands::{DispatchAction, SlashCommandDispatcher};
+use crate::commands::{parse_clear_mode, ClearMode, DispatchAction, SlashCommandDispatcher};
+use crate::dedup::ChatDeduplicator;
 use crate::error::ChatError;
 use crate::export::{export_history_json, export_transcript_markdown};
 use crate::index::{tokenize_spec, InvertedIndexFts};
-use crate::record::ChatRecord;
+use crate::record::{ChatRecord, FLAG_TOMBSTONE, UNANCHORED_MEDIA_PTS};
 use crate::storage::{ChatLogStorage, RecoveryStats};
+
+/// Persistent timeline bookmark entry recovered from `syncplay_chat.bin`.
+///
+/// Suitable for rendering seekbar timeline pins and jumping directly to bookmarked timestamps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkEntry {
+    /// Media presentation timestamp in milliseconds where the bookmark is pinned.
+    pub media_timestamp_ms: u64,
+    /// Physical UTC wall-clock timestamp in milliseconds when the bookmark was created.
+    pub wall_timestamp_utc_ms: u64,
+    /// 16-byte UUID of the user who created the bookmark.
+    pub sender_id: [u8; 16],
+    /// Display name of the user who created the bookmark.
+    pub sender_name: String,
+    /// Optional descriptive label for the bookmark pin.
+    pub label: Option<String>,
+}
+
+/// Summary report returned after a `/clear` log rotation and compaction pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClearReport {
+    /// Number of records removed by compaction.
+    pub removed_records: usize,
+    /// Number of live records retained (e.g. preserved bookmarks).
+    pub retained_records: usize,
+}
 
 /// Result item produced by a full-text search query.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +104,83 @@ impl ChatStore {
         };
         self.index.insert(record.clone());
         Ok(pos)
+    }
+
+    /// Appends `record` only if `dedup` accepts it as a fresh (non-duplicate) message.
+    ///
+    /// Returns `Ok(Some(pos))` when persisted and indexed, or `Ok(None)` when dropped
+    /// as a duplicate UDP retransmit.
+    pub fn append_deduplicated(
+        &mut self,
+        record: &ChatRecord,
+        dedup: &mut ChatDeduplicator,
+    ) -> Result<Option<u64>, ChatError> {
+        if !dedup.accept(record) {
+            return Ok(None);
+        }
+        self.append(record).map(Some)
+    }
+
+    /// Returns all live persistent `/bookmark` records (`record_type = 3`, non-tombstoned,
+    /// media-anchored) sorted chronologically by `(media_timestamp_ms, wall_timestamp_utc_ms)`.
+    ///
+    /// Recovered automatically on [`ChatStore::open`] from `syncplay_chat.bin` so seekbar
+    /// timeline pins survive player restarts.
+    pub fn bookmarks(&self) -> Vec<BookmarkEntry> {
+        let mut entries: Vec<BookmarkEntry> = self
+            .index
+            .all_records()
+            .iter()
+            .filter(|rec| rec.is_bookmark() && rec.media_timestamp_ms != UNANCHORED_MEDIA_PTS)
+            .map(|rec| BookmarkEntry {
+                media_timestamp_ms: rec.media_timestamp_ms,
+                wall_timestamp_utc_ms: rec.wall_timestamp_utc_ms,
+                sender_id: rec.sender_id,
+                sender_name: rec.sender_name.clone(),
+                label: rec.bookmark_label(),
+            })
+            .collect();
+        entries.sort_by_key(|b| (b.media_timestamp_ms, b.wall_timestamp_utc_ms));
+        entries
+    }
+
+    /// Clears chat records according to `mode` and compacts/rotates the backing log file
+    /// via [`Self::compact`], reclaiming space on disk and rebuilding the inverted FTS index.
+    pub fn clear_and_compact(&mut self, mode: ClearMode) -> Result<ClearReport, ChatError> {
+        let before_count = self.index.len();
+        let mut marked = InvertedIndexFts::new();
+        for rec in self.index.all_records() {
+            let mut copy = rec.clone();
+            let keep = match mode {
+                ClearMode::PreserveBookmarks => copy.is_bookmark(),
+                ClearMode::All => false,
+            };
+            if !keep {
+                copy.flags |= FLAG_TOMBSTONE;
+            }
+            marked.insert(copy);
+        }
+        self.index = marked;
+        let retained_records = self.compact()?;
+        Ok(ClearReport {
+            removed_records: before_count.saturating_sub(retained_records),
+            retained_records,
+        })
+    }
+
+    /// Parses a `/clear` (or `/cls`) slash command and executes log rotation/compaction
+    /// via [`Self::clear_and_compact`].
+    pub fn apply_clear_command(&mut self, input: &str) -> Result<ClearReport, ChatError> {
+        let mode = match parse_clear_mode(input) {
+            Some(res) => res?,
+            None => {
+                return Err(ChatError::InvalidCommand(format!(
+                    "expected /clear command, got: {}",
+                    input
+                )))
+            }
+        };
+        self.clear_and_compact(mode)
     }
 
     /// Executes a multi-term Boolean AND search across the full-text inverted index.
