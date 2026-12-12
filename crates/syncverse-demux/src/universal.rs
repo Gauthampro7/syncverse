@@ -16,7 +16,8 @@ use ffmpeg_next as ffmpeg;
 
 use crate::error::DemuxError;
 use crate::traits::{
-    ContainerInfo, DemuxPacket, Demuxer, ReadSeek, ReplayGainTags, TrackInfo, TrackType,
+    ContainerInfo, DemuxPacket, Demuxer, FontAttachment, ReadSeek, ReplayGainTags, TrackInfo,
+    TrackType,
 };
 
 /// Maximum consecutive `ffmpeg::Error::InvalidData` reads tolerated before aborting with
@@ -140,6 +141,51 @@ unsafe fn optional_av_name(ptr: *const std::os::raw::c_char) -> Option<String> {
     }
 }
 
+/// Returns `true` if an attachment stream's MIME type, filename, or codec name identifies a font.
+fn is_font_attachment(filename: &str, mime_type: &str, codec_name: &str) -> bool {
+    let mime = mime_type.trim().to_ascii_lowercase();
+    if mime.starts_with("font/")
+        || mime.contains("truetype")
+        || mime.contains("opentype")
+        || mime.contains("font-sfnt")
+        || mime.contains("font-woff")
+        || mime.contains("x-font")
+    {
+        return true;
+    }
+
+    let codec = codec_name.trim().to_ascii_lowercase();
+    if matches!(codec.as_str(), "ttf" | "otf") {
+        return true;
+    }
+
+    let lower_name = filename.trim().to_ascii_lowercase();
+    for ext in [
+        ".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".pfb", ".pfm", ".fon",
+    ] {
+        if lower_name.ends_with(ext) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Performs a case-insensitive metadata dictionary lookup across one or more candidate keys.
+fn lookup_metadata_ci(dict: &ffmpeg::DictionaryRef<'_>, keys: &[&str]) -> Option<String> {
+    for &wanted in keys {
+        for (k, v) in dict.iter() {
+            if k.trim().eq_ignore_ascii_case(wanted) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Normalizes a counter-clockwise angle from `av_display_rotation_get` into clockwise display
 /// degrees in `[0, 360)` (e.g. `-90.0` -> `90`, `90.0` -> `270`, `-180.0` -> `180`).
 #[inline]
@@ -210,6 +256,7 @@ impl UniversalDemuxer {
         mut ictx: ffmpeg::format::context::Input,
     ) -> Result<ContainerInfo, DemuxError> {
         let mut tracks = Vec::new();
+        let mut font_attachments = Vec::new();
         let mut time_bases = Vec::new();
         let mut frame_rates = Vec::new();
         let mut discard_indices = Vec::new();
@@ -248,6 +295,33 @@ impl UniversalDemuxer {
                 ffmpeg::media::Type::Video => TrackType::Video,
                 ffmpeg::media::Type::Audio => TrackType::Audio,
                 ffmpeg::media::Type::Subtitle => TrackType::Subtitle,
+                ffmpeg::media::Type::Attachment => {
+                    let meta = s.metadata();
+                    let filename = lookup_metadata_ci(&meta, &["filename", "title"])
+                        .unwrap_or_else(|| format!("attachment_{s_idx}"));
+                    let mime_type = lookup_metadata_ci(&meta, &["mimetype", "mime_type"])
+                        .unwrap_or_default();
+                    let codec_name = params.id().name();
+                    // SAFETY: `params.as_ptr()` points to a valid `AVCodecParameters` owned by
+                    // `ictx` for the duration of this loop; reading `extradata_size` is side-effect free.
+                    let size_bytes = unsafe {
+                        let raw = params.as_ptr();
+                        if !raw.is_null() && (*raw).extradata_size > 0 {
+                            (*raw).extradata_size as usize
+                        } else {
+                            0
+                        }
+                    };
+                    if is_font_attachment(&filename, &mime_type, codec_name) {
+                        font_attachments.push(FontAttachment {
+                            filename,
+                            mime_type,
+                            size_bytes,
+                        });
+                    }
+                    discard_indices.push(s_idx);
+                    continue;
+                }
                 _ => {
                     discard_indices.push(s_idx);
                     continue;
@@ -546,6 +620,7 @@ impl UniversalDemuxer {
             tracks,
             chapters,
             replay_gain: container_replay_gain,
+            font_attachments,
         };
 
         self.time_bases = time_bases;
@@ -783,6 +858,14 @@ impl UniversalDemuxer {
         self.info
             .as_ref()
             .map(|i| i.chapters.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Returns the slice of embedded font attachments declared in this media container.
+    pub fn font_attachments(&self) -> &[FontAttachment] {
+        self.info
+            .as_ref()
+            .map(|i| i.font_attachments.as_slice())
             .unwrap_or(&[])
     }
 
@@ -1261,6 +1344,83 @@ mod tests {
         assert!(demuxer.is_stream_discarded(subs[0] as usize));
         assert!(demuxer.is_stream_discarded(subs[1] as usize));
         assert!(!demuxer.is_stream_discarded(v.track_id as usize));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_font_attachment_classification() {
+        assert!(is_font_attachment("DejaVuSans.ttf", "application/x-truetype-font", "ttf"));
+        assert!(is_font_attachment("CustomFont.OTF", "", ""));
+        assert!(is_font_attachment("font_blob", "font/ttf", ""));
+        assert!(is_font_attachment("font_blob", "application/vnd.ms-opentype", ""));
+        assert!(is_font_attachment("unnamed", "", "otf"));
+        assert!(!is_font_attachment("cover.jpg", "image/jpeg", "mjpeg"));
+        assert!(!is_font_attachment("metadata.xml", "application/xml", "bin_data"));
+    }
+
+    #[test]
+    fn test_universal_demuxer_mkv_font_attachments() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_mkv_fonts_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mkv_path = dir.join("with_fonts.mkv");
+        let font_path = dir.join("SampleSubFont.ttf");
+        let note_path = dir.join("readme.txt");
+
+        // Synthetic TrueType header payload + non-font text attachment
+        let font_payload = vec![0x00, 0x01, 0x00, 0x00, b'S', b'Y', b'N', b'C', 0xAA, 0xBB, 0xCC, 0xDD];
+        std::fs::write(&font_path, &font_payload).unwrap();
+        std::fs::write(&note_path, b"not a font attachment").unwrap();
+
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.5:r=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-attach",
+                font_path.to_str().unwrap(),
+                "-metadata:s:t:0",
+                "mimetype=application/x-truetype-font",
+                "-metadata:s:t:0",
+                "filename=SampleSubFont.ttf",
+                "-attach",
+                note_path.to_str().unwrap(),
+                "-metadata:s:t:1",
+                "mimetype=text/plain",
+                "-metadata:s:t:1",
+                "filename=readme.txt",
+                mkv_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let demuxer = UniversalDemuxer::open_file(&mkv_path).expect("open mkv with fonts");
+        let info = demuxer.container_info().expect("container info");
+        assert_eq!(info.font_attachments.len(), 1);
+        assert_eq!(demuxer.font_attachments().len(), 1);
+
+        let font = &info.font_attachments[0];
+        assert_eq!(font.filename, "SampleSubFont.ttf");
+        assert_eq!(font.mime_type, "application/x-truetype-font");
+        assert_eq!(font.size_bytes, font_payload.len());
+
+        // Attachment streams must not leak into media tracks
+        assert!(info.tracks.iter().all(|t| t.track_type == TrackType::Video));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

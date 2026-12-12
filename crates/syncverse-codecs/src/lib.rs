@@ -4,12 +4,14 @@
 #![deny(missing_docs)]
 
 pub mod audio;
+pub mod clip_export;
 pub mod color;
 pub mod hwaccel;
 pub mod error;
 pub mod frame;
 pub mod h264;
 pub mod subtitle_decoder;
+pub mod thumbnail;
 pub mod universal_video;
 
 pub use audio::{
@@ -37,10 +39,17 @@ pub use h264::{
     extract_nal_units, parse_annex_b, parse_avcc, unescape_rbsp, AnnexBScanner, H264Decoder,
     NalHeader, NalUnitType, Pps, SliceHeader, SliceType, Sps,
 };
+pub use clip_export::{export_lossless_clip, ClipExportError, ClipExportResult};
 pub use subtitle_decoder::{DecodedSubtitleEvent, UniversalSubtitleDecoder};
 pub use hwaccel::{
     DecoderBackend, HwDeviceContext, HwFallbackReason, HwdecConfig, HwdecPolicy, HwdecPolicyError,
     ENV_HWDEC, ENV_HWDEC_DEVICE, MAX_CONSECUTIVE_HW_ERRORS,
+};
+pub use thumbnail::{
+    compute_thumbnail_dimensions, quantize_thumbnail_bucket, ThumbnailCache, ThumbnailConfig,
+    ThumbnailDecoder, ThumbnailError, ThumbnailFrame, ThumbnailWorker,
+    DEFAULT_THUMBNAIL_BUCKET_MS, DEFAULT_THUMBNAIL_CACHE_CAPACITY, DEFAULT_THUMBNAIL_MAX_HEIGHT,
+    DEFAULT_THUMBNAIL_MAX_WIDTH,
 };
 pub use universal_video::UniversalVideoDecoder;
 

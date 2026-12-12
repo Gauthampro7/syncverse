@@ -139,6 +139,17 @@ pub struct MediaChapter {
     pub end_ms: u64,
 }
 
+/// Metadata for an embedded font attachment (e.g., TrueType or OpenType font in Matroska).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FontAttachment {
+    /// Attachment filename declared in container metadata (e.g., `"DejaVuSans.ttf"`).
+    pub filename: String,
+    /// Attachment MIME type (e.g., `"application/x-truetype-font"`, `"font/ttf"`, `"font/otf"`).
+    pub mime_type: String,
+    /// Attachment payload size in bytes.
+    pub size_bytes: usize,
+}
+
 /// Global container information and track inventory.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContainerInfo {
@@ -152,6 +163,8 @@ pub struct ContainerInfo {
     pub chapters: Vec<MediaChapter>,
     /// Container-level ReplayGain / EBU R128 loudness tags, if present.
     pub replay_gain: Option<ReplayGainTags>,
+    /// Embedded font attachments extracted from container attachment streams (e.g., MKV ASS fonts).
+    pub font_attachments: Vec<FontAttachment>,
 }
 
 /// A demuxed raw media packet extracted from a container.

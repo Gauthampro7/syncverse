@@ -1063,6 +1063,7 @@ impl Demuxer for IsoBmffDemuxer {
             tracks: tracks_info,
             chapters: Vec::new(),
             replay_gain: None,
+            font_attachments: Vec::new(),
         };
 
         // Seek reader to lowest initial sample offset if available
