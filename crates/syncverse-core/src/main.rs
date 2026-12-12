@@ -1,6 +1,7 @@
-//! Syncverse: Pure-Rust Standalone Media Player & High-RTT Watch Party Platform.
+//! Syncverse: Standalone Native Desktop Media Player & High-RTT Watch Party Platform.
 //!
-//! Zero external multimedia, codec, or database frameworks.
+//! Native in-process playback pipeline with deterministic NTP/PI-PLL synchronization,
+//! lock-free SPSC audio/video handoff, and crash-resilient local smart chat.
 
 #![deny(warnings)]
 #![deny(missing_docs)]
@@ -8,7 +9,7 @@
 
 use std::env;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use syncverse_chat::{
@@ -19,6 +20,188 @@ use syncverse_core::{
 };
 use syncverse_sync::{PllZone, ProbeSample, Rfc5905Filter};
 use syncverse_ui::{evaluate_sync_health, format_timecode_hud};
+
+/// Parsed CLI options for `play` and direct file invocations.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PlayCliOptions {
+    /// Ordered list of media targets/files to play and enqueue.
+    pub files: Vec<String>,
+    /// Optional bounded tick count for headless simulation (`--headless`, `--demo`, `--ticks <N>`).
+    pub ticks: Option<usize>,
+    /// Explicit interactive terminal presentation mode (`--terminal`, `-t`).
+    pub force_terminal: bool,
+    /// Optional hardware decoding policy override (`--hwdec=<MODE>` or `--hwdec <MODE>`).
+    pub hwdec: Option<String>,
+}
+
+/// Returns `true` if `arg` is a recognized option flag for direct/play invocation.
+fn is_play_option_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--ticks" | "--hwdec" | "--headless" | "--demo" | "--terminal" | "-t" | "--"
+    ) || arg.starts_with("--ticks=")
+        || arg.starts_with("--hwdec=")
+}
+
+/// Strictly parses and validates CLI arguments for `play` and direct file invocations.
+///
+/// Rejects unknown flags, missing option values, and non-positive `--ticks` values instead
+/// of silently ignoring them. Preserves all positional file arguments in order (filtering
+/// desktop `%U`/`%u` placeholders) so multi-file launches enqueue cleanly.
+pub fn parse_play_args(args: &[String]) -> Result<PlayCliOptions, String> {
+    let mut opts = PlayCliOptions::default();
+    let mut positional_only = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if positional_only {
+            push_cli_file(&mut opts.files, arg);
+            i += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            positional_only = true;
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--ticks=") {
+            opts.ticks = Some(parse_positive_ticks(val)?);
+            i += 1;
+        } else if arg == "--ticks" {
+            if i + 1 >= args.len() {
+                return Err("Missing value for '--ticks' (expected a positive integer).".into());
+            }
+            opts.ticks = Some(parse_positive_ticks(&args[i + 1])?);
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--hwdec=") {
+            if val.trim().is_empty() {
+                return Err(
+                    "Missing value for '--hwdec' (expected auto|vaapi|none|off).".into(),
+                );
+            }
+            opts.hwdec = Some(val.to_string());
+            i += 1;
+        } else if arg == "--hwdec" {
+            if i + 1 >= args.len() {
+                return Err(
+                    "Missing value for '--hwdec' (expected auto|vaapi|none|off).".into(),
+                );
+            }
+            let val = &args[i + 1];
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err(
+                    "Missing value for '--hwdec' (expected auto|vaapi|none|off).".into(),
+                );
+            }
+            opts.hwdec = Some(val.clone());
+            i += 2;
+        } else if arg == "--headless" || arg == "--demo" {
+            if opts.ticks.is_none() {
+                opts.ticks = Some(5);
+            }
+            i += 1;
+        } else if arg == "--terminal" || arg == "-t" {
+            opts.force_terminal = true;
+            i += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "Unknown flag '{}'. Run 'syncverse --help' for usage.",
+                arg
+            ));
+        } else {
+            push_cli_file(&mut opts.files, arg);
+            i += 1;
+        }
+    }
+
+    Ok(opts)
+}
+
+fn parse_positive_ticks(raw: &str) -> Result<usize, String> {
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "Invalid value '{}' for '--ticks' (expected a positive integer).",
+            raw
+        )),
+    }
+}
+
+fn push_cli_file(files: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed != "%U" && trimmed != "%u" {
+        files.push(normalize_target_path(trimmed));
+    }
+}
+
+/// Resolves a CLI path to an absolute path for playlist queue matching, leaving synthetic
+/// test targets untouched.
+fn resolve_cli_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with("synthetic-") || path.is_absolute() {
+        return path.to_path_buf();
+    }
+    env::current_dir()
+        .map(|dir| dir.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Seeds the persistent UI playlist queue file when multiple files are supplied on the CLI
+/// (e.g. desktop `Exec=syncverse %U` multi-selection), so `SyncverseApp` restores all files
+/// in order with index 0 selected.
+fn seed_cli_playlist_queue_to(files: &[PathBuf], queue_path: &Path) {
+    if files.len() <= 1 {
+        return;
+    }
+    let mut pm = syncverse_ui::PlaylistManager::new();
+    for path in files {
+        pm.add_file(resolve_cli_path(path));
+    }
+    let _ = pm.select_index(0);
+    let _ = pm.save_queue(queue_path);
+}
+
+/// Executes parsed play/direct CLI options across headless, terminal, or desktop GUI modes.
+fn execute_play_options(opts: PlayCliOptions) {
+    let hwdec_cfg = match syncverse_codecs::hwaccel::HwdecConfig::from_env(opts.hwdec.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("[ERROR] Invalid --hwdec value: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(n) = opts.ticks {
+        // Headless automated test / CI simulation
+        if opts.files.is_empty() {
+            run_playback_simulation("synthetic-mkv", n, hwdec_cfg);
+        } else {
+            for target in &opts.files {
+                run_playback_simulation(target, n, hwdec_cfg.clone());
+            }
+        }
+    } else if opts.force_terminal {
+        // Explicit terminal presentation mode
+        let targets: Vec<String> = if opts.files.is_empty() {
+            vec!["synthetic-mkv".to_string()]
+        } else {
+            opts.files
+        };
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            for target in &targets {
+                run_interactive_player(target);
+            }
+        } else {
+            for target in &targets {
+                run_playback_simulation(target, 5, hwdec_cfg.clone());
+            }
+        }
+    } else {
+        // DEFAULT PLAY: Launch Desktop Graphical Player
+        let paths: Vec<PathBuf> = opts.files.into_iter().map(PathBuf::from).collect();
+        launch_desktop_gui_with_files(paths, Some(hwdec_cfg));
+    }
+}
 
 /// Main entry point for the Syncverse standalone executable.
 fn main() {
@@ -35,10 +218,18 @@ fn main() {
             print_banner();
             print_usage();
         }
-        "version" | "--version" | "-v" => {
-            println!("syncverse v{} (pure-Rust standalone player, VLC-grade desktop UI)", env!("CARGO_PKG_VERSION"));
+        "version" | "--version" | "-v" | "-V" => {
+            println!(
+                "syncverse v{} (pure-Rust standalone player, VLC-grade desktop UI)",
+                env!("CARGO_PKG_VERSION")
+            );
         }
         "verify" => {
+            if args.len() > 2 {
+                eprintln!("[ERROR] Unknown argument '{}' for 'verify'.", args[2]);
+                print_usage();
+                std::process::exit(1);
+            }
             run_verify_command();
         }
         "inspect" => {
@@ -47,72 +238,49 @@ fn main() {
                 eprintln!("Usage: syncverse inspect <path/to/media.mkv|mp4>");
                 std::process::exit(1);
             }
-            inspect_media(&normalize_target_path(&args[2]));
+            let target_arg = if args[2] == "--" {
+                if args.len() < 4 {
+                    eprintln!("[ERROR] Please provide a path to a media file after '--'.");
+                    std::process::exit(1);
+                }
+                if args.len() > 4 {
+                    eprintln!("[ERROR] Unexpected extra argument '{}' for 'inspect'.", args[4]);
+                    std::process::exit(1);
+                }
+                &args[3]
+            } else {
+                if args[2].starts_with('-') {
+                    eprintln!("[ERROR] Unknown flag '{}' for 'inspect'.", args[2]);
+                    eprintln!("Usage: syncverse inspect <path/to/media.mkv|mp4>");
+                    std::process::exit(1);
+                }
+                if args.len() > 3 {
+                    eprintln!("[ERROR] Unexpected extra argument '{}' for 'inspect'.", args[3]);
+                    std::process::exit(1);
+                }
+                &args[2]
+            };
+            inspect_media(&normalize_target_path(target_arg));
         }
         "play" => {
-            let mut target: Option<String> = None;
-            let mut ticks: Option<usize> = None;
-            let mut force_terminal = false;
-            let mut hwdec_flag: Option<String> = None;
-            let mut i = 2;
-            while i < args.len() {
-                if args[i] == "--ticks" && i + 1 < args.len() {
-                    ticks = args[i + 1].parse().ok();
-                    i += 2;
-                } else if let Some(val) = args[i].strip_prefix("--hwdec=") {
-                    hwdec_flag = Some(val.to_string());
-                    i += 1;
-                } else if args[i] == "--hwdec" && i + 1 < args.len() {
-                    hwdec_flag = Some(args[i + 1].clone());
-                    i += 2;
-                } else if args[i] == "--headless" || args[i] == "--demo" {
-                    ticks = Some(5);
-                    i += 1;
-                } else if args[i] == "--terminal" || args[i] == "-t" {
-                    force_terminal = true;
-                    i += 1;
-                } else if !args[i].starts_with('-') {
-                    let arg = args[i].trim();
-                    if !arg.is_empty() && arg != "%U" && arg != "%u" {
-                        target = Some(normalize_target_path(arg));
-                    }
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-
-            let hwdec_cfg = match syncverse_codecs::hwaccel::HwdecConfig::from_env(
-                hwdec_flag.as_deref(),
-            ) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    eprintln!("[ERROR] Invalid --hwdec value: {e}");
-                    std::process::exit(2);
+            let opts = match parse_play_args(&args[2..]) {
+                Ok(o) => o,
+                Err(msg) => {
+                    eprintln!("[ERROR] {msg}");
+                    std::process::exit(1);
                 }
             };
-
-            if let Some(n) = ticks {
-                // Headless automated test / CI simulation
-                let media_target = target.unwrap_or_else(|| "synthetic-mkv".to_string());
-                run_playback_simulation(&media_target, n, hwdec_cfg);
-            } else if force_terminal {
-                // Explicit terminal presentation mode
-                let media_target = target.unwrap_or_else(|| "synthetic-mkv".to_string());
-                if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                    run_interactive_player(&media_target);
-                } else {
-                    run_playback_simulation(&media_target, 5, hwdec_cfg);
-                }
-            } else {
-                // DEFAULT PLAY: Launch Desktop Graphical Player
-                let path = target.map(PathBuf::from);
-                launch_desktop_gui_with_hwdec(path, Some(hwdec_cfg));
-            }
+            execute_play_options(opts);
         }
         "party" => {
             let party_args = if args.len() >= 2 { &args[2..] } else { &[] };
-            let options = parse_party_cli_options(party_args);
+            let options = match try_parse_party_cli_options(party_args) {
+                Ok(o) => o,
+                Err(msg) => {
+                    eprintln!("[ERROR] {msg}");
+                    std::process::exit(1);
+                }
+            };
             run_party_mode(options);
         }
         "chat" => {
@@ -123,15 +291,16 @@ fn main() {
             };
             run_chat_command(subcmd, &args[3..]);
         }
-        unknown if !unknown.starts_with('-') => {
-            // Invocation: `syncverse /path/to/movie.mkv` (desktop launcher / file association)
-            let trimmed = unknown.trim();
-            if trimmed.is_empty() || trimmed == "%U" || trimmed == "%u" {
-                launch_desktop_gui(None);
-            } else {
-                let path = PathBuf::from(normalize_target_path(trimmed));
-                launch_desktop_gui(Some(path));
-            }
+        first if !first.starts_with('-') || is_play_option_flag(first) => {
+            // Direct invocation: `syncverse file1.mkv [file2.mkv ...] [--hwdec=auto ...]`
+            let opts = match parse_play_args(&args[1..]) {
+                Ok(o) => o,
+                Err(msg) => {
+                    eprintln!("[ERROR] {msg}");
+                    std::process::exit(1);
+                }
+            };
+            execute_play_options(opts);
         }
         unknown => {
             eprintln!("[ERROR] Unknown command '{}'.", unknown);
@@ -143,14 +312,28 @@ fn main() {
 
 /// Launches the Desktop Graphical Player UI with automatic terminal fallback.
 fn launch_desktop_gui(initial_file: Option<PathBuf>) {
-    launch_desktop_gui_with_hwdec(initial_file, None);
+    launch_desktop_gui_with_files(initial_file.into_iter().collect(), None);
 }
 
-fn launch_desktop_gui_with_hwdec(
-    initial_file: Option<PathBuf>,
+fn launch_desktop_gui_with_files(
+    files: Vec<PathBuf>,
     hwdec: Option<syncverse_codecs::hwaccel::HwdecConfig>,
 ) {
     println!("\x1b[1;36m[GUI]\x1b[0m Launching Syncverse Desktop Graphical Player...");
+
+    if files.len() > 1 {
+        if let Some(qpath) = syncverse_ui::gui::playlist::default_queue_path() {
+            seed_cli_playlist_queue_to(&files, &qpath);
+        }
+    }
+
+    let initial_file = files.first().map(|p| {
+        if files.len() > 1 {
+            resolve_cli_path(p)
+        } else {
+            p.clone()
+        }
+    });
 
     match syncverse_core::playback_runtime::launch_desktop_player_app_with_hwdec(
         initial_file.clone(),
@@ -158,16 +341,29 @@ fn launch_desktop_gui_with_hwdec(
     ) {
         Ok(()) => {}
         Err(e) => {
-            eprintln!("\x1b[1;33m[WARN] Graphical desktop launch failed: {:?}\x1b[0m", e);
+            eprintln!(
+                "\x1b[1;33m[WARN] Graphical desktop launch failed: {:?}\x1b[0m",
+                e
+            );
             eprintln!("Falling back to terminal presentation mode...");
-            let target = initial_file
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|| "synthetic-mkv".to_string());
+            let targets: Vec<String> = if files.is_empty() {
+                vec!["synthetic-mkv".to_string()]
+            } else {
+                files
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect()
+            };
 
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                run_interactive_player(&target);
+                for target in &targets {
+                    run_interactive_player(target);
+                }
             } else {
-                run_playback_simulation(&target, 5, hwdec.unwrap_or_default());
+                let hwdec_cfg = hwdec.unwrap_or_default();
+                for target in &targets {
+                    run_playback_simulation(target, 5, hwdec_cfg.clone());
+                }
             }
         }
     }
@@ -176,26 +372,36 @@ fn launch_desktop_gui_with_hwdec(
 /// Prints the ANSI header banner for Syncverse.
 fn print_banner() {
     println!("\x1b[1;36m┌─────────────────────────────────────────────────────────────────────────────┐\x1b[0m");
-    println!("\x1b[1;36m│\x1b[0m  \x1b[1;37mSYNCVERSE\x1b[0m — Standalone High-Precision Media Player & Watch Party Engine   \x1b[1;36m│\x1b[0m");
-    println!("\x1b[1;36m│\x1b[0m  Pure Idiomatic Rust • Zero External Codecs • Mathematical Phase Sync       \x1b[1;36m│\x1b[0m");
+    println!("\x1b[1;36m│\x1b[0m  \x1b[1;37mSYNCVERSE\x1b[0m — Standalone High-Precision Media Player & Watch Party Engine    \x1b[1;36m│\x1b[0m");
+    println!("\x1b[1;36m│\x1b[0m  Pure Idiomatic Rust • Native Media Pipeline • Mathematical Phase Sync      \x1b[1;36m│\x1b[0m");
     println!("\x1b[1;36m└─────────────────────────────────────────────────────────────────────────────┘\x1b[0m");
 }
 
 /// Prints CLI usage instructions.
 fn print_usage() {
     println!("\x1b[1mUSAGE:\x1b[0m");
+    println!("  syncverse [OPTIONS] [FILE...]");
     println!("  syncverse <COMMAND> [OPTIONS]\n");
     println!("\x1b[1mCOMMANDS:\x1b[0m");
-    println!("  \x1b[32mplay\x1b[0m <FILE>             Start presentation engine with master clock & OSD telemetry");
+    println!("  \x1b[32mplay\x1b[0m [OPTIONS] [FILE...] Launch desktop player (or headless/terminal mode) and queue files");
     println!("  \x1b[32minspect\x1b[0m <FILE>           Demux container headers, track inventory, and timescale metadata");
-    println!("  \x1b[32mparty\x1b[0m [host|connect]    Run long-distance watch-party sync with NTP filter & PI PLL");
-    println!("  \x1b[32mchat\x1b[0m [demo|query|log]   Interact with the crash-resilient local 0xAA55 binary log");
-    println!("  \x1b[32mverify\x1b[0m                  Run the Pi Framework Intent Verification Harness");
-    println!("  \x1b[32mversion\x1b[0m                 Display engine version and architectural invariants\n");
+    println!("  \x1b[32mparty\x1b[0m [host|connect]     Run long-distance watch-party sync with NTP filter & PI PLL");
+    println!("  \x1b[32mchat\x1b[0m [demo|log|query]    Interact with the crash-resilient local 0xAA55 binary log");
+    println!("  \x1b[32mverify\x1b[0m                   Run the Pi Framework Intent Verification Harness");
+    println!("  \x1b[32mversion\x1b[0m                  Display engine version (-v, -V, --version)");
+    println!("  \x1b[32mhelp\x1b[0m                     Display this help message (-h, --help)\n");
+    println!("\x1b[1mPLAY / DIRECT OPTIONS:\x1b[0m");
+    println!("  \x1b[36m--hwdec=<MODE>\x1b[0m           Hardware video decoding policy (auto, vaapi, none, off)");
+    println!("  \x1b[36m--headless\x1b[0m               Run bounded headless playback simulation (default 5 ticks)");
+    println!("  \x1b[36m--ticks <N>\x1b[0m              Run headless playback simulation for N presentation ticks");
+    println!("  \x1b[36m--terminal\x1b[0m, \x1b[36m-t\x1b[0m           Force interactive terminal presentation mode");
+    println!("  \x1b[36m<FILE>...\x1b[0m                One or more media files or file:// URIs to play and enqueue\n");
     println!("\x1b[1mEXAMPLES:\x1b[0m");
+    println!("  syncverse movie.mkv");
+    println!("  syncverse episode1.mkv episode2.mkv --hwdec=auto");
+    println!("  syncverse play synthetic-mkv --headless --ticks 10");
     println!("  syncverse inspect video.mkv");
-    println!("  syncverse play synthetic-mkv");
-    println!("  syncverse party host");
+    println!("  syncverse party host --port 18242");
     println!("  syncverse verify\n");
 }
 
@@ -371,41 +577,73 @@ pub struct PartyCliOptions {
     pub file: Option<String>,
 }
 
-/// Parses CLI arguments for the `party` subcommand.
+/// Strictly parses and validates CLI arguments for the `party` subcommand.
 ///
 /// Supports:
 /// - `syncverse party host --port <PORT> --file <MEDIA>`
 /// - `syncverse party connect <HOST:PORT> --file <MEDIA>`
 /// - Backward-compatible fallback for positional arguments (`party host [PORT]` and `party connect [ADDR]`).
-pub fn parse_party_cli_options(args: &[String]) -> PartyCliOptions {
+///
+/// Rejects unknown flags and invalid/missing option values.
+pub fn try_parse_party_cli_options(args: &[String]) -> Result<PartyCliOptions, String> {
     let mut mode = "demo".to_string();
     let mut port = None;
     let mut addr = None;
     let mut file = None;
 
     if !args.is_empty() {
+        if args[0].starts_with('-') {
+            return Err(format!(
+                "Unknown flag '{}' for 'party'. Expected 'host', 'connect', or 'demo'.",
+                args[0]
+            ));
+        }
         mode = args[0].clone();
         let mut idx = 1;
         while idx < args.len() {
             let arg = &args[idx];
             if arg == "--port" || arg == "-p" {
-                if idx + 1 < args.len() {
-                    idx += 1;
-                    if let Ok(p) = args[idx].parse::<u16>() {
-                        port = Some(p);
-                    }
+                if idx + 1 >= args.len() {
+                    return Err(format!("Missing value for '{}' (expected UDP port 1..=65535).", arg));
                 }
+                idx += 1;
+                let parsed = args[idx].parse::<u16>().map_err(|_| {
+                    format!("Invalid port '{}' for '--port' (expected integer 0..=65535).", args[idx])
+                })?;
+                port = Some(parsed);
+            } else if let Some(val) = arg.strip_prefix("--port=") {
+                let parsed = val.parse::<u16>().map_err(|_| {
+                    format!("Invalid port '{}' for '--port' (expected integer 0..=65535).", val)
+                })?;
+                port = Some(parsed);
             } else if arg == "--file" || arg == "-f" {
-                if idx + 1 < args.len() {
-                    idx += 1;
-                    file = Some(normalize_target_path(&args[idx]));
+                if idx + 1 >= args.len() {
+                    return Err(format!("Missing value for '{}' (expected media path).", arg));
                 }
+                idx += 1;
+                file = Some(normalize_target_path(&args[idx]));
+            } else if let Some(val) = arg.strip_prefix("--file=") {
+                if val.trim().is_empty() {
+                    return Err("Missing value for '--file' (expected media path).".into());
+                }
+                file = Some(normalize_target_path(val));
             } else if arg == "--addr" || arg == "-a" {
-                if idx + 1 < args.len() {
-                    idx += 1;
-                    addr = Some(args[idx].clone());
+                if idx + 1 >= args.len() {
+                    return Err(format!("Missing value for '{}' (expected HOST:PORT).", arg));
                 }
-            } else if !arg.starts_with('-') {
+                idx += 1;
+                addr = Some(args[idx].clone());
+            } else if let Some(val) = arg.strip_prefix("--addr=") {
+                if val.trim().is_empty() {
+                    return Err("Missing value for '--addr' (expected HOST:PORT).".into());
+                }
+                addr = Some(val.to_string());
+            } else if arg.starts_with('-') {
+                return Err(format!(
+                    "Unknown flag '{}' for 'party'. Supported flags: --port/-p, --addr/-a, --file/-f.",
+                    arg
+                ));
+            } else {
                 // Backward-compatible positional argument
                 if mode == "host" && port.is_none() {
                     port = Some(arg.parse::<u16>().unwrap_or(18242));
@@ -417,12 +655,23 @@ pub fn parse_party_cli_options(args: &[String]) -> PartyCliOptions {
         }
     }
 
-    PartyCliOptions {
+    Ok(PartyCliOptions {
         mode,
         port,
         addr,
         file,
-    }
+    })
+}
+
+/// Parses CLI arguments for the `party` subcommand, falling back to default demo options on parse error.
+#[allow(dead_code)]
+pub fn parse_party_cli_options(args: &[String]) -> PartyCliOptions {
+    try_parse_party_cli_options(args).unwrap_or(PartyCliOptions {
+        mode: "demo".to_string(),
+        port: None,
+        addr: None,
+        file: None,
+    })
 }
 
 /// Runs simulated or real UDP watch-party peer synchronization.
@@ -690,5 +939,105 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
         _ => {
             println!("  Available chat subcommands: demo, log <msg>, query <search_term>, export [file]");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_play_args_multi_file_and_flags() {
+        let opts = parse_play_args(&s(&[
+            "ep1.mkv",
+            "ep2.mkv",
+            "--hwdec=auto",
+            "--ticks",
+            "7",
+        ]))
+        .expect("valid args must parse");
+        assert_eq!(opts.files, vec!["ep1.mkv", "ep2.mkv"]);
+        assert_eq!(opts.hwdec.as_deref(), Some("auto"));
+        assert_eq!(opts.ticks, Some(7));
+        assert!(!opts.force_terminal);
+
+        // `%U` desktop placeholder filtered while preserving real files
+        let desktop_opts = parse_play_args(&s(&["%U", "a.mp4", "%u", "b.mp4"])).unwrap();
+        assert_eq!(desktop_opts.files, vec!["a.mp4", "b.mp4"]);
+
+        // `--` stops flag parsing so dash-prefixed filenames work
+        let dash_opts = parse_play_args(&s(&["--hwdec", "vaapi", "--", "-weird.mkv"])).unwrap();
+        assert_eq!(dash_opts.hwdec.as_deref(), Some("vaapi"));
+        assert_eq!(dash_opts.files, vec!["-weird.mkv"]);
+
+        // `--ticks=N` + `--headless` preserves explicit ticks
+        let ticks_opts = parse_play_args(&s(&["--ticks=12", "--headless"])).unwrap();
+        assert_eq!(ticks_opts.ticks, Some(12));
+    }
+
+    #[test]
+    fn test_parse_play_args_rejects_unknown_and_malformed_flags() {
+        assert!(parse_play_args(&s(&["movie.mkv", "--unknown-flag"])).is_err());
+        assert!(parse_play_args(&s(&["-x"])).is_err());
+        assert!(parse_play_args(&s(&["--ticks"])).is_err());
+        assert!(parse_play_args(&s(&["--ticks", "0"])).is_err());
+        assert!(parse_play_args(&s(&["--ticks", "abc"])).is_err());
+        assert!(parse_play_args(&s(&["--ticks=0"])).is_err());
+        assert!(parse_play_args(&s(&["--hwdec"])).is_err());
+        assert!(parse_play_args(&s(&["--hwdec="])).is_err());
+        assert!(parse_play_args(&s(&["--hwdec", "--headless"])).is_err());
+    }
+
+    #[test]
+    fn test_try_parse_party_cli_options_strict() {
+        let ok = try_parse_party_cli_options(&s(&[
+            "host",
+            "--port",
+            "19000",
+            "--file",
+            "movie.mkv",
+        ]))
+        .unwrap();
+        assert_eq!(ok.mode, "host");
+        assert_eq!(ok.port, Some(19000));
+        assert_eq!(ok.file.as_deref(), Some("movie.mkv"));
+
+        // Unknown flags and invalid explicit port must error
+        assert!(try_parse_party_cli_options(&s(&["host", "--bogus"])).is_err());
+        assert!(try_parse_party_cli_options(&s(&["host", "--port", "not_num"])).is_err());
+        assert!(try_parse_party_cli_options(&s(&["host", "--port"])).is_err());
+        assert!(try_parse_party_cli_options(&s(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn test_seed_cli_playlist_queue_roundtrip() {
+        let dir = env::temp_dir().join(format!(
+            "syncverse_cli_queue_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("01_first.mkv");
+        let f2 = dir.join("02_second.mkv");
+        std::fs::write(&f1, b"").unwrap();
+        std::fs::write(&f2, b"").unwrap();
+
+        let queue_path = dir.join("queue.m3u");
+        seed_cli_playlist_queue_to(&[f1.clone(), f2.clone()], &queue_path);
+
+        let mut restored = syncverse_ui::PlaylistManager::new();
+        let count = restored.restore_queue(&queue_path).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[0].path, f1);
+        assert_eq!(restored.items[1].path, f2);
+        assert_eq!(restored.current_index, Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

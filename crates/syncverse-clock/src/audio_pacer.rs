@@ -198,9 +198,10 @@ impl AudioPacer {
     ///
     /// Incorporates the user-configured audio sync delay (`audio_delay_ms`) and the
     /// hardware audio output buffer latency (`output_latency_ms`), shifting effective PTS.
+    /// Wait durations are converted from media time to wall time by dividing by `speed.max(0.05)`.
     ///
     /// Decision Windows:
-    /// - Delta > +20ms: Wait(delta - 20ms)
+    /// - Delta > +20ms: Wait((delta - 20ms) / speed.max(0.05))
     /// - -20ms <= Delta <= +20ms: PlayNow
     /// - Delta < -20ms: Late(-delta)
     pub fn evaluate_timing(
@@ -209,14 +210,19 @@ impl AudioPacer {
         master_clock: &MasterClock,
         now: Instant,
     ) -> AudioTimingAction {
-        let master_pts = master_clock.current_pts(now);
+        let (master_pts, speed) = master_clock.current_pts_and_speed(now);
         let delay_ms = self.audio_delay_ms();
         let output_latency_ms = self.output_latency_ms() as i64;
         let effective_pts = (frame_pts_ms as i64 + delay_ms - output_latency_ms) as f64;
         let delta_ms = effective_pts - master_pts;
 
         if delta_ms > 20.0 {
-            let wait_ms = delta_ms - 20.0;
+            let effective_speed = if speed.is_finite() {
+                speed.max(0.05)
+            } else {
+                1.0
+            };
+            let wait_ms = (delta_ms - 20.0) / effective_speed;
             AudioTimingAction::Wait(Duration::from_secs_f64(wait_ms / 1000.0))
         } else if delta_ms >= -20.0 {
             AudioTimingAction::PlayNow
@@ -542,5 +548,42 @@ mod tests {
         assert_eq!(pacer.last_pts_ms(), 0);
         // Output latency configuration persists across seek resets
         assert_eq!(pacer.output_latency_ms(), 40);
+    }
+
+    #[test]
+    fn test_audio_pacer_speed_scaled_waits() {
+        let pacer = AudioPacer::default_48k_stereo().unwrap();
+        let now = Instant::now();
+
+        // 2.0x speed: delta = +60ms -> excess 40ms -> wall wait 20ms
+        let clock = MasterClock::new(1000.0, 2.0, PlaybackState::Playing);
+        clock.seek_to(1000.0, now);
+        match pacer.evaluate_timing(1060, &clock, now) {
+            AudioTimingAction::Wait(d) => {
+                let ms = d.as_secs_f64() * 1000.0;
+                assert!((ms - 20.0).abs() < 1e-2, "expected 20ms at 2.0x, got {ms}");
+            }
+            other => panic!("Expected Wait(20ms) at 2.0x, got {:?}", other),
+        }
+
+        // 0.5x speed: delta = +60ms -> excess 40ms -> wall wait 80ms
+        clock.reanchor(now, 0.5);
+        match pacer.evaluate_timing(1060, &clock, now) {
+            AudioTimingAction::Wait(d) => {
+                let ms = d.as_secs_f64() * 1000.0;
+                assert!((ms - 80.0).abs() < 1e-2, "expected 80ms at 0.5x, got {ms}");
+            }
+            other => panic!("Expected Wait(80ms) at 0.5x, got {:?}", other),
+        }
+
+        // Speed below 0.05x clamps to 0.05x floor (40ms / 0.05 = 800ms)
+        clock.reanchor(now, 0.01);
+        match pacer.evaluate_timing(1060, &clock, now) {
+            AudioTimingAction::Wait(d) => {
+                let ms = d.as_secs_f64() * 1000.0;
+                assert!((ms - 800.0).abs() < 1e-2, "expected 800ms at 0.05x floor, got {ms}");
+            }
+            other => panic!("Expected Wait(800ms) at 0.05x floor, got {:?}", other),
+        }
     }
 }

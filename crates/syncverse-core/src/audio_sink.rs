@@ -148,12 +148,14 @@ struct CallbackState {
     was_paused: bool,
     in_underrun: bool,
     prev_frame: Vec<f32>,
+    pop_scratch: Vec<f32>,
 }
 
 impl CallbackState {
     fn new(device_sample_rate: u32, device_channels: u16) -> Self {
         let channels = (device_channels as usize).max(1);
         let ramp_frames = ((device_sample_rate as usize * 2) / 1000).max(1);
+        let scratch_frames = (4096 / channels).max(512);
         Self {
             channels,
             ramp_frames,
@@ -164,6 +166,7 @@ impl CallbackState {
             was_paused: false,
             in_underrun: false,
             prev_frame: vec![0.0f32; channels],
+            pop_scratch: vec![0.0f32; scratch_frames * channels],
         }
     }
 
@@ -209,89 +212,106 @@ impl CallbackState {
         let target_gain = shared.target_gain();
         let gain_slew = 1.0 / (self.ramp_frames as f32);
 
-        // Non-blocking try_lock: if flush() is mid-drain (<10us), emit smooth fade/silence immediately.
-        let consumer_guard = shared.consumer_lock.try_lock();
+        // 1. Emit any active fade-out frames without draining from the ring buffer.
+        let mut cursor = 0usize;
+        while self.fade_out_remaining > 0 && cursor < output.len() {
+            let end = (cursor + ch).min(output.len());
+            let frame_out = &mut output[cursor..end];
+            let progress = (self.ramp_frames - self.fade_out_remaining + 1) as f32
+                / (self.ramp_frames as f32);
+            let fade = 1.0 - Self::cosine_ramp(progress);
+            self.fade_out_remaining -= 1;
 
-        for frame_out in output.chunks_mut(ch) {
-            if self.fade_out_remaining > 0 {
-                let progress = (self.ramp_frames - self.fade_out_remaining + 1) as f32
-                    / (self.ramp_frames as f32);
-                let fade = 1.0 - Self::cosine_ramp(progress);
-                self.fade_out_remaining -= 1;
-
-                for (c, dst) in frame_out.iter_mut().enumerate() {
-                    let s = self.prev_frame[c] * fade;
-                    if self.fade_out_remaining == 0 {
-                        self.prev_frame[c] = 0.0;
-                    }
-                    *dst = T::from_sample(s.clamp(-1.0, 1.0));
-                }
-                continue;
+            for (c, dst) in frame_out.iter_mut().enumerate() {
+                let s = self.prev_frame[c] * fade;
+                *dst = T::from_sample(s.clamp(-1.0, 1.0));
             }
-
-            if is_paused {
+            if self.fade_out_remaining == 0 {
                 self.prev_frame.fill(0.0);
-                for dst in frame_out.iter_mut() {
-                    *dst = T::EQUILIBRIUM;
-                }
-                continue;
             }
+            cursor = end;
+        }
 
-            // Smooth gain per frame to eliminate zipper noise on volume/mute changes.
-            let diff = target_gain - self.current_gain;
-            if diff.abs() <= gain_slew {
-                self.current_gain = target_gain;
-            } else {
-                self.current_gain += diff.signum() * gain_slew;
+        if cursor >= output.len() {
+            return;
+        }
+
+        // 2. While paused, emit silence without consuming queued ring samples.
+        if is_paused {
+            self.prev_frame.fill(0.0);
+            for dst in &mut output[cursor..] {
+                *dst = T::EQUILIBRIUM;
             }
+            return;
+        }
 
-            let mut popped_all = false;
-            if consumer_guard.is_ok() && shared.ring.len() >= ch {
-                popped_all = true;
-                for c in 0..ch {
-                    if let Some(s) = shared.ring.try_pop() {
-                        self.prev_frame[c] = s;
-                    } else {
-                        self.prev_frame[c] = 0.0;
-                        popped_all = false;
-                    }
-                }
-            }
+        // 3. Batch-pop frames from the SPSC ring buffer into `pop_scratch` via `pop_slice`.
+        // Non-blocking try_lock: if flush() is mid-drain (<10us), emit smooth decay immediately.
+        let consumer_guard = shared.consumer_lock.try_lock();
+        let batch_cap_samples = self.pop_scratch.len();
 
-            if popped_all {
-                if self.in_underrun {
-                    self.in_underrun = false;
-                    self.fade_in_remaining = self.ramp_frames;
-                }
-
-                let fade_in = if self.fade_in_remaining > 0 {
-                    let progress = (self.ramp_frames - self.fade_in_remaining + 1) as f32
-                        / (self.ramp_frames as f32);
-                    self.fade_in_remaining -= 1;
-                    Self::cosine_ramp(progress)
+        for chunk_out in output[cursor..].chunks_mut(batch_cap_samples) {
+            let total_frames = chunk_out.len().div_ceil(ch);
+            let popped_frames = if consumer_guard.is_ok() {
+                let avail_frames = shared.ring.len_consumer() / ch;
+                let frames_to_pop = total_frames.min(avail_frames);
+                if frames_to_pop > 0 {
+                    let popped_samples = shared
+                        .ring
+                        .pop_slice(&mut self.pop_scratch[..frames_to_pop * ch]);
+                    popped_samples / ch
                 } else {
-                    1.0
-                };
-
-                let total_gain = self.current_gain * fade_in;
-                for (c, dst) in frame_out.iter_mut().enumerate() {
-                    let raw = self.prev_frame[c];
-                    let scaled = if raw.is_finite() { raw * total_gain } else { 0.0 };
-                    let final_sample = if total_gain > 1.0 {
-                        soft_clip_sample(scaled)
-                    } else {
-                        scaled.clamp(-1.0, 1.0)
-                    };
-                    self.prev_frame[c] = final_sample;
-                    *dst = T::from_sample(final_sample);
+                    0
                 }
             } else {
-                // Underrun or ring draining during flush: smoothly decay previous sample to 0.
-                self.in_underrun = true;
-                for (c, dst) in frame_out.iter_mut().enumerate() {
-                    let decayed = self.prev_frame[c] * 0.85;
-                    self.prev_frame[c] = if decayed.abs() < 1e-5 { 0.0 } else { decayed };
-                    *dst = T::from_sample(self.prev_frame[c].clamp(-1.0, 1.0));
+                0
+            };
+
+            for (frame_idx, frame_out) in chunk_out.chunks_mut(ch).enumerate() {
+                // Smooth gain per frame to eliminate zipper noise on volume/mute changes.
+                let diff = target_gain - self.current_gain;
+                if diff.abs() <= gain_slew {
+                    self.current_gain = target_gain;
+                } else {
+                    self.current_gain += diff.signum() * gain_slew;
+                }
+
+                if frame_idx < popped_frames {
+                    let src_base = frame_idx * ch;
+                    if self.in_underrun {
+                        self.in_underrun = false;
+                        self.fade_in_remaining = self.ramp_frames;
+                    }
+
+                    let fade_in = if self.fade_in_remaining > 0 {
+                        let progress = (self.ramp_frames - self.fade_in_remaining + 1) as f32
+                            / (self.ramp_frames as f32);
+                        self.fade_in_remaining -= 1;
+                        Self::cosine_ramp(progress)
+                    } else {
+                        1.0
+                    };
+
+                    let total_gain = self.current_gain * fade_in;
+                    for (c, dst) in frame_out.iter_mut().enumerate() {
+                        let raw = self.pop_scratch[src_base + c];
+                        let scaled = if raw.is_finite() { raw * total_gain } else { 0.0 };
+                        let final_sample = if total_gain > 1.0 {
+                            soft_clip_sample(scaled)
+                        } else {
+                            scaled.clamp(-1.0, 1.0)
+                        };
+                        self.prev_frame[c] = final_sample;
+                        *dst = T::from_sample(final_sample);
+                    }
+                } else {
+                    // Underrun or ring draining during flush: smoothly decay previous sample to 0.
+                    self.in_underrun = true;
+                    for (c, dst) in frame_out.iter_mut().enumerate() {
+                        let decayed = self.prev_frame[c] * 0.85;
+                        self.prev_frame[c] = if decayed.abs() < 1e-5 { 0.0 } else { decayed };
+                        *dst = T::from_sample(self.prev_frame[c].clamp(-1.0, 1.0));
+                    }
                 }
             }
         }
@@ -312,6 +332,9 @@ struct CpalRingEngine {
     resampler: Option<LinearResampler>,
     channel_scratch: Vec<f32>,
     resample_scratch: Vec<f32>,
+    /// Lossless overflow tail buffer for resampled device samples when output slightly exceeds free ring space.
+    pending_device_samples: Vec<f32>,
+    pending_offset: usize,
 }
 
 impl CpalRingEngine {
@@ -352,7 +375,47 @@ impl CpalRingEngine {
             resampler,
             channel_scratch: Vec::with_capacity(4096),
             resample_scratch: Vec::with_capacity(4096),
+            pending_device_samples: Vec::with_capacity(256),
+            pending_offset: 0,
         })
+    }
+
+    /// Drains any buffered resampler overflow tail into the ring buffer in frame-aligned batches.
+    fn drain_pending_device_samples(&mut self) -> usize {
+        if self.pending_offset >= self.pending_device_samples.len() {
+            self.pending_device_samples.clear();
+            self.pending_offset = 0;
+            return 0;
+        }
+
+        let dev_ch = self.device_channels as usize;
+        let free_dev_samples =
+            CPAL_RING_CAPACITY.saturating_sub(self.shared.ring.len_producer());
+        let free_aligned = (free_dev_samples / dev_ch) * dev_ch;
+        if free_aligned == 0 {
+            return 0;
+        }
+
+        let remaining = &self.pending_device_samples[self.pending_offset..];
+        let to_push = ((remaining.len().min(free_aligned)) / dev_ch) * dev_ch;
+        if to_push == 0 {
+            return 0;
+        }
+
+        let pushed = self.shared.ring.push_slice(&remaining[..to_push]);
+        self.pending_offset += pushed;
+        if self.pending_offset >= self.pending_device_samples.len() {
+            self.pending_device_samples.clear();
+            self.pending_offset = 0;
+        }
+        pushed
+    }
+
+    #[inline]
+    fn pending_device_sample_count(&self) -> usize {
+        self.pending_device_samples
+            .len()
+            .saturating_sub(self.pending_offset)
     }
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<usize, AudioSinkError> {
@@ -362,6 +425,12 @@ impl CpalRingEngine {
             ));
         }
 
+        // Flush any previously buffered resampler tail samples before accepting new input.
+        self.drain_pending_device_samples();
+        if self.pending_device_sample_count() > 0 {
+            return Ok(0);
+        }
+
         let in_ch = self.input_channels as usize;
         let dev_ch = self.device_channels as usize;
         let total_input_frames = samples.len() / in_ch;
@@ -369,7 +438,8 @@ impl CpalRingEngine {
             return Ok(0);
         }
 
-        let free_dev_samples = CPAL_RING_CAPACITY.saturating_sub(self.shared.ring.len());
+        let free_dev_samples =
+            CPAL_RING_CAPACITY.saturating_sub(self.shared.ring.len_producer());
         let free_dev_frames = free_dev_samples / dev_ch;
         if free_dev_frames == 0 {
             return Ok(0);
@@ -380,28 +450,17 @@ impl CpalRingEngine {
         } else {
             let scaled = (free_dev_frames as u64 * self.input_sample_rate as u64)
                 / (self.device_sample_rate as u64);
-            // Reserve 2 frames of rounding margin when upsampling/downsampling.
-            (scaled as usize).saturating_sub(2)
+            (scaled as usize).max(1)
         };
-
-        if max_input_frames == 0 {
-            return Ok(0);
-        }
 
         let frames_to_write = total_input_frames.min(max_input_frames);
         let input_slice = &samples[..frames_to_write * in_ch];
 
-        // Step 1: Fast zero-copy path when input and device formats match identically.
+        // Step 1: Fast zero-copy batch path when input and device formats match identically.
         if self.device_channels == self.input_channels
             && self.device_sample_rate == self.input_sample_rate
         {
-            let mut pushed = 0usize;
-            for &s in input_slice {
-                if self.shared.ring.try_push(s).is_err() {
-                    break;
-                }
-                pushed += 1;
-            }
+            let pushed = self.shared.ring.push_slice(input_slice);
             return Ok(pushed);
         }
 
@@ -426,14 +485,21 @@ impl CpalRingEngine {
             ch_adapted
         };
 
-        let mut pushed = 0usize;
-        for &s in final_samples {
-            if self.shared.ring.try_push(s).is_err() {
-                break;
-            }
-            pushed += 1;
+        // Push frame-aligned batch directly into the ring; buffer any resampler tail losslessly.
+        let free_now = CPAL_RING_CAPACITY.saturating_sub(self.shared.ring.len_producer());
+        let direct_limit = ((final_samples.len().min(free_now)) / dev_ch) * dev_ch;
+        let pushed = if direct_limit > 0 {
+            self.shared.ring.push_slice(&final_samples[..direct_limit])
+        } else {
+            0
+        };
+
+        if pushed < final_samples.len() {
+            self.pending_device_samples.clear();
+            self.pending_offset = 0;
+            self.pending_device_samples
+                .extend_from_slice(&final_samples[pushed..]);
         }
-        let _ = pushed;
 
         Ok(frames_to_write * in_ch)
     }
@@ -469,12 +535,15 @@ impl CpalRingEngine {
         if let Some(ref resampler) = self.resampler {
             resampler.reset();
         }
+        self.pending_device_samples.clear();
+        self.pending_offset = 0;
         let _guard = self
             .shared
             .consumer_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while self.shared.ring.try_pop().is_some() {}
+        let mut discard = [0.0f32; 1024];
+        while self.shared.ring.pop_slice(&mut discard) > 0 {}
         Ok(())
     }
 
@@ -502,7 +571,12 @@ impl CpalRingEngine {
     }
 
     fn queued_frames_device(&self) -> u64 {
-        (self.shared.ring.len() / (self.device_channels as usize)) as u64
+        let total_samples = self
+            .shared
+            .ring
+            .len_producer()
+            .saturating_add(self.pending_device_sample_count());
+        (total_samples / (self.device_channels as usize)) as u64
     }
 
     fn queued_ms(&self) -> u64 {
@@ -515,14 +589,19 @@ impl CpalRingEngine {
     }
 
     fn available_frames(&self) -> usize {
-        let free_dev_samples = CPAL_RING_CAPACITY.saturating_sub(self.shared.ring.len());
+        let occupied = self
+            .shared
+            .ring
+            .len_producer()
+            .saturating_add(self.pending_device_sample_count());
+        let free_dev_samples = CPAL_RING_CAPACITY.saturating_sub(occupied);
         let free_dev_frames = free_dev_samples / (self.device_channels as usize);
         if self.device_sample_rate == self.input_sample_rate {
             free_dev_frames
         } else {
             let scaled = (free_dev_frames as u64 * self.input_sample_rate as u64)
                 / (self.device_sample_rate as u64);
-            (scaled as usize).saturating_sub(2)
+            scaled as usize
         }
     }
 }
@@ -1518,5 +1597,84 @@ mod tests {
             u16_out[256] > u16::EQUILIBRIUM,
             "u16 output must shift positively above equilibrium"
         );
+    }
+
+    #[test]
+    fn test_cpal_engine_resampler_tail_no_drop() {
+        // Upsampling 44.1 kHz stereo -> 48 kHz stereo across full ring capacity boundaries.
+        // Every resampled output sample must be delivered losslessly via pending tail buffering.
+        let mut engine = CpalRingEngine::new(44_100, 2, 48_000, 2, 512).unwrap();
+        let ref_resampler = LinearResampler::new(44_100, 48_000, 2).unwrap();
+
+        // Build a deterministic 20,000 stereo-frame ramp (> CPAL_RING_CAPACITY/2 after upsampling)
+        let total_in_frames = 20_000usize;
+        let mut input = Vec::with_capacity(total_in_frames * 2);
+        for f in 0..total_in_frames {
+            let v = ((f as f32) / (total_in_frames as f32)) * 0.8 - 0.4;
+            input.push(v);
+            input.push(-v);
+        }
+
+        let expected = ref_resampler.resample(&input).unwrap();
+        let mut observed = Vec::with_capacity(expected.len());
+        let mut drain_buf = vec![0.0f32; 1024];
+
+        // Write in odd-sized chunks that repeatedly saturate the ring buffer and trigger tail buffering
+        let mut in_pos = 0usize;
+        while in_pos < input.len() {
+            let chunk_end = (in_pos + 7_778).min(input.len());
+            let written = engine.write_samples(&input[in_pos..chunk_end]).unwrap();
+            assert_eq!(written % 2, 0, "accepted samples must remain frame-aligned");
+            in_pos += written;
+
+            // Drain some frames from the ring when full or partially filled
+            let popped = engine.shared.ring.pop_slice(&mut drain_buf);
+            observed.extend_from_slice(&drain_buf[..popped]);
+        }
+
+        // Flush any remaining pending tail samples into the ring and drain completely
+        loop {
+            engine.drain_pending_device_samples();
+            let popped = engine.shared.ring.pop_slice(&mut drain_buf);
+            if popped > 0 {
+                observed.extend_from_slice(&drain_buf[..popped]);
+            } else if engine.pending_device_sample_count() == 0 {
+                break;
+            }
+        }
+
+        assert_eq!(
+            observed.len(),
+            expected.len(),
+            "zero resampled samples may be dropped across ring saturation boundaries"
+        );
+        for (i, (&got, &want)) in observed.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-5,
+                "sample mismatch at index {i}: got={got}, want={want}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cpal_callback_large_batch_and_mid_buffer_underrun() {
+        let mut engine = CpalRingEngine::new(48_000, 2, 48_000, 2, 512).unwrap();
+        let mut cb = CallbackState::new(48_000, 2);
+
+        // Write 3,000 stereo frames (6,000 samples > single pop_scratch batch of 4,096)
+        let input = vec![0.4f32; 6_000];
+        assert_eq!(engine.write_samples(&input).unwrap(), 6_000);
+
+        // Request 4,000 stereo frames (8,000 samples): first 3,000 valid, last 1,000 decay to 0
+        let mut out = vec![0.0f32; 8_000];
+        cb.fill_output(&engine.shared, &mut out);
+
+        assert!((out[0] - 0.4).abs() < 1e-5);
+        assert!((out[5_998] - 0.4).abs() < 1e-5);
+        // Frame 3,000 enters underrun decay (0.4 * 0.85 = 0.34)
+        assert!((out[6_000] - 0.34).abs() < 1e-4);
+        // By end of buffer, decayed cleanly to 0.0
+        assert_eq!(out[7_998], 0.0);
+        assert!(cb.in_underrun);
     }
 }

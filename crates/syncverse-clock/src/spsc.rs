@@ -108,16 +108,38 @@ impl<T, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
         CAPACITY
     }
 
-    /// Returns the current number of occupied items.
+    /// Returns the current number of occupied items using `Ordering::Acquire` on both indices.
+    ///
+    /// Safe to invoke from either the producer or consumer thread without inverted memory ordering.
     pub fn len(&self) -> usize {
+        let head = self.head.0.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    /// Returns the current number of occupied items as observed by the producer thread.
+    ///
+    /// Loads `head` with `Ordering::Relaxed` (owned by producer) and `tail` with `Ordering::Acquire`.
+    #[inline]
+    pub fn len_producer(&self) -> usize {
         let head = self.head.0.load(Ordering::Relaxed);
         let tail = self.tail.0.load(Ordering::Acquire);
         head.wrapping_sub(tail)
     }
 
+    /// Returns the current number of occupied items as observed by the consumer thread.
+    ///
+    /// Loads `tail` with `Ordering::Relaxed` (owned by consumer) and `head` with `Ordering::Acquire`.
+    #[inline]
+    pub fn len_consumer(&self) -> usize {
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
     /// Returns true if the buffer contains zero items.
     pub fn is_empty(&self) -> bool {
-        self.head.0.load(Ordering::Relaxed) == self.tail.0.load(Ordering::Acquire)
+        self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
     }
 
     /// Returns memory offset difference between head and tail to verify 128-byte cache-line separation.
@@ -125,6 +147,106 @@ impl<T, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
         let head_addr = &self.head as *const _ as usize;
         let tail_addr = &self.tail as *const _ as usize;
         head_addr.abs_diff(tail_addr)
+    }
+}
+
+impl<T: Copy, const CAPACITY: usize> SpscRingBuffer<T, CAPACITY> {
+    /// Pushes as many items as fit from `src` into the ring buffer in a single batch.
+    ///
+    /// Performs at most two contiguous slice copies (for wrap-around) and publishes the
+    /// updated producer index with a single `Ordering::Release` store.
+    ///
+    /// Returns the number of items actually pushed (`0..=src.len()`).
+    pub fn push_slice(&self, src: &[T]) -> usize {
+        if src.is_empty() {
+            return 0;
+        }
+
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let occupied = head.wrapping_sub(tail);
+        let free = CAPACITY.saturating_sub(occupied);
+        let count = src.len().min(free);
+        if count == 0 {
+            return 0;
+        }
+
+        let start_idx = head & (CAPACITY - 1);
+        let first_len = count.min(CAPACITY - start_idx);
+        let second_len = count - first_len;
+
+        // SAFETY:
+        // - SPSC invariant guarantees only the producer writes to `[head, head + count)`.
+        // - `occupied + count <= CAPACITY`, so written slots are disjoint from consumer's live `[tail, head)`.
+        // - `UnsafeCell<MaybeUninit<T>>` is `#[repr(transparent)]` over `T`, so `[UnsafeCell<MaybeUninit<T>>]`
+        //   has identical size, alignment, and stride to `[T]`.
+        // - `UnsafeCell::raw_get` preserves full slice provenance without forming aliasing references.
+        // - `start_idx + first_len <= CAPACITY` and `second_len <= start_idx`, so both ranges are
+        //   in-bounds and non-overlapping with `src`.
+        // - Consumer cannot observe these slots until `head` is published via `Ordering::Release`.
+        unsafe {
+            let base = self.slots.as_ptr();
+            let first_dst = UnsafeCell::raw_get(base.add(start_idx)).cast::<T>();
+            std::ptr::copy_nonoverlapping(src.as_ptr(), first_dst, first_len);
+            if second_len > 0 {
+                let second_dst = UnsafeCell::raw_get(base).cast::<T>();
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first_len), second_dst, second_len);
+            }
+        }
+
+        self.head.0.store(head.wrapping_add(count), Ordering::Release);
+        count
+    }
+
+    /// Pops as many available items as fit into `dst` from the ring buffer in a single batch.
+    ///
+    /// Performs at most two contiguous slice copies (for wrap-around) and publishes the
+    /// updated consumer index with a single `Ordering::Release` store.
+    ///
+    /// Returns the number of items actually popped (`0..=dst.len()`).
+    pub fn pop_slice(&self, dst: &mut [T]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        let available = head.wrapping_sub(tail);
+        let count = dst.len().min(available);
+        if count == 0 {
+            return 0;
+        }
+
+        let start_idx = tail & (CAPACITY - 1);
+        let first_len = count.min(CAPACITY - start_idx);
+        let second_len = count - first_len;
+
+        // SAFETY:
+        // - SPSC invariant guarantees only the consumer reads `[tail, tail + count)`.
+        // - `head` was loaded with `Ordering::Acquire`, synchronizing with the producer's
+        //   `Ordering::Release` store, so all `count` slots are initialized.
+        // - `UnsafeCell<MaybeUninit<T>>` is `#[repr(transparent)]` over `T`, and `UnsafeCell::raw_get`
+        //   preserves full slice provenance without creating aliasing references.
+        // - `start_idx + first_len <= CAPACITY` and `second_len <= start_idx`, so both ranges are
+        //   in-bounds and non-overlapping with `dst`.
+        // - `T: Copy`, so copying values out cannot cause double-drop; producer cannot overwrite
+        //   freed slots until `tail` is published via `Ordering::Release`.
+        unsafe {
+            let base = self.slots.as_ptr();
+            let first_src = UnsafeCell::raw_get(base.add(start_idx)).cast::<T>() as *const T;
+            std::ptr::copy_nonoverlapping(first_src, dst.as_mut_ptr(), first_len);
+            if second_len > 0 {
+                let second_src = UnsafeCell::raw_get(base).cast::<T>() as *const T;
+                std::ptr::copy_nonoverlapping(
+                    second_src,
+                    dst.as_mut_ptr().add(first_len),
+                    second_len,
+                );
+            }
+        }
+
+        self.tail.0.store(tail.wrapping_add(count), Ordering::Release);
+        count
     }
 }
 
@@ -221,5 +343,95 @@ mod tests {
         for (idx, &item) in received.iter().enumerate() {
             assert_eq!(item, idx);
         }
+    }
+
+    #[test]
+    fn test_push_pop_slice_wraparound_and_bounds() {
+        let buf = SpscRingBuffer::<u32, 16>::new();
+        assert_eq!(buf.len_producer(), 0);
+        assert_eq!(buf.len_consumer(), 0);
+
+        // Empty slice no-ops
+        assert_eq!(buf.push_slice(&[]), 0);
+        assert_eq!(buf.pop_slice(&mut []), 0);
+
+        // Push 10, pop 6 -> head=10, tail=6
+        let a: Vec<u32> = (0..10).collect();
+        assert_eq!(buf.push_slice(&a), 10);
+        assert_eq!(buf.len_producer(), 10);
+        assert_eq!(buf.len_consumer(), 10);
+
+        let mut out = [0u32; 6];
+        assert_eq!(buf.pop_slice(&mut out), 6);
+        assert_eq!(out, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(buf.len(), 4);
+
+        // Push 15 items when only 12 fit -> wraps across slot 15 -> 0..5, returns 12
+        let b: Vec<u32> = (10..25).collect();
+        assert_eq!(buf.push_slice(&b), 12);
+        assert_eq!(buf.len_producer(), 16);
+        assert_eq!(buf.len_consumer(), 16);
+
+        // Buffer full -> push_slice returns 0
+        assert_eq!(buf.push_slice(&[999]), 0);
+
+        // Pop all 16 across wrap boundary in one call
+        let mut full = [0u32; 20];
+        assert_eq!(buf.pop_slice(&mut full), 16);
+        let expected: Vec<u32> = (6..22).collect();
+        assert_eq!(&full[..16], expected.as_slice());
+        assert!(buf.is_empty());
+        assert_eq!(buf.pop_slice(&mut full), 0);
+    }
+
+    #[test]
+    fn test_concurrent_batch_spsc() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let buf = Arc::new(SpscRingBuffer::<u32, 256>::new());
+        let prod_buf = Arc::clone(&buf);
+        let total = 200_000u32;
+
+        let producer = thread::spawn(move || {
+            let mut next = 0u32;
+            let mut batch = [0u32; 37];
+            while next < total {
+                let n = ((total - next) as usize).min(batch.len());
+                for (i, slot) in batch[..n].iter_mut().enumerate() {
+                    *slot = next + i as u32;
+                }
+                let mut offset = 0;
+                while offset < n {
+                    let pushed = prod_buf.push_slice(&batch[offset..n]);
+                    if pushed == 0 {
+                        std::hint::spin_loop();
+                    } else {
+                        offset += pushed;
+                    }
+                }
+                next += n as u32;
+            }
+        });
+
+        let consumer = thread::spawn(move || {
+            let mut expected = 0u32;
+            let mut recv = [0u32; 53];
+            while expected < total {
+                let popped = buf.pop_slice(&mut recv);
+                if popped == 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                for &val in &recv[..popped] {
+                    assert_eq!(val, expected, "FIFO mismatch in batch SPSC");
+                    expected += 1;
+                }
+            }
+            expected
+        });
+
+        producer.join().unwrap();
+        assert_eq!(consumer.join().unwrap(), total);
     }
 }
