@@ -895,6 +895,7 @@ impl Demuxer for EbmlDemuxer {
             tracks: self.tracks.clone(),
             chapters: Vec::new(),
             replay_gain: None,
+            font_attachments: Vec::new(),
         };
 
         self.info = Some(info.clone());

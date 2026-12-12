@@ -4,6 +4,7 @@ pub mod ass;
 pub mod microdvd;
 pub mod scanner;
 pub mod srt;
+pub mod style;
 pub mod vtt;
 
 pub use ass::{
@@ -18,6 +19,11 @@ pub use scanner::{
     SUBTITLE_EXTENSIONS,
 };
 pub use srt::{clean_srt_text, parse_srt, parse_srt_timestamp};
+pub use style::{
+    parse_ass_color, parse_ass_styled_text, parse_html_color, parse_markup_styled_text,
+    parse_srt_styled_text, parse_vtt_styled_text, StyledSubtitleText, SubtitleAlignment,
+    SubtitleStyleSpan,
+};
 pub use vtt::{clean_vtt_text, parse_vtt, parse_vtt_timestamp};
 
 /// Strongly typed errors encountered during subtitle parsing and demuxing.
