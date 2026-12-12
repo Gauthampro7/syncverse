@@ -201,6 +201,231 @@ impl AudioDynamicsCompressor {
     }
 }
 
+/// Night Mode compressor threshold in dBFS (`-18.0` dB).
+pub const NIGHT_MODE_THRESHOLD_DB: f32 = -18.0;
+
+/// Night Mode compression ratio (`4.0`, i.e. 4:1).
+pub const NIGHT_MODE_RATIO: f32 = 4.0;
+
+/// Night Mode compressor attack time in milliseconds (`5.0` ms).
+pub const NIGHT_MODE_ATTACK_MS: f32 = 5.0;
+
+/// Night Mode compressor release time in milliseconds (`120.0` ms).
+pub const NIGHT_MODE_RELEASE_MS: f32 = 120.0;
+
+/// Night Mode post-compression makeup gain in decibels (`+6.0` dB).
+pub const NIGHT_MODE_MAKEUP_GAIN_DB: f32 = 6.0;
+
+/// Night Mode true-peak limiter ceiling (`0.98`, approx `-0.175` dBFS).
+pub const NIGHT_MODE_PEAK_CEILING: f32 = 0.98;
+
+/// Speech-presence peaking filter center frequency in Hertz (geometric mean of 300 Hz – 3 kHz).
+pub const NIGHT_MODE_SPEECH_CENTER_HZ: f32 = 950.0;
+
+/// Speech-presence peaking filter Q factor spanning the 300 Hz – 3 kHz vocal band.
+pub const NIGHT_MODE_SPEECH_Q: f32 = 0.6;
+
+/// Speech-presence peaking filter gain in decibels (`+3.5` dB).
+pub const NIGHT_MODE_SPEECH_BOOST_DB: f32 = 3.5;
+
+/// Constructs a Night Mode compressor preset (`-18 dB` threshold, `4:1` ratio, `5 ms` attack,
+/// `120 ms` release, `+6 dB` makeup gain).
+impl AudioDynamicsCompressor {
+    /// Creates an [`AudioDynamicsCompressor`] tuned for late-night viewing: lifts quiet whispers
+    /// by `+6 dB` while gently taming loud explosions above `-18 dBFS` at a `4:1` ratio.
+    pub fn night_mode(sample_rate: u32) -> Self {
+        Self::new(
+            NIGHT_MODE_THRESHOLD_DB,
+            NIGHT_MODE_RATIO,
+            NIGHT_MODE_ATTACK_MS,
+            NIGHT_MODE_RELEASE_MS,
+            NIGHT_MODE_MAKEUP_GAIN_DB,
+            sample_rate,
+        )
+    }
+}
+
+/// Zero-allocation peaking biquad filter (Direct Form II Transposed) used by [`NightModeProcessor`]
+/// to emphasize the 300 Hz – 3 kHz speech presence band.
+#[derive(Debug, Clone, PartialEq)]
+struct SpeechPresenceBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
+}
+
+impl SpeechPresenceBiquad {
+    /// Computes Audio EQ Cookbook peaking EQ coefficients in `f64` precision.
+    fn new(sample_rate: u32, center_hz: f32, q: f32, gain_db: f32) -> Self {
+        let sr = (sample_rate.max(8000)) as f64;
+        // Clamp center frequency safely below Nyquist.
+        let f0 = (center_hz as f64).clamp(20.0, sr * 0.45);
+        let q = (q as f64).max(0.1);
+        let a = 10.0_f64.powf(gain_db as f64 / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * f0 / sr;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z1_l: 0.0,
+            z2_l: 0.0,
+            z1_r: 0.0,
+            z2_r: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
+    #[inline(always)]
+    fn process_left(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x as f64 } else { 0.0 };
+        let y = self.b0 * x + self.z1_l;
+        self.z1_l = self.b1 * x - self.a1 * y + self.z2_l;
+        self.z2_l = self.b2 * x - self.a2 * y;
+        y as f32
+    }
+
+    #[inline(always)]
+    fn process_right(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x as f64 } else { 0.0 };
+        let y = self.b0 * x + self.z1_r;
+        self.z1_r = self.b1 * x - self.a1 * y + self.z2_r;
+        self.z2_r = self.b2 * x - self.a2 * y;
+        y as f32
+    }
+}
+
+/// Smooth $C^1$ soft-knee ceiling limiter strictly bounded within `[-0.98, 0.98]`.
+///
+/// Passes samples with `|s| <= 0.90` unchanged and smoothly saturates peaks above `0.90`
+/// asymptotically toward `NIGHT_MODE_PEAK_CEILING` (`0.98`). Non-finite inputs return `0.0`.
+#[inline(always)]
+fn night_mode_ceiling_limit(s: f32) -> f32 {
+    const KNEE: f32 = 0.90;
+    const CEILING: f32 = NIGHT_MODE_PEAK_CEILING;
+    const HEADROOM: f32 = CEILING - KNEE;
+    if !s.is_finite() {
+        return 0.0;
+    }
+    if s.abs() <= KNEE {
+        s
+    } else if s > KNEE {
+        (KNEE + HEADROOM * ((s - KNEE) / HEADROOM).tanh()).min(CEILING)
+    } else {
+        (-KNEE - HEADROOM * ((-s - KNEE) / HEADROOM).tanh()).max(-CEILING)
+    }
+}
+
+/// Late-night dialogue-boost and dynamic-range-control DSP processor.
+///
+/// Combines three zero-allocation stages for comfortable low-volume movie watching:
+/// 1. **Speech-Presence Boost**: A peaking EQ centered at ~950 Hz (`Q = 0.6`, `+3.5 dB`) covering
+///    the `300 Hz – 3 kHz` vocal intelligibility band without boosting sub-bass rumble.
+/// 2. **Night Mode Dynamics Compressor**: `-18 dB` threshold, `4:1` ratio, `5 ms` attack, `120 ms`
+///    release, and `+6 dB` makeup gain (`AudioDynamicsCompressor::night_mode`).
+/// 3. **True-Peak Ceiling Limiter**: Smooth $C^1$ saturation strictly bounding every output sample
+///    within `[-0.98, 0.98]` so sudden explosion transients never clip or startle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NightModeProcessor {
+    enabled: bool,
+    speech_filter: SpeechPresenceBiquad,
+    compressor: AudioDynamicsCompressor,
+}
+
+impl NightModeProcessor {
+    /// Creates a new enabled [`NightModeProcessor`] configured for `sample_rate` Hz.
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            enabled: true,
+            speech_filter: SpeechPresenceBiquad::new(
+                sample_rate,
+                NIGHT_MODE_SPEECH_CENTER_HZ,
+                NIGHT_MODE_SPEECH_Q,
+                NIGHT_MODE_SPEECH_BOOST_DB,
+            ),
+            compressor: AudioDynamicsCompressor::night_mode(sample_rate),
+        }
+    }
+
+    /// Enables or disables Night Mode processing. When disabled, `process` / `process_mono`
+    /// act as a zero-cost pass-through.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.reset();
+        }
+    }
+
+    /// Returns `true` when Night Mode processing is active.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Resets the internal speech-presence filter delay lines and compressor envelope to silence.
+    pub fn reset(&mut self) {
+        self.speech_filter.reset();
+        self.compressor.reset();
+    }
+
+    /// Processes an in-place interleaved stereo buffer (`[L, R, L, R, ...]`) with zero allocations.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        let (chunks, remainder) = samples.as_chunks_mut::<2>();
+        for [left, right] in chunks {
+            *left = self.speech_filter.process_left(*left);
+            *right = self.speech_filter.process_right(*right);
+        }
+        for s in remainder {
+            *s = self.speech_filter.process_left(*s);
+        }
+
+        self.compressor.process(samples);
+
+        for s in samples.iter_mut() {
+            *s = night_mode_ceiling_limit(*s);
+        }
+    }
+
+    /// Processes an in-place mono audio buffer with zero allocations.
+    pub fn process_mono(&mut self, samples: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        for s in samples.iter_mut() {
+            *s = self.speech_filter.process_left(*s);
+        }
+        self.compressor.process_mono(samples);
+        for s in samples.iter_mut() {
+            *s = night_mode_ceiling_limit(*s);
+        }
+    }
+}
+
 /// Constant-power stereo panning operator conforming to the $3\text{ dB}$ panning law.
 ///
 /// Ensures perceptual volume remains identical regardless of left/right pan position ($L^2 + R^2 = 1.0$).
@@ -351,5 +576,130 @@ mod tests {
         assert_eq!(samples[2], 0.0);
         assert!(samples[3].is_finite());
         assert_eq!(samples[4], 0.0);
+    }
+
+    #[test]
+    fn test_night_mode_lifts_quiet_dialogue_and_emphasizes_speech_band() {
+        let sr = 48_000u32;
+        let frames = 4800; // 100 ms
+
+        // Quiet 1 kHz dialogue whisper (-26 dBFS, peak 0.05) in stereo
+        let make_stereo_sine = |freq_hz: f32, amp: f32| -> Vec<f32> {
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = i as f32 / sr as f32;
+                let s = amp * (2.0 * std::f32::consts::PI * freq_hz * t).sin();
+                buf.push(s);
+                buf.push(s);
+            }
+            buf
+        };
+
+        let mut speech = make_stereo_sine(1000.0, 0.05);
+        let speech_in_rms = calculate_rms(&speech);
+
+        let mut proc_speech = NightModeProcessor::new(sr);
+        proc_speech.process(&mut speech);
+        // Evaluate steady-state second half
+        let speech_out_rms = calculate_rms(&speech[frames..]);
+
+        // Quiet dialogue must be lifted substantially (+6 dB makeup + ~3.5 dB presence boost -> >2.2x RMS)
+        assert!(
+            speech_out_rms > speech_in_rms * 2.2,
+            "expected quiet 1kHz dialogue to be lifted >2.2x: in_rms={speech_in_rms}, out_rms={speech_out_rms}"
+        );
+
+        // Compare against quiet 60 Hz sub-bass rumble at the same amplitude:
+        // Speech band (1 kHz) must receive noticeably more boost than 60 Hz rumble.
+        let mut bass = make_stereo_sine(60.0, 0.05);
+        let bass_in_rms = calculate_rms(&bass);
+        let mut proc_bass = NightModeProcessor::new(sr);
+        proc_bass.process(&mut bass);
+        let bass_out_rms = calculate_rms(&bass[frames..]);
+
+        let speech_gain = speech_out_rms / speech_in_rms;
+        let bass_gain = bass_out_rms / bass_in_rms;
+        assert!(
+            speech_gain > bass_gain * 1.25,
+            "1kHz speech gain ({speech_gain:.2}x) should exceed 60Hz bass gain ({bass_gain:.2}x)"
+        );
+    }
+
+    #[test]
+    fn test_night_mode_bounds_loud_explosion_peaks_under_098() {
+        let sr = 48_000u32;
+        let frames = 4800; // 100 ms
+        let mut proc = NightModeProcessor::new(sr);
+
+        // Loud 0 dBFS explosion burst (1.0 amplitude) plus extreme +6 dB overshoot transient (2.0)
+        let mut explosion = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / sr as f32;
+            let amp = if i < 200 { 2.0 } else { 1.0 };
+            let s = amp * (2.0 * std::f32::consts::PI * 1000.0 * t).sin();
+            explosion.push(s);
+            explosion.push(s);
+        }
+
+        proc.process(&mut explosion);
+
+        // Every single sample (including initial transient) must stay strictly <= 0.98
+        let overall_peak = calculate_peak(&explosion);
+        assert!(
+            overall_peak <= NIGHT_MODE_PEAK_CEILING,
+            "explosion peak {overall_peak} exceeded ceiling {}",
+            NIGHT_MODE_PEAK_CEILING
+        );
+
+        // Steady-state loud signal should be compressed well below 0 dBFS
+        let steady_peak = calculate_peak(&explosion[frames..]);
+        assert!(
+            steady_peak < 0.75,
+            "steady-state loud explosion should be compressed well below 0.75, got {steady_peak}"
+        );
+    }
+
+    #[test]
+    fn test_night_mode_compressor_preset_and_bypass_and_nan_safety() {
+        let sr = 48_000u32;
+        let mut comp = AudioDynamicsCompressor::night_mode(sr);
+        assert!((comp.threshold_db - NIGHT_MODE_THRESHOLD_DB).abs() < 1e-6);
+        assert!((comp.ratio - NIGHT_MODE_RATIO).abs() < 1e-6);
+
+        // Quiet mono sample below -18 dB should get +6 dB (~1.995x) makeup gain
+        let mut quiet = vec![0.02f32; 256];
+        comp.process_mono(&mut quiet);
+        assert!(
+            quiet[200] > 0.038 && quiet[200] < 0.042,
+            "expected ~2x makeup gain on quiet mono signal, got {}",
+            quiet[200]
+        );
+
+        // Bypass when disabled
+        let mut proc = NightModeProcessor::new(sr);
+        proc.set_enabled(false);
+        assert!(!proc.is_enabled());
+        let original = vec![0.05, -0.05, 0.99, -0.99];
+        let mut buf = original.clone();
+        proc.process(&mut buf);
+        assert_eq!(buf, original);
+
+        // Adversarial NaN / Inf handling must not poison filter state
+        proc.set_enabled(true);
+        let mut bad = vec![f32::NAN, f32::INFINITY, -f32::INFINITY, 5.0, -5.0, 0.05];
+        proc.process(&mut bad);
+        for &s in &bad {
+            assert!(s.is_finite(), "output sample must be finite, got {s}");
+            assert!(
+                s.abs() <= NIGHT_MODE_PEAK_CEILING,
+                "output sample {s} exceeded ceiling"
+            );
+        }
+
+        // Mono processing also bounds peaks <= 0.98
+        proc.reset();
+        let mut mono_loud = vec![3.0f32; 512];
+        proc.process_mono(&mut mono_loud);
+        assert!(calculate_peak(&mono_loud) <= NIGHT_MODE_PEAK_CEILING);
     }
 }

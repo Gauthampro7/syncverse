@@ -7,6 +7,10 @@ use ffmpeg_next as ffmpeg;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use syncverse_codecs::hwaccel::{
+    discover_drm_render_nodes, preferred_available_backend, probe_available_backends,
+    HwAccelBackend,
+};
 use syncverse_codecs::{
     DecoderBackend, HwFallbackReason, HwdecConfig, HwdecPolicy, UniversalVideoDecoder,
     VideoFrameRGBA, ENV_HWDEC, ENV_HWDEC_DEVICE,
@@ -58,10 +62,23 @@ fn h264_clip() -> PathBuf {
     .expect("ffmpeg must be able to encode H.264 test clip")
 }
 
-/// `vainfo` output when VA-API is usable on this machine.
+/// `vainfo` output when VA-API is usable on any discovered `/dev/dri/renderD*` node.
 fn vainfo() -> Option<String> {
-    if !Path::new("/dev/dri/renderD128").exists() {
+    let nodes = discover_drm_render_nodes();
+    if nodes.is_empty() {
         return None;
+    }
+    for node in &nodes {
+        let out = Command::new("vainfo")
+            .args(["--display", "drm", "--device"])
+            .arg(node)
+            .output()
+            .ok();
+        if let Some(o) = out {
+            if o.status.success() {
+                return Some(String::from_utf8_lossy(&o.stdout).into_owned());
+            }
+        }
     }
     let out = Command::new("vainfo").output().ok()?;
     if !out.status.success() {
@@ -154,6 +171,19 @@ fn assert_hw_matches_sw(clip: &Path) {
     }
     println!("{}: {} frames, worst mean-abs-diff {worst:.3}", clip.display(), hw.frames.len());
     assert!(worst <= 2.0, "mean abs diff {worst} > 2");
+}
+
+#[test]
+fn probe_backends_reports_platform_order_and_software_fallback() {
+    let probes = probe_available_backends();
+    assert!(!probes.is_empty());
+    assert_eq!(
+        probes.last().map(|p| p.backend),
+        Some(HwAccelBackend::Software)
+    );
+    assert!(probes.last().unwrap().available);
+    let selected = preferred_available_backend(&probes);
+    assert!(probes.iter().any(|p| p.backend == selected && p.available));
 }
 
 #[test]

@@ -168,6 +168,339 @@ impl HwdecConfig {
     }
 }
 
+/// Hardware decode backend family across desktop platforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HwAccelBackend {
+    /// Linux Video Acceleration API (VA-API) over DRM render nodes (`/dev/dri/renderD*`).
+    VaApi,
+    /// Cross-platform Vulkan Video hardware decoding.
+    Vulkan,
+    /// Windows Direct3D 11 Video Acceleration (D3D11VA).
+    D3d11va,
+    /// NVIDIA CUDA / NVDEC hardware decoding.
+    Cuda,
+    /// macOS Apple VideoToolbox hardware decoding.
+    VideoToolbox,
+    /// CPU software decoding fallback (always available).
+    Software,
+}
+
+impl HwAccelBackend {
+    /// Canonical lowercase identifier for this backend.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VaApi => "vaapi",
+            Self::Vulkan => "vulkan",
+            Self::D3d11va => "d3d11va",
+            Self::Cuda => "cuda",
+            Self::VideoToolbox => "videotoolbox",
+            Self::Software => "software",
+        }
+    }
+
+    /// Human-readable label for UI / diagnostics.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::VaApi => "VA-API",
+            Self::Vulkan => "Vulkan Video",
+            Self::D3d11va => "D3D11VA",
+            Self::Cuda => "CUDA / NVDEC",
+            Self::VideoToolbox => "VideoToolbox",
+            Self::Software => "Software",
+        }
+    }
+
+    /// Returns `true` for GPU hardware decode backends, `false` for [`Self::Software`].
+    pub fn is_hardware(self) -> bool {
+        self != Self::Software
+    }
+
+    /// Returns the preferred backend probe order for a given target OS identifier
+    /// (matching `std::env::consts::OS`, e.g. `"linux"`, `"windows"`, `"macos"`).
+    ///
+    /// [`HwAccelBackend::Software`] is always the final fallback entry.
+    pub fn preference_order_for_os(target_os: &str) -> &'static [Self] {
+        match target_os {
+            "linux" => &[Self::VaApi, Self::Vulkan, Self::Cuda, Self::Software],
+            "windows" => &[Self::D3d11va, Self::Vulkan, Self::Cuda, Self::Software],
+            "macos" => &[Self::VideoToolbox, Self::Vulkan, Self::Software],
+            _ => &[Self::Vulkan, Self::Software],
+        }
+    }
+
+    /// Returns the preferred backend probe order for the current host OS.
+    pub fn platform_preference_order() -> &'static [Self] {
+        Self::preference_order_for_os(std::env::consts::OS)
+    }
+
+    /// Maps this backend to its corresponding FFmpeg `AVHWDeviceType`, if hardware-backed.
+    fn ffmpeg_device_type(self) -> Option<ffmpeg::ffi::AVHWDeviceType> {
+        use ffmpeg::ffi::AVHWDeviceType as T;
+        match self {
+            Self::VaApi => Some(T::AV_HWDEVICE_TYPE_VAAPI),
+            Self::Vulkan => Some(T::AV_HWDEVICE_TYPE_VULKAN),
+            Self::D3d11va => Some(T::AV_HWDEVICE_TYPE_D3D11VA),
+            Self::Cuda => Some(T::AV_HWDEVICE_TYPE_CUDA),
+            Self::VideoToolbox => Some(T::AV_HWDEVICE_TYPE_VIDEOTOOLBOX),
+            Self::Software => None,
+        }
+    }
+}
+
+impl fmt::Display for HwAccelBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+/// Result of probing a single hardware decode backend on the current system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwAccelProbeResult {
+    /// The backend that was probed.
+    pub backend: HwAccelBackend,
+    /// `true` when the backend was detected as usable on this machine.
+    pub available: bool,
+    /// Primary OS device path associated with the backend (e.g. `/dev/dri/renderD128`), if any.
+    pub device_path: Option<PathBuf>,
+    /// Human-readable probe status or diagnostic reason when unavailable.
+    pub detail: String,
+}
+
+/// Discovers Linux DRM render nodes (`renderD<number>`) inside `dir`, sorted numerically by
+/// render node index (e.g. `renderD128`, `renderD129`, ..., `renderD1000`).
+///
+/// Ignores non-`renderD` files (such as `card0` or `controlD64`), malformed suffixes, and
+/// subdirectories. Returns an empty `Vec` if `dir` does not exist or cannot be read.
+pub fn discover_drm_render_nodes_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            // Skip directories (DRM render nodes are character devices, or regular files in tests).
+            if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            let suffix = name_str.strip_prefix("renderD")?;
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let index: u32 = suffix.parse().ok()?;
+            Some((index, entry.path()))
+        })
+        .collect();
+    nodes.sort_by(|(idx_a, path_a), (idx_b, path_b)| {
+        idx_a.cmp(idx_b).then_with(|| path_a.cmp(path_b))
+    });
+    nodes.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Discovers Linux DRM render nodes under `/dev/dri/renderD*` in numerically sorted order.
+///
+/// On hybrid-GPU laptops (e.g. Intel iGPU on `renderD128` + AMD/NVIDIA dGPU on `renderD129`),
+/// this enumerates every render node deterministically so callers can fall through to the first
+/// working VA-API device.
+pub fn discover_drm_render_nodes() -> Vec<PathBuf> {
+    discover_drm_render_nodes_in(Path::new("/dev/dri"))
+}
+
+/// Returns `true` if the linked FFmpeg build includes `hw_type` in its hardware device table.
+fn ffmpeg_has_hwdevice_type(target: ffmpeg::ffi::AVHWDeviceType) -> bool {
+    let mut cur = ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
+    loop {
+        // SAFETY: `av_hwdevice_iterate_types` iterates a static FFmpeg table and terminates by
+        // returning `AV_HWDEVICE_TYPE_NONE`.
+        cur = unsafe { ffmpeg::ffi::av_hwdevice_iterate_types(cur) };
+        if cur == ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE {
+            return false;
+        }
+        if cur == target {
+            return true;
+        }
+    }
+}
+
+/// Safely probes VA-API availability against DRM render nodes discovered inside `dir`.
+///
+/// Never panics in headless or CI environments; returns `available: false` with a diagnostic
+/// message when no render nodes exist or none can be opened as a VA-API device.
+pub fn probe_vaapi_in_dir(dir: &Path) -> HwAccelProbeResult {
+    let nodes = discover_drm_render_nodes_in(dir);
+    if nodes.is_empty() {
+        return HwAccelProbeResult {
+            backend: HwAccelBackend::VaApi,
+            available: false,
+            device_path: None,
+            detail: format!("no renderD* nodes found in {}", dir.display()),
+        };
+    }
+
+    if !ffmpeg_has_hwdevice_type(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI) {
+        return HwAccelProbeResult {
+            backend: HwAccelBackend::VaApi,
+            available: false,
+            device_path: nodes.first().cloned(),
+            detail: "FFmpeg build does not include VA-API support".to_string(),
+        };
+    }
+
+    let mut last_err: Option<HwFallbackReason> = None;
+    for node in &nodes {
+        match HwDeviceContext::open_path(node) {
+            Ok(ctx) => {
+                let path = ctx.path().to_path_buf();
+                return HwAccelProbeResult {
+                    backend: HwAccelBackend::VaApi,
+                    available: true,
+                    device_path: Some(path.clone()),
+                    detail: format!("VA-API device ready on {}", path.display()),
+                };
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    HwAccelProbeResult {
+        backend: HwAccelBackend::VaApi,
+        available: false,
+        device_path: nodes.first().cloned(),
+        detail: last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "no VA-API device could be opened".to_string()),
+    }
+}
+
+/// Probes available hardware and software video decode backends on this host in platform
+/// preference order.
+///
+/// Probing is safe and non-panicking in headless, container, and CI environments.
+/// [`HwAccelBackend::Software`] is always included at the end with `available: true`.
+pub fn probe_available_backends() -> Vec<HwAccelProbeResult> {
+    let mut results = Vec::new();
+    for &backend in HwAccelBackend::platform_preference_order() {
+        let probe = match backend {
+            HwAccelBackend::VaApi => probe_vaapi_in_dir(Path::new("/dev/dri")),
+            HwAccelBackend::Software => HwAccelProbeResult {
+                backend: HwAccelBackend::Software,
+                available: true,
+                device_path: None,
+                detail: "CPU software decoder (always available)".to_string(),
+            },
+            HwAccelBackend::Vulkan => {
+                let compiled = backend
+                    .ffmpeg_device_type()
+                    .map(ffmpeg_has_hwdevice_type)
+                    .unwrap_or(false);
+                let has_device = if cfg!(target_os = "linux") {
+                    !discover_drm_render_nodes().is_empty()
+                } else {
+                    true
+                };
+                let available = compiled && has_device;
+                let device_path = if cfg!(target_os = "linux") {
+                    discover_drm_render_nodes().into_iter().next()
+                } else {
+                    None
+                };
+                let detail = if available {
+                    "FFmpeg Vulkan Video backend available".to_string()
+                } else if !compiled {
+                    "FFmpeg build does not include Vulkan Video support".to_string()
+                } else {
+                    "no DRM render device found for Vulkan Video".to_string()
+                };
+                HwAccelProbeResult {
+                    backend,
+                    available,
+                    device_path,
+                    detail,
+                }
+            }
+            HwAccelBackend::Cuda => {
+                let compiled = backend
+                    .ffmpeg_device_type()
+                    .map(ffmpeg_has_hwdevice_type)
+                    .unwrap_or(false);
+                let (has_device, device_path) = if cfg!(target_os = "linux") {
+                    let ctl = Path::new("/dev/nvidiactl");
+                    if ctl.exists() {
+                        (true, Some(ctl.to_path_buf()))
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (compiled, None)
+                };
+                let available = compiled && has_device;
+                let detail = if available {
+                    "NVIDIA CUDA/NVDEC backend detected".to_string()
+                } else if !compiled {
+                    "FFmpeg build does not include CUDA support".to_string()
+                } else {
+                    "no NVIDIA device node (/dev/nvidiactl) detected".to_string()
+                };
+                HwAccelProbeResult {
+                    backend,
+                    available,
+                    device_path,
+                    detail,
+                }
+            }
+            HwAccelBackend::D3d11va => {
+                let available = cfg!(target_os = "windows")
+                    && backend
+                        .ffmpeg_device_type()
+                        .map(ffmpeg_has_hwdevice_type)
+                        .unwrap_or(false);
+                let detail = if available {
+                    "Windows D3D11VA backend available".to_string()
+                } else {
+                    "D3D11VA unavailable on this platform or FFmpeg build".to_string()
+                };
+                HwAccelProbeResult {
+                    backend,
+                    available,
+                    device_path: None,
+                    detail,
+                }
+            }
+            HwAccelBackend::VideoToolbox => {
+                let available = cfg!(target_os = "macos")
+                    && backend
+                        .ffmpeg_device_type()
+                        .map(ffmpeg_has_hwdevice_type)
+                        .unwrap_or(false);
+                let detail = if available {
+                    "macOS VideoToolbox backend available".to_string()
+                } else {
+                    "VideoToolbox unavailable on this platform or FFmpeg build".to_string()
+                };
+                HwAccelProbeResult {
+                    backend,
+                    available,
+                    device_path: None,
+                    detail,
+                }
+            }
+        };
+        results.push(probe);
+    }
+    results
+}
+
+/// Selects the highest-priority available backend from a probe list, falling back to
+/// [`HwAccelBackend::Software`] when no hardware backend is usable.
+pub fn preferred_available_backend(results: &[HwAccelProbeResult]) -> HwAccelBackend {
+    results
+        .iter()
+        .find(|r| r.available)
+        .map(|r| r.backend)
+        .unwrap_or(HwAccelBackend::Software)
+}
+
 /// Decoder backend currently producing frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecoderBackend {
@@ -284,15 +617,7 @@ impl HwDeviceContext {
         if let Some(p) = device {
             return Self::open_path(p);
         }
-        let mut nodes: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
-                    .map(|e| e.path())
-                    .collect()
-            })
-            .unwrap_or_default();
-        nodes.sort();
+        let nodes = discover_drm_render_nodes();
         let mut last = HwFallbackReason::DeviceOpenFailed {
             device: PathBuf::from("auto"),
             code: -19, // -ENODEV: no render node present
@@ -474,4 +799,179 @@ pub(crate) fn transfer_to_system(
         }
     }
     Ok(sw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+
+    fn make_temp_dri_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_dri_test_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dri dir");
+        dir
+    }
+
+    #[test]
+    fn test_drm_render_node_discovery_numeric_sorting_and_filtering() {
+        let dir = make_temp_dri_dir("sorting");
+        // Create out-of-order render nodes plus non-renderD files and a directory.
+        for name in [
+            "renderD130",
+            "renderD128",
+            "renderD1000",
+            "renderD129",
+            "card0",
+            "card1",
+            "controlD64",
+            "renderD",
+            "renderDfoo",
+            "renderD128a",
+        ] {
+            File::create(dir.join(name)).expect("create synthetic node");
+        }
+        fs::create_dir_all(dir.join("renderD127")).expect("create dir named renderD127");
+
+        let nodes = discover_drm_render_nodes_in(&dir);
+        let names: Vec<String> = nodes
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            names,
+            vec!["renderD128", "renderD129", "renderD130", "renderD1000"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drm_render_node_discovery_missing_or_empty_dir() {
+        let missing = PathBuf::from("/nonexistent_syncverse_dri_dir_99999");
+        assert!(discover_drm_render_nodes_in(&missing).is_empty());
+
+        let empty = make_temp_dri_dir("empty");
+        assert!(discover_drm_render_nodes_in(&empty).is_empty());
+        let _ = fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn test_backend_preference_ordering_per_os() {
+        let linux = HwAccelBackend::preference_order_for_os("linux");
+        assert_eq!(
+            linux,
+            &[
+                HwAccelBackend::VaApi,
+                HwAccelBackend::Vulkan,
+                HwAccelBackend::Cuda,
+                HwAccelBackend::Software,
+            ]
+        );
+        assert_eq!(linux.last(), Some(&HwAccelBackend::Software));
+
+        let windows = HwAccelBackend::preference_order_for_os("windows");
+        assert_eq!(
+            windows,
+            &[
+                HwAccelBackend::D3d11va,
+                HwAccelBackend::Vulkan,
+                HwAccelBackend::Cuda,
+                HwAccelBackend::Software,
+            ]
+        );
+        assert_eq!(windows.last(), Some(&HwAccelBackend::Software));
+
+        let macos = HwAccelBackend::preference_order_for_os("macos");
+        assert_eq!(
+            macos,
+            &[
+                HwAccelBackend::VideoToolbox,
+                HwAccelBackend::Vulkan,
+                HwAccelBackend::Software,
+            ]
+        );
+        assert_eq!(macos.last(), Some(&HwAccelBackend::Software));
+
+        let other = HwAccelBackend::preference_order_for_os("freebsd");
+        assert_eq!(other, &[HwAccelBackend::Vulkan, HwAccelBackend::Software]);
+
+        assert!(HwAccelBackend::VaApi.is_hardware());
+        assert!(HwAccelBackend::Vulkan.is_hardware());
+        assert!(HwAccelBackend::D3d11va.is_hardware());
+        assert!(HwAccelBackend::Cuda.is_hardware());
+        assert!(HwAccelBackend::VideoToolbox.is_hardware());
+        assert!(!HwAccelBackend::Software.is_hardware());
+    }
+
+    #[test]
+    fn test_graceful_fallback_when_no_hardware_device_present() {
+        let empty = make_temp_dri_dir("no_hw");
+        let probe = probe_vaapi_in_dir(&empty);
+        assert_eq!(probe.backend, HwAccelBackend::VaApi);
+        assert!(!probe.available);
+        assert!(probe.device_path.is_none());
+        assert!(probe.detail.contains("no renderD*"));
+        let _ = fs::remove_dir_all(&empty);
+
+        // Non-functional dummy render node must fail cleanly without panicking.
+        let dummy = make_temp_dri_dir("dummy_node");
+        File::create(dummy.join("renderD128")).expect("create dummy node");
+        let dummy_probe = probe_vaapi_in_dir(&dummy);
+        assert_eq!(dummy_probe.backend, HwAccelBackend::VaApi);
+        assert!(!dummy_probe.available);
+        assert_eq!(
+            dummy_probe.device_path.as_deref(),
+            Some(dummy.join("renderD128").as_path())
+        );
+        let _ = fs::remove_dir_all(&dummy);
+
+        // Selecting preferred backend when all hardware probes fail falls back to Software.
+        let simulated = vec![
+            HwAccelProbeResult {
+                backend: HwAccelBackend::VaApi,
+                available: false,
+                device_path: None,
+                detail: "unavailable".to_string(),
+            },
+            HwAccelProbeResult {
+                backend: HwAccelBackend::Vulkan,
+                available: false,
+                device_path: None,
+                detail: "unavailable".to_string(),
+            },
+            HwAccelProbeResult {
+                backend: HwAccelBackend::Software,
+                available: true,
+                device_path: None,
+                detail: "always available".to_string(),
+            },
+        ];
+        assert_eq!(
+            preferred_available_backend(&simulated),
+            HwAccelBackend::Software
+        );
+        assert_eq!(preferred_available_backend(&[]), HwAccelBackend::Software);
+    }
+
+    #[test]
+    fn test_probe_available_backends_safe_and_includes_software() {
+        let results = probe_available_backends();
+        let expected_order = HwAccelBackend::platform_preference_order();
+        assert_eq!(results.len(), expected_order.len());
+        for (res, &expected) in results.iter().zip(expected_order.iter()) {
+            assert_eq!(res.backend, expected);
+            assert!(!res.detail.is_empty());
+        }
+        let sw = results
+            .iter()
+            .find(|r| r.backend == HwAccelBackend::Software)
+            .expect("Software backend must always be present");
+        assert!(sw.available);
+    }
 }
