@@ -11,7 +11,7 @@ use ffmpeg_next::frame::Audio as AudioFrame;
 use ffmpeg_next::software::resampling::Context as ResamplerContext;
 use ffmpeg_next::{ChannelLayout, Error as FfmpegError, Packet, Rational};
 
-use super::soft_clip_sample;
+use super::true_peak_limit_sample;
 use crate::error::CodecError;
 use crate::frame::AudioFramePCM;
 
@@ -158,16 +158,21 @@ impl UniversalAudioDecoder {
     pub fn map_codec_name(name: &str) -> Option<Id> {
         let lower = name.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "aac" | "mp4a" | "a_aac" => Some(Id::AAC),
+            "aac" | "mp4a" | "a_aac" | "a_aac/mpeg4/lc" | "a_aac/mpeg4/sbr" => Some(Id::AAC),
             "mp3" | "mp3lame" | "lame" | "a_mpeg/l3" => Some(Id::MP3),
             "opus" | "libopus" | "a_opus" => Some(Id::OPUS),
             "vorbis" | "libvorbis" | "a_vorbis" => Some(Id::VORBIS),
             "flac" | "a_flac" => Some(Id::FLAC),
+            "alac" | "a_alac" => Some(Id::ALAC),
+            "truehd" | "a_truehd" => Some(Id::TRUEHD),
             "ac3" | "a_ac3" => Some(Id::AC3),
             "eac3" | "ec-3" | "a_eac3" => Some(Id::EAC3),
             "dts" | "dca" | "a_dts" => Some(Id::DTS),
             "pcm" | "pcm_s16le" | "a_pcm/int/lit" => Some(Id::PCM_S16LE),
-            "pcm_f32le" => Some(Id::PCM_F32LE),
+            "pcm_s16be" | "a_pcm/int/big" => Some(Id::PCM_S16BE),
+            "pcm_s24le" => Some(Id::PCM_S24LE),
+            "pcm_s32le" => Some(Id::PCM_S32LE),
+            "pcm_f32le" | "a_pcm/float/ieee" => Some(Id::PCM_F32LE),
             _ => decoder::find_by_name(&lower).map(|d| d.id()),
         }
     }
@@ -296,11 +301,18 @@ impl UniversalAudioDecoder {
                     flush_frame.set_rate(TARGET_AUDIO_SAMPLE_RATE);
 
                     if resampler.flush(&mut flush_frame).is_ok() && flush_frame.samples() > 0 {
+                        let flushed_samples_count = flush_frame.samples();
                         let plane = flush_frame.plane::<f32>(0);
-                        let samples: Vec<f32> = plane.iter().map(|&s| soft_clip_sample(s)).collect();
+                        let expected_floats =
+                            flushed_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
+                        let active_plane = &plane[..expected_floats.min(plane.len())];
+                        let samples: Vec<f32> = active_plane
+                            .iter()
+                            .map(|&s| true_peak_limit_sample(s))
+                            .collect();
                         let pts_us = self.expected_pts_us();
                         let pts_ms = (pts_us.max(0) / 1000) as u64;
-                        self.samples_since_anchor += flush_frame.samples() as u64;
+                        self.samples_since_anchor += flushed_samples_count as u64;
 
                         if let Ok(pcm_frame) = AudioFramePCM::new(
                             TARGET_AUDIO_SAMPLE_RATE,
@@ -384,7 +396,12 @@ impl UniversalAudioDecoder {
 
         let out_samples_count = out_frame.samples();
         let plane = out_frame.plane::<f32>(0);
-        let samples: Vec<f32> = plane.iter().map(|&s| soft_clip_sample(s)).collect();
+        let expected_floats = out_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
+        let active_plane = &plane[..expected_floats.min(plane.len())];
+        let samples: Vec<f32> = active_plane
+            .iter()
+            .map(|&s| true_peak_limit_sample(s))
+            .collect();
 
         let frame_pts_us = self.expected_pts_us();
         let frame_pts_ms = (frame_pts_us.max(0) / 1000) as u64;

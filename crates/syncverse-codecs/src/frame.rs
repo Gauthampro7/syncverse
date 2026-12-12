@@ -20,13 +20,27 @@ unsafe impl Send for AlignedBuffer {}
 unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
+    /// Constructs a zero-capacity empty buffer without performing a heap allocation.
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self {
+            ptr: std::ptr::without_provenance_mut(64),
+            layout: Layout::from_size_align(1, 64).expect("invalid 64-byte alignment layout"),
+            len: 0,
+            cap: 0,
+        }
+    }
+
     /// Allocates a 64-byte cache-aligned buffer with additional tail padding.
     pub fn new(capacity: usize) -> Self {
+        if capacity == 0 {
+            return Self::empty();
+        }
         let align = 64;
-        let layout = Layout::from_size_align(capacity.max(1), align)
+        let layout = Layout::from_size_align(capacity, align)
             .expect("invalid 64-byte alignment layout");
 
-        // SAFETY: Allocating zeroed memory using Layout with valid size and 64-byte alignment.
+        // SAFETY: Allocating zeroed memory using Layout with valid non-zero size and 64-byte alignment.
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -99,9 +113,11 @@ impl AlignedBuffer {
 
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
-        // SAFETY: ptr was allocated with self.layout and is non-null.
-        unsafe {
-            dealloc(self.ptr, self.layout);
+        if self.cap > 0 {
+            // SAFETY: ptr was allocated with self.layout and is non-null when self.cap > 0.
+            unsafe {
+                dealloc(self.ptr, self.layout);
+            }
         }
     }
 }
@@ -195,8 +211,251 @@ impl VideoFrameYUV420p {
     }
 }
 
-/// Packed 32-bit RGBA presentation frame buffer.
+/// YCbCr color matrix standard carried by a decoded video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoColorSpace {
+    /// ITU-R BT.601 (SD video: SMPTE 170M / BT.470BG).
+    Bt601,
+    /// ITU-R BT.709 (HD video).
+    Bt709,
+    /// ITU-R BT.2020 non-constant luminance (UHD / HDR).
+    Bt2020Ncl,
+    /// ITU-R BT.2020 constant luminance.
+    Bt2020Cl,
+    /// Unspecified by bitstream/container; infer from frame resolution.
+    #[default]
+    Unspecified,
+}
+
+/// Signal quantization range carried by a decoded video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoColorRange {
+    /// Video / TV limited range (`Y: 16..=235`, `Cb/Cr: 16..=240` for 8-bit).
+    Limited,
+    /// PC / JPEG full range (`0..=255` for 8-bit).
+    Full,
+    /// Unspecified by bitstream/container; defaults to limited range for YUV.
+    #[default]
+    Unspecified,
+}
+
+/// Electro-optical transfer function (EOTF) carried by a decoded video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoTransferFunction {
+    /// Standard dynamic range (BT.709 / BT.601 / sRGB gamma).
+    Sdr,
+    /// Perceptual Quantizer (SMPTE ST 2084 / HDR10).
+    Pq,
+    /// Hybrid Log-Gamma (ARIB STD-B67 / HLG).
+    Hlg,
+    /// Linear light.
+    Linear,
+    /// Unspecified by bitstream/container; treated as SDR.
+    #[default]
+    Unspecified,
+}
+
+/// Color primaries gamut carried by a decoded video frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoColorPrimaries {
+    /// ITU-R BT.709 / sRGB primaries.
+    Bt709,
+    /// SMPTE 170M (NTSC) primaries.
+    Bt601Ntsc,
+    /// ITU-R BT.470BG (PAL) primaries.
+    Bt601Pal,
+    /// ITU-R BT.2020 / BT.2100 wide color gamut primaries.
+    Bt2020,
+    /// Unspecified by bitstream/container.
+    #[default]
+    Unspecified,
+}
+
+/// Complete frame colorimetry and HDR metadata for GPU YUV-to-RGB shader conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoColorimetry {
+    /// YCbCr matrix coefficients.
+    pub color_space: VideoColorSpace,
+    /// Signal quantization range (limited vs full).
+    pub color_range: VideoColorRange,
+    /// Transfer function (SDR vs PQ / HLG HDR).
+    pub transfer: VideoTransferFunction,
+    /// Color primaries gamut.
+    pub primaries: VideoColorPrimaries,
+    /// Component bit depth (e.g. `8`, `10`, `12`).
+    pub bit_depth: u8,
+}
+
+impl Default for VideoColorimetry {
+    fn default() -> Self {
+        Self {
+            color_space: VideoColorSpace::Unspecified,
+            color_range: VideoColorRange::Unspecified,
+            transfer: VideoTransferFunction::Unspecified,
+            primaries: VideoColorPrimaries::Unspecified,
+            bit_depth: 8,
+        }
+    }
+}
+
+impl VideoColorimetry {
+    /// Returns `true` if this frame uses an HDR transfer function (PQ / SMPTE 2084 or HLG).
+    #[inline]
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.transfer,
+            VideoTransferFunction::Pq | VideoTransferFunction::Hlg
+        )
+    }
+
+    /// Resolves `Unspecified` color space using frame height (`>= 720` -> BT.709, otherwise BT.601).
+    #[inline]
+    pub fn effective_color_space(&self, height: u32) -> VideoColorSpace {
+        match self.color_space {
+            VideoColorSpace::Unspecified => {
+                if height >= 720 {
+                    VideoColorSpace::Bt709
+                } else {
+                    VideoColorSpace::Bt601
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Returns `true` if the frame uses full-range quantization.
+    #[inline]
+    pub fn is_full_range(&self) -> bool {
+        self.color_range == VideoColorRange::Full
+    }
+}
+
+/// Planar / bi-planar pixel layout supported by [`VideoFramePlanar`] for direct GPU upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanarPixelFormat {
+    /// 8-bit 4:2:0 tri-planar (`Y`, `U`, `V`), 1 byte per sample.
+    Yuv420p8,
+    /// 8-bit 4:2:0 bi-planar (`Y`, interleaved `UV`), 1 byte per sample.
+    Nv12,
+    /// 10-bit 4:2:0 bi-planar (`Y`, interleaved `UV`) in MSB-aligned 16-bit little-endian words.
+    P010Le,
+}
+
+/// Planar or bi-planar YUV/NV12/P010 video frame with colorimetry metadata for direct GPU shaders.
+///
+/// All planes are 64-byte cache-aligned with 16-byte aligned row strides and +16B SIMD tail padding.
 #[derive(Debug, Clone)]
+pub struct VideoFramePlanar {
+    /// Presentation timestamp in milliseconds.
+    pub pts_ms: u64,
+    /// Seek/epoch generation counter.
+    pub generation: u64,
+    /// Visible width in pixels.
+    pub width: u32,
+    /// Visible height in pixels.
+    pub height: u32,
+    /// Planar/bi-planar pixel layout (`Yuv420p8`, `Nv12`, or `P010Le`).
+    pub format: PlanarPixelFormat,
+    /// Color space, quantization range, transfer function, primaries, and bit depth.
+    pub colorimetry: VideoColorimetry,
+    /// Row stride of plane 0 (Y luma) in bytes.
+    pub stride_y: usize,
+    /// Row stride of plane 1 (U for `Yuv420p8`, interleaved UV for `Nv12`/`P010Le`) in bytes.
+    pub stride_uv: usize,
+    /// Row stride of plane 2 (V for `Yuv420p8`, `0` for bi-planar `Nv12`/`P010Le`) in bytes.
+    pub stride_v: usize,
+    /// 64-byte aligned luma plane buffer.
+    pub y_plane: AlignedBuffer,
+    /// 64-byte aligned chroma U (or interleaved UV) plane buffer.
+    pub uv_plane: AlignedBuffer,
+    /// Optional 64-byte aligned chroma V plane buffer (`Some` for `Yuv420p8`, `None` for bi-planar).
+    pub v_plane: Option<AlignedBuffer>,
+}
+
+impl VideoFramePlanar {
+    /// Allocates a new `VideoFramePlanar` for the given dimensions, format, and colorimetry.
+    pub fn new(
+        width: u32,
+        height: u32,
+        pts_ms: u64,
+        generation: u64,
+        format: PlanarPixelFormat,
+        colorimetry: VideoColorimetry,
+    ) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let chroma_w = w.div_ceil(2);
+        let chroma_h = h.div_ceil(2);
+
+        match format {
+            PlanarPixelFormat::Yuv420p8 => {
+                let stride_y = (w + 15) & !15;
+                let stride_u = (chroma_w + 15) & !15;
+                let stride_v = stride_u;
+                Self {
+                    pts_ms,
+                    generation,
+                    width,
+                    height,
+                    format,
+                    colorimetry,
+                    stride_y,
+                    stride_uv: stride_u,
+                    stride_v,
+                    y_plane: AlignedBuffer::new(stride_y * h + 16),
+                    uv_plane: AlignedBuffer::new(stride_u * chroma_h + 16),
+                    v_plane: Some(AlignedBuffer::new(stride_v * chroma_h + 16)),
+                }
+            }
+            PlanarPixelFormat::Nv12 => {
+                let stride_y = (w + 15) & !15;
+                let uv_row_bytes = chroma_w * 2;
+                let stride_uv = (uv_row_bytes + 15) & !15;
+                Self {
+                    pts_ms,
+                    generation,
+                    width,
+                    height,
+                    format,
+                    colorimetry,
+                    stride_y,
+                    stride_uv,
+                    stride_v: 0,
+                    y_plane: AlignedBuffer::new(stride_y * h + 16),
+                    uv_plane: AlignedBuffer::new(stride_uv * chroma_h + 16),
+                    v_plane: None,
+                }
+            }
+            PlanarPixelFormat::P010Le => {
+                let y_row_bytes = w * 2;
+                let stride_y = (y_row_bytes + 15) & !15;
+                let uv_row_bytes = chroma_w * 4; // 2 bytes U + 2 bytes V per chroma sample
+                let stride_uv = (uv_row_bytes + 15) & !15;
+                Self {
+                    pts_ms,
+                    generation,
+                    width,
+                    height,
+                    format,
+                    colorimetry,
+                    stride_y,
+                    stride_uv,
+                    stride_v: 0,
+                    y_plane: AlignedBuffer::new(stride_y * h + 16),
+                    uv_plane: AlignedBuffer::new(stride_uv * chroma_h + 16),
+                    v_plane: None,
+                }
+            }
+        }
+    }
+}
+
+/// Packed 32-bit RGBA presentation frame buffer.
+///
+/// When acquired from an [`RgbaFramePool`], dropping this frame automatically returns its
+/// 64-byte aligned backing buffer to the pool so downstream consumers achieve ~100% buffer
+/// reuse without manual `recycle()` calls.
+#[derive(Debug)]
 pub struct VideoFrameRGBA {
     /// Presentation timestamp in milliseconds.
     pub pts_ms: u64,
@@ -210,6 +469,32 @@ pub struct VideoFrameRGBA {
     pub stride: usize,
     /// Packed pixel buffer `[R, G, B, A]`.
     pub data: AlignedBuffer,
+    /// Optional pool handle for automatic buffer recycling on `Drop`.
+    pool: Option<Arc<RgbaFramePoolInner>>,
+}
+
+impl Clone for VideoFrameRGBA {
+    fn clone(&self) -> Self {
+        Self {
+            pts_ms: self.pts_ms,
+            generation: self.generation,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            data: self.data.clone(),
+            // Cloned frames own an independent allocation outside the pool.
+            pool: None,
+        }
+    }
+}
+
+impl Drop for VideoFrameRGBA {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let buf = std::mem::replace(&mut self.data, AlignedBuffer::empty());
+            pool.return_buffer(buf);
+        }
+    }
 }
 
 impl VideoFrameRGBA {
@@ -249,6 +534,7 @@ impl VideoFrameRGBA {
             height,
             stride,
             data: buffer,
+            pool: None,
         }
     }
 
@@ -267,6 +553,7 @@ impl VideoFrameRGBA {
             height,
             stride,
             data: buffer,
+            pool: None,
         }
     }
 
@@ -282,21 +569,77 @@ impl VideoFrameRGBA {
     pub fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
     }
+
+    /// Returns `true` if this frame is attached to an [`RgbaFramePool`] and will auto-recycle on drop.
+    #[inline]
+    pub fn is_pooled(&self) -> bool {
+        self.pool.is_some()
+    }
 }
 
 /// Default maximum number of pooled RGBA buffers retained by [`RgbaFramePool`].
 const DEFAULT_RGBA_POOL_CAPACITY: usize = 48;
 
+/// Maximum ratio of pooled buffer capacity to requested frame size before a stale buffer
+/// is trimmed on resolution downgrade (e.g., 4K -> 480p drops 33 MB buffers, while 1080p -> 720p
+/// at 2.25x still reuses without reallocating).
+const OVERSIZED_TRIM_RATIO: usize = 4;
+
+#[derive(Debug)]
+struct RgbaPoolState {
+    buffers: Vec<AlignedBuffer>,
+    last_requested_size: usize,
+}
+
 #[derive(Debug)]
 struct RgbaFramePoolInner {
-    buffers: Mutex<Vec<AlignedBuffer>>,
+    state: Mutex<RgbaPoolState>,
     max_buffers: usize,
+}
+
+impl RgbaFramePoolInner {
+    fn return_buffer(&self, buf: AlignedBuffer) {
+        let cap = buf.capacity();
+        if cap == 0 || self.max_buffers == 0 {
+            return;
+        }
+
+        let evicted: Option<AlignedBuffer> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Drop stale oversized buffers from a prior higher-resolution file instead of hoarding RAM.
+            let max_retain = guard
+                .last_requested_size
+                .saturating_mul(OVERSIZED_TRIM_RATIO);
+            if max_retain > 0 && cap > max_retain {
+                Some(buf)
+            } else if guard.buffers.len() < self.max_buffers {
+                guard.buffers.push(buf);
+                None
+            } else if let Some((min_idx, _)) = guard
+                .buffers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.capacity())
+                .filter(|(_, b)| b.capacity() < cap)
+            {
+                let old = std::mem::replace(&mut guard.buffers[min_idx], buf);
+                Some(old)
+            } else {
+                Some(buf)
+            }
+        };
+        drop(evicted);
+    }
 }
 
 /// Thread-safe bounded pool of 64-byte aligned RGBA frame buffers.
 ///
 /// Reuses `AlignedBuffer` heap allocations across 1080p/4K video playback so the
-/// decoder avoids per-frame `mmap`/`munmap` kernel page faults. Cloning an
+/// decoder avoids per-frame `mmap`/`munmap` kernel page faults. Frames returned by
+/// [`Self::acquire`] automatically recycle their backing buffer on `Drop`. Cloning an
 /// `RgbaFramePool` shares the same underlying pool via `Arc`.
 #[derive(Debug, Clone)]
 pub struct RgbaFramePool {
@@ -314,14 +657,21 @@ impl RgbaFramePool {
     pub fn new(max_buffers: usize) -> Self {
         Self {
             inner: Arc::new(RgbaFramePoolInner {
-                buffers: Mutex::new(Vec::with_capacity(max_buffers.min(DEFAULT_RGBA_POOL_CAPACITY))),
+                state: Mutex::new(RgbaPoolState {
+                    buffers: Vec::with_capacity(max_buffers.min(DEFAULT_RGBA_POOL_CAPACITY)),
+                    last_requested_size: 0,
+                }),
                 max_buffers,
             }),
         }
     }
 
     /// Acquires a `VideoFrameRGBA` backed by a pooled `AlignedBuffer` when one with
-    /// sufficient capacity is available, or allocates a new 64-byte aligned buffer otherwise.
+    /// appropriate capacity is available, or allocates a new 64-byte aligned buffer otherwise.
+    ///
+    /// The returned frame holds a reference to this pool and automatically returns its buffer
+    /// upon `Drop`. Any stale pooled buffers significantly larger than the requested frame
+    /// (`> 4x` byte size) are trimmed outside the lock to reclaim memory on resolution downgrades.
     pub fn acquire(&self, width: u32, height: u32, pts_ms: u64, generation: u64) -> VideoFrameRGBA {
         let (stride, total_size) = VideoFrameRGBA::geometry(width, height);
         if total_size == 0 {
@@ -329,20 +679,43 @@ impl RgbaFramePool {
                 .with_generation(generation);
         }
 
+        let max_reuse_cap = total_size.saturating_mul(OVERSIZED_TRIM_RATIO);
+        let mut trimmed: Vec<AlignedBuffer> = Vec::new();
+
         let reused = {
             let mut guard = self
                 .inner
-                .buffers
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(idx) = guard.iter().rposition(|buf| buf.capacity() >= total_size) {
-                let mut buf = guard.swap_remove(idx);
+            guard.last_requested_size = total_size;
+
+            // Trim stale oversized buffers on major resolution downgrades (e.g., 4K -> 480p).
+            let mut i = 0;
+            while i < guard.buffers.len() {
+                if guard.buffers[i].capacity() > max_reuse_cap {
+                    trimmed.push(guard.buffers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Pick the smallest fitting buffer (best-fit) to preserve larger buffers if needed.
+            if let Some((idx, _)) = guard
+                .buffers
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.capacity() >= total_size)
+                .min_by_key(|(_, buf)| buf.capacity())
+            {
+                let mut buf = guard.buffers.swap_remove(idx);
                 buf.set_len_within_capacity(total_size);
                 Some(buf)
             } else {
                 None
             }
         };
+        drop(trimmed);
 
         let data = reused.unwrap_or_else(|| AlignedBuffer::new(total_size));
         VideoFrameRGBA {
@@ -352,49 +725,51 @@ impl RgbaFramePool {
             height,
             stride,
             data,
+            pool: Some(Arc::clone(&self.inner)),
         }
     }
 
-    /// Returns a `VideoFrameRGBA`'s underlying `AlignedBuffer` to the pool for reuse.
+    /// Explicitly returns a `VideoFrameRGBA`'s underlying `AlignedBuffer` to the pool for reuse.
     ///
-    /// If the pool is at capacity, smaller stale buffers are evicted first so the pool
-    /// adapts smoothly to resolution upgrades; excess buffers are dropped outside the lock.
-    pub fn recycle(&self, frame: VideoFrameRGBA) {
-        let cap = frame.data.capacity();
-        if cap == 0 || self.inner.max_buffers == 0 {
-            return;
-        }
+    /// Note that frames obtained from [`Self::acquire`] also auto-recycle on `Drop`; calling
+    /// `recycle` detaches the frame's drop hook so the buffer is returned exactly once.
+    pub fn recycle(&self, mut frame: VideoFrameRGBA) {
+        frame.pool = None;
+        let buf = std::mem::replace(&mut frame.data, AlignedBuffer::empty());
+        self.inner.return_buffer(buf);
+    }
 
-        let evicted: Option<AlignedBuffer> = {
+    /// Evicts any pooled buffers whose capacity strictly exceeds `max_capacity` bytes,
+    /// freeing memory outside the pool mutex. Returns the number of evicted buffers.
+    pub fn trim_oversized(&self, max_capacity: usize) -> usize {
+        let mut evicted = Vec::new();
+        {
             let mut guard = self
                 .inner
-                .buffers
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if guard.len() < self.inner.max_buffers {
-                guard.push(frame.data);
-                None
-            } else if let Some((min_idx, _)) = guard
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, b)| b.capacity())
-                .filter(|(_, b)| b.capacity() < cap)
-            {
-                let old = std::mem::replace(&mut guard[min_idx], frame.data);
-                Some(old)
-            } else {
-                Some(frame.data)
+            let mut i = 0;
+            while i < guard.buffers.len() {
+                if guard.buffers[i].capacity() > max_capacity {
+                    evicted.push(guard.buffers.swap_remove(i));
+                } else {
+                    i += 1;
+                }
             }
-        };
+        }
+        let count = evicted.len();
         drop(evicted);
+        count
     }
 
     /// Returns the number of buffers currently available in the pool.
     pub fn len(&self) -> usize {
         self.inner
-            .buffers
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .buffers
             .len()
     }
 
@@ -558,6 +933,110 @@ mod tests {
         pool.recycle(f4);
         pool.recycle(f5);
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn test_rgba_frame_pool_auto_drop_recycling() {
+        let pool = RgbaFramePool::new(4);
+        assert!(pool.is_empty());
+
+        let ptr1 = {
+            let frame = pool.acquire(1920, 1080, 100, 1);
+            assert!(frame.is_pooled());
+            frame.data.as_ptr() as usize
+        };
+        // Dropping `frame` without calling `pool.recycle()` must auto-return its buffer!
+        assert_eq!(pool.len(), 1);
+
+        // Next 100 frames acquire and drop in a loop, reusing the exact same allocation every time.
+        for i in 0..100u64 {
+            let frame = pool.acquire(1920, 1080, 200 + i * 16, 1);
+            assert_eq!(
+                frame.data.as_ptr() as usize,
+                ptr1,
+                "frame {i} should reuse the exact same aligned allocation on Drop"
+            );
+            assert!(pool.is_empty());
+        }
+        assert_eq!(pool.len(), 1);
+
+        // Cloned frames detach from the pool and must not inflate pool length when dropped.
+        let orig = pool.acquire(1920, 1080, 500, 1);
+        let cloned = orig.clone();
+        assert!(!cloned.is_pooled());
+        drop(cloned);
+        assert!(pool.is_empty());
+        drop(orig);
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn test_rgba_frame_pool_trims_oversized_on_resolution_downgrade() {
+        let pool = RgbaFramePool::new(4);
+
+        // Populate pool with two 4K buffers (~33 MB each).
+        let a = pool.acquire(3840, 2160, 0, 1);
+        let b = pool.acquire(3840, 2160, 16, 1);
+        let ptr_4k_a = a.data.as_ptr() as usize;
+        let ptr_4k_b = b.data.as_ptr() as usize;
+        drop(a);
+        drop(b);
+        assert_eq!(pool.len(), 2);
+
+        // Switch to 480p (ratio ~27x > 4x): acquire must trim stale 4K buffers and allocate 480p.
+        let small = pool.acquire(640, 480, 32, 2);
+        assert_ne!(small.data.as_ptr() as usize, ptr_4k_a);
+        assert_ne!(small.data.as_ptr() as usize, ptr_4k_b);
+        assert_eq!(pool.len(), 0, "stale 4K buffers must be trimmed on downgrade");
+        let ptr_small = small.data.as_ptr() as usize;
+        drop(small);
+        assert_eq!(pool.len(), 1);
+
+        // Subsequent 480p acquire reuses the 480p buffer.
+        let small2 = pool.acquire(640, 480, 48, 2);
+        assert_eq!(small2.data.as_ptr() as usize, ptr_small);
+        drop(small2);
+
+        // Explicit trim_oversized also works on demand.
+        assert_eq!(pool.trim_oversized(1024), 1);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn test_video_frame_planar_layouts_and_colorimetry() {
+        let hdr = VideoColorimetry {
+            color_space: VideoColorSpace::Bt2020Ncl,
+            color_range: VideoColorRange::Limited,
+            transfer: VideoTransferFunction::Pq,
+            primaries: VideoColorPrimaries::Bt2020,
+            bit_depth: 10,
+        };
+        assert!(hdr.is_hdr());
+        assert!(!hdr.is_full_range());
+        assert_eq!(hdr.effective_color_space(2160), VideoColorSpace::Bt2020Ncl);
+
+        let p010 = VideoFramePlanar::new(1920, 1080, 500, 3, PlanarPixelFormat::P010Le, hdr);
+        assert_eq!(p010.stride_y, 3840);
+        assert_eq!(p010.stride_uv, 3840);
+        assert_eq!(p010.stride_v, 0);
+        assert!(p010.y_plane.is_64_aligned());
+        assert!(p010.uv_plane.is_64_aligned());
+        assert!(p010.v_plane.is_none());
+
+        let nv12 = VideoFramePlanar::new(
+            854,
+            480,
+            600,
+            4,
+            PlanarPixelFormat::Nv12,
+            VideoColorimetry::default(),
+        );
+        assert!(!nv12.colorimetry.is_hdr());
+        assert_eq!(nv12.colorimetry.effective_color_space(480), VideoColorSpace::Bt601);
+        assert_eq!(nv12.colorimetry.effective_color_space(1080), VideoColorSpace::Bt709);
+        assert_eq!(nv12.stride_y, 864);
+        assert_eq!(nv12.stride_uv, 864);
+        assert!(nv12.v_plane.is_none());
     }
 
     #[test]

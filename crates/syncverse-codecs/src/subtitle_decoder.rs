@@ -257,6 +257,17 @@ impl UniversalSubtitleDecoder {
             let mut guard = AvSubtitleGuard(ffmpeg::Subtitle::new());
             match dec.decode(&pkt, &mut guard.0) {
                 Ok(true) => {
+                    // Refresh canvas dimensions from AVCodecContext after decode
+                    // (PGS/DVB contexts typically report 0x0 until the first PCS packet).
+                    // SAFETY: `dec.as_ptr()` points to a valid opened `AVCodecContext`.
+                    let (w, h) = unsafe {
+                        let raw = dec.as_ptr();
+                        ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
+                    };
+                    if w > 0 && h > 0 {
+                        self.canvas_width = w;
+                        self.canvas_height = h;
+                    }
                     return Ok(extract_events_from_avsubtitle(
                         &guard.0,
                         pts_ms,
@@ -266,6 +277,17 @@ impl UniversalSubtitleDecoder {
                     ));
                 }
                 Ok(false) => {
+                    // Refresh canvas dimensions even on partial/PCS packets that do not yet
+                    // yield a complete display frame.
+                    // SAFETY: `dec.as_ptr()` points to a valid opened `AVCodecContext`.
+                    let (w, h) = unsafe {
+                        let raw = dec.as_ptr();
+                        ((*raw).width.max(0) as u32, (*raw).height.max(0) as u32)
+                    };
+                    if w > 0 && h > 0 {
+                        self.canvas_width = w;
+                        self.canvas_height = h;
+                    }
                     return Ok(Vec::new());
                 }
                 Err(e) => {
@@ -284,6 +306,13 @@ impl UniversalSubtitleDecoder {
             pts_ms,
             duration_ms,
         ))
+    }
+
+    /// Returns the most recently detected subtitle canvas dimensions `(width, height)`,
+    /// dynamically refreshed as bitmap subtitle headers (PGS/DVB PCS) are decoded.
+    #[inline]
+    pub fn canvas_dimensions(&self) -> (u32, u32) {
+        (self.canvas_width, self.canvas_height)
     }
 
     /// Flushes internal decoder buffers (must be called on seeks to clear stateful decoders
@@ -945,6 +974,39 @@ mod tests {
         assert_eq!(
             mov_dec.decode_packet(&[0x00, 0x00], 9_000, None).unwrap(),
             vec![DecodedSubtitleEvent::ClearActive { at_ms: 9_000 }]
+        );
+    }
+
+    #[test]
+    fn test_pgs_canvas_dimensions_refreshed_after_decode() {
+        let mut pgs_dec = UniversalSubtitleDecoder::new_packet_parser("hdmv_pgs_subtitle");
+        assert_eq!(pgs_dec.canvas_dimensions(), (0, 0));
+
+        // Minimal PGS Presentation Composition Segment (PCS, type 0x16):
+        // [segment_type=0x16, size_hi=0x00, size_lo=0x0B] + 11 bytes PCS header:
+        // video_width=1920 (0x0780), video_height=1080 (0x0438), frame_rate=0x10,
+        // comp_num=0x0001, comp_state=0x80 (epoch start), palette_update=0x00,
+        // palette_id=0x00, num_comp_objects=0x00.
+        let pcs_segment: [u8; 14] = [
+            0x16, 0x00, 0x0B, // PCS segment type + 11-byte payload
+            0x07, 0x80, // width = 1920
+            0x04, 0x38, // height = 1080
+            0x10, // frame rate
+            0x00, 0x01, // composition number
+            0x80, // composition state (epoch start)
+            0x00, // palette update flag
+            0x00, // palette id
+            0x00, // number of composition objects
+        ];
+        // Followed by End of Display Set segment (0x80, length 0)
+        let mut pkt = Vec::from(pcs_segment);
+        pkt.extend_from_slice(&[0x80, 0x00, 0x00]);
+
+        let _ = pgs_dec.decode_packet(&pkt, 1_000, None);
+        assert_eq!(
+            pgs_dec.canvas_dimensions(),
+            (1920, 1080),
+            "PGS canvas dimensions must refresh from AVCodecContext after decoding PCS"
         );
     }
 }
