@@ -1,31 +1,31 @@
 //! Zero-allocation 10-band graphic equalizer with classic VLC presets, biquad peaking filters, and pre-amp gain.
 
 use crate::audio::dsp::db_to_linear;
-use crate::audio::soft_clip_sample;
+use crate::audio::true_peak_limit_sample;
 
 /// Standard ISO/VLC 10-band center frequencies in Hertz.
 pub const BAND_FREQUENCIES: [f32; 10] = [
     60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0,
 ];
 
-/// Second-order IIR biquad filter in Direct Form I implementation for a stereo channel pair.
+/// Second-order IIR biquad filter in Direct Form II Transposed (`f64` precision) for a stereo pair.
+///
+/// Using double-precision Direct Form II Transposed eliminates low-frequency coefficient quantization
+/// noise (e.g. 60 Hz at 48 kHz) and supports click-free in-place coefficient updates while preserving
+/// continuous delay state (`s1`, `s2`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiquadFilter {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    // Left channel delay state
-    x1_l: f32,
-    x2_l: f32,
-    y1_l: f32,
-    y2_l: f32,
-    // Right channel delay state
-    x1_r: f32,
-    x2_r: f32,
-    y1_r: f32,
-    y2_r: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    // Left channel Direct Form II Transposed state
+    s1_l: f64,
+    s2_l: f64,
+    // Right channel Direct Form II Transposed state
+    s1_r: f64,
+    s2_r: f64,
 }
 
 impl Default for BiquadFilter {
@@ -43,14 +43,10 @@ impl BiquadFilter {
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
-            x1_l: 0.0,
-            x2_l: 0.0,
-            y1_l: 0.0,
-            y2_l: 0.0,
-            x1_r: 0.0,
-            x2_r: 0.0,
-            y1_r: 0.0,
-            y2_r: 0.0,
+            s1_l: 0.0,
+            s2_l: 0.0,
+            s1_r: 0.0,
+            s2_r: 0.0,
         }
     }
 
@@ -61,17 +57,35 @@ impl BiquadFilter {
     /// - `q`: Filter quality factor (typically ~1.414 for ~1 octave bandwidth).
     /// - `gain_db`: Boost or cut in decibels [-20.0, 20.0].
     pub fn peaking_eq(sample_rate: f32, freq: f32, q: f32, gain_db: f32) -> Self {
-        if gain_db.abs() < 0.02 {
-            return Self::identity();
+        let mut filter = Self::identity();
+        filter.set_peaking_eq(sample_rate, freq, q, gain_db);
+        filter
+    }
+
+    /// Updates coefficients in-place to unity passthrough without resetting internal delay state.
+    pub fn set_identity(&mut self) {
+        self.b0 = 1.0;
+        self.b1 = 0.0;
+        self.b2 = 0.0;
+        self.a1 = 0.0;
+        self.a2 = 0.0;
+    }
+
+    /// Updates peaking equalizer coefficients in-place using `f64` arithmetic without resetting
+    /// the filter delay lines (`s1`, `s2`), eliminating audible clicks when moving EQ sliders.
+    pub fn set_peaking_eq(&mut self, sample_rate: f32, freq: f32, q: f32, gain_db: f32) {
+        if !gain_db.is_finite() || gain_db.abs() < 0.02 {
+            self.set_identity();
+            return;
         }
 
-        let sr = sample_rate.max(8000.0);
+        let sr = (sample_rate as f64).max(8000.0);
         let nyquist = sr * 0.495;
-        let f0 = freq.clamp(20.0, nyquist);
-        let q = q.max(0.1);
+        let f0 = (freq as f64).clamp(20.0, nyquist);
+        let q = (q as f64).max(0.1);
 
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let omega = 2.0 * std::f32::consts::PI * f0 / sr;
+        let a = 10.0_f64.powf((gain_db as f64) / 40.0);
+        let omega = 2.0 * std::f64::consts::PI * f0 / sr;
         let sin_omega = omega.sin();
         let cos_omega = omega.cos();
         let alpha = sin_omega / (2.0 * q);
@@ -84,60 +98,47 @@ impl BiquadFilter {
         let a2 = 1.0 - alpha / a;
 
         let inv_a0 = 1.0 / a0;
-
-        Self {
-            b0: b0 * inv_a0,
-            b1: b1 * inv_a0,
-            b2: b2 * inv_a0,
-            a1: a1 * inv_a0,
-            a2: a2 * inv_a0,
-            x1_l: 0.0,
-            x2_l: 0.0,
-            y1_l: 0.0,
-            y2_l: 0.0,
-            x1_r: 0.0,
-            x2_r: 0.0,
-            y1_r: 0.0,
-            y2_r: 0.0,
-        }
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
     }
 
     /// Resets the internal delay state variables to silence (0.0).
     pub fn reset(&mut self) {
-        self.x1_l = 0.0;
-        self.x2_l = 0.0;
-        self.y1_l = 0.0;
-        self.y2_l = 0.0;
-        self.x1_r = 0.0;
-        self.x2_r = 0.0;
-        self.y1_r = 0.0;
-        self.y2_r = 0.0;
+        self.s1_l = 0.0;
+        self.s2_l = 0.0;
+        self.s1_r = 0.0;
+        self.s2_r = 0.0;
     }
 
-    /// Processes a single stereo sample pair in Direct Form I.
+    /// Processes a single stereo sample pair in Direct Form II Transposed (`f64`).
     #[inline(always)]
     pub fn process_stereo(&mut self, left: &mut f32, right: &mut f32) {
-        let xl = if left.is_finite() { *left } else { 0.0 };
-        let yl = self.b0 * xl + self.b1 * self.x1_l + self.b2 * self.x2_l
-            - self.a1 * self.y1_l
-            - self.a2 * self.y2_l;
+        let xl = if left.is_finite() { *left as f64 } else { 0.0 };
+        let yl = self.b0 * xl + self.s1_l;
+        if yl.is_finite() {
+            self.s1_l = self.b1 * xl - self.a1 * yl + self.s2_l;
+            self.s2_l = self.b2 * xl - self.a2 * yl;
+            *left = yl as f32;
+        } else {
+            self.s1_l = 0.0;
+            self.s2_l = 0.0;
+            *left = 0.0;
+        }
 
-        self.x2_l = self.x1_l;
-        self.x1_l = xl;
-        self.y2_l = self.y1_l;
-        self.y1_l = if yl.is_finite() { yl } else { 0.0 };
-        *left = self.y1_l;
-
-        let xr = if right.is_finite() { *right } else { 0.0 };
-        let yr = self.b0 * xr + self.b1 * self.x1_r + self.b2 * self.x2_r
-            - self.a1 * self.y1_r
-            - self.a2 * self.y2_r;
-
-        self.x2_r = self.x1_r;
-        self.x1_r = xr;
-        self.y2_r = self.y1_r;
-        self.y1_r = if yr.is_finite() { yr } else { 0.0 };
-        *right = self.y1_r;
+        let xr = if right.is_finite() { *right as f64 } else { 0.0 };
+        let yr = self.b0 * xr + self.s1_r;
+        if yr.is_finite() {
+            self.s1_r = self.b1 * xr - self.a1 * yr + self.s2_r;
+            self.s2_r = self.b2 * xr - self.a2 * yr;
+            *right = yr as f32;
+        } else {
+            self.s1_r = 0.0;
+            self.s2_r = 0.0;
+            *right = 0.0;
+        }
     }
 }
 
@@ -343,7 +344,8 @@ impl AudioEqualizer10Band {
         }
     }
 
-    /// Recalculates filter coefficients based on current configuration and sample rate.
+    /// Recalculates filter coefficients in-place based on current configuration and sample rate,
+    /// preserving biquad delay states (`s1`, `s2`) to prevent audible clicks when moving EQ sliders.
     fn recalculate(&mut self) {
         self.pre_amp_linear = db_to_linear(self.config.pre_amp_db.clamp(-20.0, 20.0));
         self.active_band_indices.clear();
@@ -352,18 +354,18 @@ impl AudioEqualizer10Band {
         for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
             let gain = self.config.bands[i].clamp(-20.0, 20.0);
             if gain.abs() >= 0.05 {
-                self.filters[i] = BiquadFilter::peaking_eq(sr, freq, 1.414, gain);
+                self.filters[i].set_peaking_eq(sr, freq, 1.414, gain);
                 self.active_band_indices.push(i);
             } else {
-                self.filters[i] = BiquadFilter::identity();
+                self.filters[i].set_identity();
             }
         }
     }
 
     /// Processes interleaved stereo audio samples (`[L, R, L, R, ...]`) in-place.
     ///
-    /// Multiplies by pre-amp gain, chains active biquad filters, and applies `soft_clip_sample`
-    /// to eliminate digital clipping distortion.
+    /// Multiplies by pre-amp gain, chains active biquad filters, and applies `true_peak_limit_sample`
+    /// to eliminate digital clipping distortion without distorting mastered audio up to `-0.175 dBFS`.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
         if !self.is_active() || samples.is_empty() {
             return;
@@ -380,12 +382,12 @@ impl AudioEqualizer10Band {
                 self.filters[idx].process_stereo(left, right);
             }
 
-            *left = soft_clip_sample(*left);
-            *right = soft_clip_sample(*right);
+            *left = true_peak_limit_sample(*left);
+            *right = true_peak_limit_sample(*right);
         }
 
         for rem in remainder {
-            *rem = soft_clip_sample(*rem * pre_amp);
+            *rem = true_peak_limit_sample(*rem * pre_amp);
         }
     }
 }
@@ -404,8 +406,57 @@ mod tests {
         assert!((r - (-0.5)).abs() < 1e-6);
 
         biquad.reset();
-        assert_eq!(biquad.x1_l, 0.0);
-        assert_eq!(biquad.y1_l, 0.0);
+        assert_eq!(biquad.s1_l, 0.0);
+        assert_eq!(biquad.s2_l, 0.0);
+        assert_eq!(biquad.s1_r, 0.0);
+        assert_eq!(biquad.s2_r, 0.0);
+    }
+
+    #[test]
+    fn test_equalizer_in_place_coeff_update_preserves_state_without_click() {
+        let mut cfg = AudioEqualizerConfig::flat();
+        cfg.enabled = true;
+        cfg.bands[0] = 6.0; // 60 Hz bass boost (tests f64 stability at low freq / 48 kHz)
+        let mut eq = AudioEqualizer10Band::new(48_000, cfg);
+
+        // Warm up filter on a continuous 60 Hz sine wave
+        let mut block1 = Vec::with_capacity(4800 * 2);
+        for n in 0..4800 {
+            let phase = 2.0 * std::f32::consts::PI * 60.0 * (n as f32) / 48_000.0;
+            let s = phase.sin() * 0.25;
+            block1.push(s);
+            block1.push(s);
+        }
+        eq.process_interleaved(&mut block1);
+        let prev_l = block1[block1.len() - 2];
+        let state_before = (eq.filters[0].s1_l, eq.filters[0].s2_l);
+        assert!(
+            state_before.0.abs() > 1e-5 || state_before.1.abs() > 1e-5,
+            "filter delay state should be populated during sine processing"
+        );
+
+        // Move the 60 Hz slider slightly (+6.0 -> +6.5 dB): delay state MUST NOT be zeroed!
+        cfg.bands[0] = 6.5;
+        eq.set_config(cfg);
+        assert_eq!(
+            (eq.filters[0].s1_l, eq.filters[0].s2_l),
+            state_before,
+            "set_config must update biquad coefficients in-place without clearing delay lines"
+        );
+
+        let mut block2 = Vec::with_capacity(64 * 2);
+        for n in 4800..4864 {
+            let phase = 2.0 * std::f32::consts::PI * 60.0 * (n as f32) / 48_000.0;
+            let s = phase.sin() * 0.25;
+            block2.push(s);
+            block2.push(s);
+        }
+        eq.process_interleaved(&mut block2);
+        let jump = (block2[0] - prev_l).abs();
+        assert!(
+            jump < 0.05,
+            "slider adjustment should remain smooth with no click spike, got jump={jump}"
+        );
     }
 
     #[test]

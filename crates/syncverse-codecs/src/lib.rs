@@ -13,11 +13,14 @@ pub mod subtitle_decoder;
 pub mod universal_video;
 
 pub use audio::{
-    apply_gain, calculate_peak, calculate_rms, db_to_linear, linear_to_db, soft_clip_sample,
-    unpack_opus_packet, unpack_pcm, unpack_vorbis_audio_packet, AudioCodec, AudioDecoder,
-    AudioDynamicsCompressor, AudioEqualizer10Band, AudioEqualizerConfig, AudioStereoPan,
-    EqualizerPreset, LinearResampler, OpusBandwidth, OpusMode, OpusToc, PcmFormat,
-    UniversalAudioDecoder, UniversalAudioError, VorbisIdentificationHeader, BAND_FREQUENCIES,
+    apply_gain, apply_replay_gain, calculate_peak, calculate_rms, compute_replay_gain_linear,
+    db_to_linear, linear_to_db, parse_r128_q78_gain_db, parse_replay_gain_db,
+    parse_replay_gain_peak, soft_clip_sample, true_peak_limit_sample, unpack_opus_packet,
+    unpack_pcm, unpack_vorbis_audio_packet, AudioCodec, AudioDecoder, AudioDynamicsCompressor,
+    AudioEqualizer10Band, AudioEqualizerConfig, AudioStereoPan, EqualizerPreset, LinearResampler,
+    LoudnessNormalizerConfig, OpusBandwidth, OpusMode, OpusToc, PcmFormat, ReplayGainMetadata,
+    ReplayGainMode, UniversalAudioDecoder, UniversalAudioError, VorbisIdentificationHeader,
+    WsolaTimeStretcher, BAND_FREQUENCIES, WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
 };
 pub use color::{
     clamp_u8, convert_rgba_to_terminal, convert_yuv420p_to_rgba, convert_yuv420p_to_terminal,
@@ -25,7 +28,11 @@ pub use color::{
     ColorStandard, TerminalColorCell, TerminalTrueColorBuffer,
 };
 pub use error::CodecError;
-pub use frame::{AlignedBuffer, AudioFramePCM, VideoFrameRGBA, VideoFrameYUV420p};
+pub use frame::{
+    AlignedBuffer, AudioFramePCM, PlanarPixelFormat, RgbaFramePool, VideoColorPrimaries,
+    VideoColorRange, VideoColorSpace, VideoColorimetry, VideoFramePlanar, VideoFrameRGBA,
+    VideoFrameYUV420p, VideoTransferFunction,
+};
 pub use h264::{
     extract_nal_units, parse_annex_b, parse_avcc, unescape_rbsp, AnnexBScanner, H264Decoder,
     NalHeader, NalUnitType, Pps, SliceHeader, SliceType, Sps,

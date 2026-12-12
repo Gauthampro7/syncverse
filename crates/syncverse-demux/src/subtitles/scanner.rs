@@ -328,6 +328,18 @@ pub fn parse_subtitle_file<P: AsRef<Path>>(
     parse_subtitle_file_with_fps(path, track_id, media_stem, None)
 }
 
+/// Returns `true` if `filename` starts with `media_stem` (ASCII case-insensitive) followed
+/// immediately by a word/tag delimiter (`.`, `-`, `_`, `' '`, `(`, `[`), preventing false
+/// prefix matches such as `movie.mkv` matching `movie2.srt` or `movies.srt`.
+fn matches_media_stem(filename: &str, media_stem: &str) -> bool {
+    let fname_lower = filename.to_ascii_lowercase();
+    let stem_lower = media_stem.to_ascii_lowercase();
+    let Some(rest) = fname_lower.strip_prefix(&stem_lower) else {
+        return false;
+    };
+    matches!(rest.chars().next(), Some('.' | '-' | '_' | ' ' | '(' | '['))
+}
+
 /// Automatically scans the directory of `media_path` and standard subtitle subdirectories
 /// (`subtitles/`, `Subtitles/`, `subs/`, `Subs/`) for matching external subtitles.
 ///
@@ -405,8 +417,8 @@ pub fn scan_external_subtitles_with_fps<P: AsRef<Path>>(
                 continue;
             }
 
-            // Check if filename matches media stem prefix
-            if !fname.to_ascii_lowercase().starts_with(&media_stem.to_ascii_lowercase()) {
+            // Check if filename matches media stem with a proper delimiter boundary
+            if !matches_media_stem(fname, media_stem) {
                 continue;
             }
 
@@ -455,6 +467,8 @@ mod tests {
         let en_sub = temp_dir.join("avatar.en.srt");
         let fr_sub = temp_dir.join("avatar.fr.vtt");
         let unrelated = temp_dir.join("other_movie.en.srt");
+        let prefix_trap = temp_dir.join("avatar2.en.srt");
+        let plural_trap = temp_dir.join("avatars.srt");
 
         fs::write(&movie_path, b"fake video").unwrap();
 
@@ -470,8 +484,24 @@ mod tests {
         let mut f3 = fs::File::create(&unrelated).unwrap();
         f3.write_all(srt_content.as_bytes()).unwrap();
 
+        let mut f4 = fs::File::create(&prefix_trap).unwrap();
+        f4.write_all(srt_content.as_bytes()).unwrap();
+
+        let mut f5 = fs::File::create(&plural_trap).unwrap();
+        f5.write_all(srt_content.as_bytes()).unwrap();
+
         let discovered = scan_external_subtitles(&movie_path);
         assert_eq!(discovered.len(), 2);
+
+        // Direct stem-boundary unit assertions
+        assert!(matches_media_stem("movie.srt", "movie"));
+        assert!(matches_media_stem("movie.en.srt", "movie"));
+        assert!(matches_media_stem("movie_en.srt", "movie"));
+        assert!(matches_media_stem("movie-fr.vtt", "movie"));
+        assert!(matches_media_stem("movie (forced).ass", "movie"));
+        assert!(!matches_media_stem("movie2.srt", "movie"));
+        assert!(!matches_media_stem("movie2.en.srt", "movie"));
+        assert!(!matches_media_stem("movies.srt", "movie"));
 
         assert_eq!(discovered[0].language.as_deref(), Some("en"));
         assert_eq!(discovered[0].title, "English");

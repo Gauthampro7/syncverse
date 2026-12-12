@@ -8,6 +8,7 @@ pub mod pcm;
 pub mod resampler;
 pub mod universal;
 pub mod vorbis;
+pub mod wsola;
 
 pub use decoder::{AudioCodec, AudioDecoder};
 pub use dsp::{
@@ -22,6 +23,11 @@ pub use pcm::{unpack_pcm, PcmFormat};
 pub use resampler::LinearResampler;
 pub use universal::{UniversalAudioDecoder, UniversalAudioError};
 pub use vorbis::{unpack_vorbis_audio_packet, VorbisIdentificationHeader};
+pub use wsola::{
+    apply_replay_gain, compute_replay_gain_linear, parse_r128_q78_gain_db, parse_replay_gain_db,
+    parse_replay_gain_peak, LoudnessNormalizerConfig, ReplayGainMetadata, ReplayGainMode,
+    WsolaTimeStretcher, WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
+};
 
 /// Smooth, zero-allocation soft-knee saturation curve for audio samples exceeding +/-0.85.
 ///
@@ -40,6 +46,27 @@ pub fn soft_clip_sample(s: f32) -> f32 {
         0.85 + 0.15 * ((s - 0.85) / 0.15).tanh()
     } else {
         -0.85 - 0.15 * ((-s - 0.85) / 0.15).tanh()
+    }
+}
+
+/// Transparent true-peak soft limiter with knee at `+/-0.98` (`-0.175 dBFS`).
+///
+/// Passes normal mastered audio (including `-1 dBFS` / `0.891` peaks) bit-exact with zero
+/// harmonic distortion while smoothly limiting overshoots above `0.98` into `[-1.0, 1.0]`
+/// with $C^1$ derivative continuity. Any `NaN` inputs are silenced to `0.0`.
+#[inline(always)]
+pub fn true_peak_limit_sample(s: f32) -> f32 {
+    const KNEE: f32 = 0.98;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    if s.is_nan() {
+        return 0.0;
+    }
+    if s.abs() <= KNEE {
+        s
+    } else if s > KNEE {
+        KNEE + HEADROOM * ((s - KNEE) / HEADROOM).tanh()
+    } else {
+        -KNEE - HEADROOM * ((-s - KNEE) / HEADROOM).tanh()
     }
 }
 
@@ -89,6 +116,26 @@ mod tests {
     #[test]
     fn test_soft_clip_nan_silencing() {
         assert_eq!(soft_clip_sample(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn test_true_peak_limit_transparent_up_to_098_and_bounded() {
+        // Normal -1 dBFS (~0.891) through 0.98 must pass bit-exact with zero distortion
+        for &s in &[0.0f32, 0.5, -0.5, 0.85, -0.85, 0.89125, -0.89125, 0.98, -0.98] {
+            assert_eq!(true_peak_limit_sample(s), s);
+        }
+
+        // Above 0.98 compresses smoothly into (0.98, 1.0]
+        let pos_one = true_peak_limit_sample(1.0);
+        assert!(pos_one > 0.98 && pos_one < 1.0);
+        let neg_one = true_peak_limit_sample(-1.0);
+        assert!(neg_one < -0.98 && neg_one > -1.0);
+        assert!((pos_one + neg_one).abs() < 1e-6);
+
+        // Extremes & NaN
+        assert_eq!(true_peak_limit_sample(f32::NAN), 0.0);
+        assert!((0.9999..=1.0).contains(&true_peak_limit_sample(10.0)));
+        assert!((-1.0..=-0.9999).contains(&true_peak_limit_sample(-10.0)));
     }
 }
 

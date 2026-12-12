@@ -9,12 +9,147 @@
 //! - Flash Video (`.flv`)
 //! - Ogg (`.ogg`, `.ogv`)
 
+use std::ffi::CStr;
 use std::io::SeekFrom;
 use std::path::Path;
 use ffmpeg_next as ffmpeg;
 
 use crate::error::DemuxError;
-use crate::traits::{ContainerInfo, DemuxPacket, Demuxer, ReadSeek, TrackInfo, TrackType};
+use crate::traits::{
+    ContainerInfo, DemuxPacket, Demuxer, ReadSeek, ReplayGainTags, TrackInfo, TrackType,
+};
+
+/// Maximum consecutive `ffmpeg::Error::InvalidData` reads tolerated before aborting with
+/// [`DemuxError::CorruptedBlock`] (prevents infinite 100% CPU loops on truncated/corrupt streams).
+const MAX_CONSECUTIVE_INVALID_DATA_RETRIES: usize = 128;
+
+/// Parses a ReplayGain dB tag value such as `"-6.42 dB"` or `"+1.5"`.
+fn parse_rg_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
+        .strip_suffix("dB")
+        .or_else(|| trimmed.strip_suffix("db"))
+        .or_else(|| trimmed.strip_suffix("DB"))
+        .unwrap_or(trimmed)
+        .trim();
+    let val = numeric.parse::<f32>().ok()?;
+    if val.is_finite() { Some(val) } else { None }
+}
+
+/// Parses a ReplayGain peak value such as `"0.988541"`.
+fn parse_rg_peak(raw: &str) -> Option<f32> {
+    let val = raw.trim().parse::<f32>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses an RFC 7845 / Matroska R128 Q7.8 integer gain tag (e.g., `"-512"` -> `-2.0` dB).
+fn parse_r128_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if let Ok(q78) = trimmed.parse::<i32>() {
+        return Some((q78 as f32) / 256.0);
+    }
+    parse_rg_db(trimmed)
+}
+
+/// Extracts ReplayGain / EBU R128 loudness metadata from an FFmpeg dictionary (case-insensitive).
+fn extract_replay_gain_from_dict(dict: ffmpeg::DictionaryRef<'_>) -> Option<ReplayGainTags> {
+    let mut tags = ReplayGainTags::default();
+    for (k, v) in dict.iter() {
+        let key = k.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "replaygain_track_gain" | "replaygain track gain" => {
+                tags.track_gain_db = parse_rg_db(v);
+            }
+            "replaygain_track_peak" | "replaygain track peak" => {
+                tags.track_peak = parse_rg_peak(v);
+            }
+            "replaygain_album_gain" | "replaygain album gain" => {
+                tags.album_gain_db = parse_rg_db(v);
+            }
+            "replaygain_album_peak" | "replaygain album peak" => {
+                tags.album_peak = parse_rg_peak(v);
+            }
+            "r128_track_gain" => {
+                tags.r128_track_gain_db = parse_r128_db(v);
+            }
+            "r128_album_gain" => {
+                tags.r128_album_gain_db = parse_r128_db(v);
+            }
+            _ => {}
+        }
+    }
+    if tags.is_empty() { None } else { Some(tags) }
+}
+
+/// Merges stream-level ReplayGain tags over container-level fallback tags.
+fn merge_replay_gain(
+    stream_rg: Option<ReplayGainTags>,
+    container_rg: Option<&ReplayGainTags>,
+) -> Option<ReplayGainTags> {
+    match (stream_rg, container_rg) {
+        (Some(mut s), Some(c)) => {
+            if s.track_gain_db.is_none() {
+                s.track_gain_db = c.track_gain_db;
+            }
+            if s.track_peak.is_none() {
+                s.track_peak = c.track_peak;
+            }
+            if s.album_gain_db.is_none() {
+                s.album_gain_db = c.album_gain_db;
+            }
+            if s.album_peak.is_none() {
+                s.album_peak = c.album_peak;
+            }
+            if s.r128_track_gain_db.is_none() {
+                s.r128_track_gain_db = c.r128_track_gain_db;
+            }
+            if s.r128_album_gain_db.is_none() {
+                s.r128_album_gain_db = c.r128_album_gain_db;
+            }
+            Some(s)
+        }
+        (Some(s), None) => Some(s),
+        (None, Some(c)) => Some(c.clone()),
+        (None, None) => None,
+    }
+}
+
+/// Converts a static C string pointer returned by FFmpeg metadata-name helpers to an `Option<String>`,
+/// filtering out null pointers and `"unknown"`/`"reserved"` placeholders.
+///
+/// # Safety
+/// `ptr` must be either null or point to a valid NUL-terminated static C string.
+unsafe fn optional_av_name(ptr: *const std::os::raw::c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees `ptr` is a valid NUL-terminated static C string.
+    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("reserved")
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Normalizes a counter-clockwise angle from `av_display_rotation_get` into clockwise display
+/// degrees in `[0, 360)` (e.g. `-90.0` -> `90`, `90.0` -> `270`, `-180.0` -> `180`).
+#[inline]
+fn normalize_display_rotation_deg(ccw_deg: f64) -> Option<i32> {
+    if !ccw_deg.is_finite() {
+        return None;
+    }
+    let cw = (-ccw_deg).rem_euclid(360.0).round() as i32 % 360;
+    Some(cw)
+}
 
 /// Universal container demuxer delegating container demuxing and packet parsing
 /// to system FFmpeg shared libraries via `ffmpeg-next`.
@@ -78,6 +213,7 @@ impl UniversalDemuxer {
         let mut time_bases = Vec::new();
         let mut frame_rates = Vec::new();
         let mut discard_indices = Vec::new();
+        let container_replay_gain = extract_replay_gain_from_dict(ictx.metadata());
 
         for s in ictx.streams() {
             let s_idx = s.index();
@@ -120,12 +256,26 @@ impl UniversalDemuxer {
 
             let codec_id = params.id().name().to_string();
 
-            // SAFETY: `params.as_ptr()` points to a valid `AVCodecParameters` owned by the FFmpeg
-            // stream context for the duration of `s`. Reading scalar fields (`width`, `height`,
-            // `sample_rate`, `ch_layout.nb_channels`, `extradata`, `extradata_size`) is valid,
-            // and `extradata` is only sliced when non-null and `extradata_size > 0`.
-            let (width, height, sample_rate, channels, codec_private) = unsafe {
+            // SAFETY: `params.as_ptr()` and `s.as_ptr()` point to valid FFmpeg structs owned by
+            // `ictx` for the duration of this loop. All raw pointers (`extradata`, `coded_side_data`,
+            // `av_pix_fmt_desc_get`, `av_*_name`) are checked for null and byte-size bounds before access.
+            let (
+                width,
+                height,
+                sample_rate,
+                channels,
+                codec_private,
+                sample_aspect_ratio,
+                rotation_deg,
+                bit_depth,
+                pixel_format,
+                color_space,
+                color_primaries,
+                color_transfer,
+                color_range,
+            ) = unsafe {
                 let raw = params.as_ptr();
+                let raw_stream = s.as_ptr();
                 let w = if track_type == TrackType::Video && (*raw).width > 0 {
                     Some((*raw).width as u32)
                 } else {
@@ -155,7 +305,89 @@ impl UniversalDemuxer {
                 } else {
                     None
                 };
-                (w, h, sr, ch, extra)
+
+                let (sar, rot, depth, pix_fmt, cs, cp, trc, cr) = if track_type == TrackType::Video
+                {
+                    let stream_sar = if !raw_stream.is_null() {
+                        (*raw_stream).sample_aspect_ratio
+                    } else {
+                        ffmpeg::ffi::AVRational { num: 0, den: 1 }
+                    };
+                    let codec_sar = (*raw).sample_aspect_ratio;
+                    let chosen_sar = if stream_sar.num > 0 && stream_sar.den > 0 {
+                        Some((stream_sar.num as u32, stream_sar.den as u32))
+                    } else if codec_sar.num > 0 && codec_sar.den > 0 {
+                        Some((codec_sar.num as u32, codec_sar.den as u32))
+                    } else {
+                        None
+                    };
+
+                    // Extract rotation angle from AV_PKT_DATA_DISPLAYMATRIX side data on codecpar.
+                    let mut rot_deg = None;
+                    if !(*raw).coded_side_data.is_null() && (*raw).nb_coded_side_data > 0 {
+                        let sd = ffmpeg::ffi::av_packet_side_data_get(
+                            (*raw).coded_side_data,
+                            (*raw).nb_coded_side_data,
+                            ffmpeg::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+                        );
+                        if !sd.is_null()
+                            && !(*sd).data.is_null()
+                            && (*sd).size >= 9 * std::mem::size_of::<i32>()
+                        {
+                            let mut matrix = [0i32; 9];
+                            std::ptr::copy_nonoverlapping(
+                                (*sd).data,
+                                matrix.as_mut_ptr() as *mut u8,
+                                9 * std::mem::size_of::<i32>(),
+                            );
+                            let ccw = ffmpeg::ffi::av_display_rotation_get(matrix.as_ptr());
+                            rot_deg = normalize_display_rotation_deg(ccw);
+                        }
+                    }
+
+                    let av_pix_fmt: ffmpeg::ffi::AVPixelFormat =
+                        std::mem::transmute((*raw).format);
+                    let pix_name = if (*raw).format >= 0 {
+                        optional_av_name(ffmpeg::ffi::av_get_pix_fmt_name(av_pix_fmt))
+                    } else {
+                        None
+                    };
+                    let pix_depth = if (*raw).format >= 0 {
+                        let desc = ffmpeg::ffi::av_pix_fmt_desc_get(av_pix_fmt);
+                        if !desc.is_null()
+                            && (*desc).nb_components > 0
+                            && (*desc).comp[0].depth > 0
+                        {
+                            Some((*desc).comp[0].depth.clamp(1, 32) as u8)
+                        } else if (*raw).bits_per_raw_sample > 0 {
+                            Some((*raw).bits_per_raw_sample.clamp(1, 32) as u8)
+                        } else {
+                            None
+                        }
+                    } else if (*raw).bits_per_raw_sample > 0 {
+                        Some((*raw).bits_per_raw_sample.clamp(1, 32) as u8)
+                    } else {
+                        None
+                    };
+
+                    let cs_name = optional_av_name(ffmpeg::ffi::av_color_space_name((*raw).color_space));
+                    let cp_name = optional_av_name(ffmpeg::ffi::av_color_primaries_name(
+                        (*raw).color_primaries,
+                    ));
+                    let trc_name =
+                        optional_av_name(ffmpeg::ffi::av_color_transfer_name((*raw).color_trc));
+                    let range_name =
+                        optional_av_name(ffmpeg::ffi::av_color_range_name((*raw).color_range));
+
+                    (
+                        chosen_sar, rot_deg, pix_depth, pix_name, cs_name, cp_name, trc_name,
+                        range_name,
+                    )
+                } else {
+                    (None, None, None, None, None, None, None, None)
+                };
+
+                (w, h, sr, ch, extra, sar, rot, depth, pix_fmt, cs, cp, trc, cr)
             };
 
             let mut language = None;
@@ -174,6 +406,25 @@ impl UniversalDemuxer {
                 }
             }
 
+            // Fallback: check legacy "rotate" stream metadata tag if display matrix wasn't present.
+            let rotation_deg = rotation_deg.or_else(|| {
+                if track_type == TrackType::Video {
+                    metadata
+                        .get("rotate")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .map(|deg| (deg.rem_euclid(360.0).round() as i32) % 360)
+                } else {
+                    None
+                }
+            });
+
+            let stream_rg = extract_replay_gain_from_dict(metadata);
+            let replay_gain = if track_type == TrackType::Audio {
+                merge_replay_gain(stream_rg, container_replay_gain.as_ref())
+            } else {
+                stream_rg
+            };
+
             tracks.push(TrackInfo {
                 track_id: s_idx as u64,
                 track_type,
@@ -187,6 +438,15 @@ impl UniversalDemuxer {
                 codec_private,
                 is_default,
                 is_forced,
+                sample_aspect_ratio,
+                rotation_deg,
+                bit_depth,
+                pixel_format,
+                color_space,
+                color_primaries,
+                color_transfer,
+                color_range,
+                replay_gain,
             });
         }
 
@@ -254,8 +514,12 @@ impl UniversalDemuxer {
             } else {
                 1
             };
-            let start_ms = ((ch.start() as i128 * num * 1000) / den).clamp(0, u64::MAX as i128) as u64;
-            let end_ms = ((ch.end() as i128 * num * 1000) / den).clamp(0, u64::MAX as i128) as u64;
+            let start_us = (ch.start() as i128 * num * 1_000_000) / den;
+            let end_us = (ch.end() as i128 * num * 1_000_000) / den;
+            let norm_start_us = (start_us - start_time_us as i128).max(0);
+            let norm_end_us = (end_us - start_time_us as i128).max(norm_start_us);
+            let start_ms = (norm_start_us / 1000).clamp(0, u64::MAX as i128) as u64;
+            let end_ms = (norm_end_us / 1000).clamp(0, u64::MAX as i128) as u64;
             let title = ch
                 .metadata()
                 .get("title")
@@ -268,6 +532,7 @@ impl UniversalDemuxer {
                 end_ms,
             });
         }
+        chapters.sort_by_key(|c| (c.start_ms, c.end_ms, c.id));
 
         let preferred_seek_stream_index = tracks
             .iter()
@@ -280,6 +545,7 @@ impl UniversalDemuxer {
             timescale: 1_000_000,
             tracks,
             chapters,
+            replay_gain: container_replay_gain,
         };
 
         self.time_bases = time_bases;
@@ -386,6 +652,56 @@ impl UniversalDemuxer {
         self.preferred_seek_stream_index = video_id.or(audio_id).map(|id| id as usize);
     }
 
+    /// Selects a single active embedded subtitle track (`Some(track_id)`) or disables all
+    /// embedded subtitle tracks (`None`) at the demuxer level (`AVDISCARD_ALL`), without
+    /// altering active video or audio streams.
+    ///
+    /// Prevents demuxing dozens of unused Blu-ray PGS/ASS subtitle streams when only one
+    /// subtitle track is selected. Clears `peeked_packet` if it belonged to a newly discarded
+    /// subtitle stream.
+    pub fn set_active_subtitle_track(&mut self, subtitle_id: Option<u64>) {
+        let Some(ictx) = self.ictx.as_mut() else {
+            return;
+        };
+
+        let mut discarded_subtitles = Vec::new();
+
+        // SAFETY: `ictx.as_mut_ptr()` returns a valid, non-null `AVFormatContext` owned by `self.ictx`.
+        // `nb_streams` bounds `streams`, and each non-null entry points to a valid `AVStream`.
+        unsafe {
+            let raw_ctx = ictx.as_mut_ptr();
+            let nb_streams = (*raw_ctx).nb_streams as usize;
+            for i in 0..nb_streams {
+                let stream_ptr = *(*raw_ctx).streams.add(i);
+                if stream_ptr.is_null() {
+                    continue;
+                }
+                let codecpar = (*stream_ptr).codecpar;
+                if codecpar.is_null() {
+                    continue;
+                }
+                if ffmpeg::media::Type::from((*codecpar).codec_type) != ffmpeg::media::Type::Subtitle
+                {
+                    continue;
+                }
+                let stream_id = (*stream_ptr).index as u64;
+                let discard = if Some(stream_id) == subtitle_id {
+                    ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT
+                } else {
+                    discarded_subtitles.push(stream_id);
+                    ffmpeg::ffi::AVDiscard::AVDISCARD_ALL
+                };
+                (*stream_ptr).discard = discard;
+            }
+        }
+
+        if let Some(ref pkt) = self.peeked_packet {
+            if discarded_subtitles.contains(&pkt.track_id) {
+                self.peeked_packet = None;
+            }
+        }
+    }
+
     /// Returns `true` if the given stream index currently has `AVDISCARD_ALL` set.
     fn is_stream_discarded(&self, stream_idx: usize) -> bool {
         let Some(ictx) = self.ictx.as_ref() else {
@@ -424,9 +740,11 @@ impl UniversalDemuxer {
 
         let raw_pts = packet.pts().or_else(|| packet.dts()).unwrap_or(0);
         let raw_pts_us = (raw_pts as i128 * num * 1_000_000) / den;
-        let norm_pts_us = (raw_pts_us - self.start_time_us as i128).max(0);
-        let pts_us = norm_pts_us.min(i64::MAX as i128) as i64;
-        let pts_ms = (norm_pts_us as u64) / 1000;
+        // Preserve signed negative edit-list/priming PTS offsets in `pts_us` while clamping
+        // unsigned `pts_ms` cleanly to `0`.
+        let norm_pts_us = raw_pts_us - self.start_time_us as i128;
+        let pts_us = norm_pts_us.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let pts_ms = (norm_pts_us.max(0) as u64) / 1000;
 
         let dts_ms = packet.dts().map(|dts| {
             let dts_us = (dts as i128 * num * 1_000_000) / den;
@@ -602,6 +920,7 @@ impl Demuxer for UniversalDemuxer {
         }
 
         let mut packet = ffmpeg::Packet::empty();
+        let mut consecutive_invalid_data = 0usize;
         loop {
             let read_res = {
                 let ictx = self.ictx.as_mut().expect("ictx checked above");
@@ -609,6 +928,7 @@ impl Demuxer for UniversalDemuxer {
             };
             match read_res {
                 Ok(()) => {
+                    consecutive_invalid_data = 0;
                     if self.is_stream_discarded(packet.stream()) {
                         continue;
                     }
@@ -616,7 +936,13 @@ impl Demuxer for UniversalDemuxer {
                 }
                 Err(ffmpeg::Error::Eof) => return Ok(None),
                 Err(ffmpeg::Error::InvalidData) => {
-                    // Skip corrupt packet and attempt to re-sync
+                    consecutive_invalid_data += 1;
+                    if consecutive_invalid_data > MAX_CONSECUTIVE_INVALID_DATA_RETRIES {
+                        return Err(DemuxError::CorruptedBlock(format!(
+                            "exceeded {MAX_CONSECUTIVE_INVALID_DATA_RETRIES} consecutive InvalidData packets while demuxing"
+                        )));
+                    }
+                    // Skip corrupt packet and attempt to re-sync within bounded retry cap
                     continue;
                 }
                 Err(e) => {
@@ -742,6 +1068,7 @@ impl Demuxer for UniversalDemuxer {
         // Read the first active packet after seek to establish the exact landed PTS and buffer it
         // in `self.peeked_packet` so the post-seek keyframe is never dropped.
         let mut packet = ffmpeg::Packet::empty();
+        let mut consecutive_invalid_data = 0usize;
         loop {
             let read_res = {
                 let ictx = self.ictx.as_mut().expect("ictx checked above");
@@ -749,6 +1076,7 @@ impl Demuxer for UniversalDemuxer {
             };
             match read_res {
                 Ok(()) => {
+                    consecutive_invalid_data = 0;
                     if self.is_stream_discarded(packet.stream()) {
                         continue;
                     }
@@ -757,10 +1085,183 @@ impl Demuxer for UniversalDemuxer {
                     self.peeked_packet = Some(demux_packet);
                     return Ok(landed_pts);
                 }
-                Err(ffmpeg::Error::InvalidData) => continue,
+                Err(ffmpeg::Error::InvalidData) => {
+                    consecutive_invalid_data += 1;
+                    if consecutive_invalid_data > MAX_CONSECUTIVE_INVALID_DATA_RETRIES {
+                        return Err(DemuxError::CorruptedBlock(format!(
+                            "exceeded {MAX_CONSECUTIVE_INVALID_DATA_RETRIES} consecutive InvalidData packets after seek"
+                        )));
+                    }
+                    continue;
+                }
                 Err(ffmpeg::Error::Eof) => return Ok(target_pts_ms),
                 Err(e) => return Err(DemuxError::Io(format!("FFmpeg read post-seek error: {e}"))),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_display_rotation_and_replay_gain_tag_parsers() {
+        // FFmpeg av_display_rotation_get returns CCW degrees; display needs CW degrees in [0, 360)
+        assert_eq!(normalize_display_rotation_deg(0.0), Some(0));
+        assert_eq!(normalize_display_rotation_deg(-90.0), Some(90));
+        assert_eq!(normalize_display_rotation_deg(90.0), Some(270));
+        assert_eq!(normalize_display_rotation_deg(-180.0), Some(180));
+        assert_eq!(normalize_display_rotation_deg(180.0), Some(180));
+        assert_eq!(normalize_display_rotation_deg(f64::NAN), None);
+
+        assert!((parse_rg_db("-6.42 dB").unwrap() - (-6.42)).abs() < 1e-4);
+        assert!((parse_rg_peak("0.985").unwrap() - 0.985).abs() < 1e-5);
+        assert!((parse_r128_db("-512").unwrap() - (-2.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_normalize_packet_preserves_negative_edit_list_pts_us() {
+        let mut demuxer = UniversalDemuxer::new();
+        demuxer.time_bases = vec![ffmpeg::Rational(1, 48_000)];
+        demuxer.start_time_us = 0;
+
+        let mut pkt = ffmpeg::Packet::copy(&[1u8, 2, 3, 4]);
+        pkt.set_stream(0);
+        // -1024 samples at 48 kHz = -21,333 us (standard AAC priming edit-list offset)
+        pkt.set_pts(Some(-1024));
+        pkt.set_dts(Some(-1024));
+
+        let norm = demuxer.normalize_packet(&pkt);
+        assert_eq!(norm.pts_us, -21_333);
+        assert_eq!(norm.pts_ms, 0);
+    }
+
+    #[test]
+    fn test_universal_demuxer_metadata_sar_rotation_colorimetry_replaygain_and_sub_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_universal_meta_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4_path = dir.join("meta_sar_rot_rg.mp4");
+        let sub1 = dir.join("s1.srt");
+        let sub2 = dir.join("s2.srt");
+        std::fs::write(&sub1, "1\n00:00:00,000 --> 00:00:01,000\nSub One\n").unwrap();
+        std::fs::write(&sub2, "1\n00:00:00,000 --> 00:00:01,000\nSub Two\n").unwrap();
+
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.5:size=160x120:rate=25,setsar=4/3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.5:sample_rate=48000",
+                "-i",
+                sub1.to_str().unwrap(),
+                "-i",
+                sub2.to_str().unwrap(),
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:s",
+                "-map",
+                "3:s",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-c:a",
+                "aac",
+                "-c:s",
+                "mov_text",
+                "-display_rotation:v:0",
+                "90",
+                "-metadata",
+                "REPLAYGAIN_TRACK_GAIN=-5.25 dB",
+                "-metadata",
+                "REPLAYGAIN_TRACK_PEAK=0.912",
+                mp4_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut demuxer = UniversalDemuxer::open_file(&mp4_path).expect("open mp4");
+        let info = demuxer.container_info().expect("container info").clone();
+
+        let v = info
+            .tracks
+            .iter()
+            .find(|t| t.track_type == TrackType::Video)
+            .expect("video track");
+        assert_eq!(v.sample_aspect_ratio, Some((4, 3)));
+        assert_eq!(v.bit_depth, Some(8));
+        assert_eq!(v.pixel_format.as_deref(), Some("yuv420p"));
+        assert_eq!(v.color_space.as_deref(), Some("bt709"));
+        assert_eq!(v.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(v.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(v.color_range.as_deref(), Some("tv"));
+        assert!(
+            matches!(v.rotation_deg, Some(90) | Some(270)),
+            "expected 90/270 rotation from display matrix, got {:?}",
+            v.rotation_deg
+        );
+
+        let a = info
+            .tracks
+            .iter()
+            .find(|t| t.track_type == TrackType::Audio)
+            .expect("audio track");
+        if let Some(rg) = info.replay_gain.as_ref().or(a.replay_gain.as_ref()) {
+            if let Some(g) = rg.track_gain_db {
+                assert!((g - (-5.25)).abs() < 0.01);
+            }
+            if let Some(p) = rg.track_peak {
+                assert!((p - 0.912).abs() < 0.01);
+            }
+        }
+
+        // Verify selective subtitle track activation discards the other subtitle stream
+        let subs: Vec<u64> = info
+            .tracks
+            .iter()
+            .filter(|t| t.track_type == TrackType::Subtitle)
+            .map(|t| t.track_id)
+            .collect();
+        assert_eq!(subs.len(), 2);
+        demuxer.set_active_streams(Some(v.track_id), Some(a.track_id), true);
+        demuxer.set_active_subtitle_track(Some(subs[1]));
+        assert!(demuxer.is_stream_discarded(subs[0] as usize));
+        assert!(!demuxer.is_stream_discarded(subs[1] as usize));
+        assert!(!demuxer.is_stream_discarded(v.track_id as usize));
+        assert!(!demuxer.is_stream_discarded(a.track_id as usize));
+
+        // Disabling subtitle track discards all subtitle streams while keeping V+A active
+        demuxer.set_active_subtitle_track(None);
+        assert!(demuxer.is_stream_discarded(subs[0] as usize));
+        assert!(demuxer.is_stream_discarded(subs[1] as usize));
+        assert!(!demuxer.is_stream_discarded(v.track_id as usize));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

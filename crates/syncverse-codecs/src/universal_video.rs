@@ -18,7 +18,10 @@
 
 use crate::color::ColorStandard;
 use crate::error::CodecError;
-use crate::frame::{RgbaFramePool, VideoFrameRGBA, VideoFrameYUV420p};
+use crate::frame::{
+    PlanarPixelFormat, RgbaFramePool, VideoColorPrimaries, VideoColorRange, VideoColorSpace,
+    VideoColorimetry, VideoFramePlanar, VideoFrameRGBA, VideoFrameYUV420p, VideoTransferFunction,
+};
 use crate::hwaccel::{
     self, DecoderBackend, HwDeviceContext, HwFallbackReason, HwNegotiation, HwdecConfig,
     MAX_CONSECUTIVE_HW_ERRORS,
@@ -70,6 +73,21 @@ struct HwState {
     frames: u64,
 }
 
+/// Cache key for the direct-to-RGBA `swscale` context.
+///
+/// Keying by geometry, source pixel format, color space, quantization range, and fallback
+/// standard guarantees that dynamic mid-stream colorimetry or range changes rebuild the scaler
+/// instead of silently reusing stale matrix coefficients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RgbaScalerKey {
+    width: u32,
+    height: u32,
+    pixel_format: ffmpeg::format::Pixel,
+    color_space: ffmpeg::color::Space,
+    color_range: ffmpeg::color::Range,
+    color_standard: ColorStandard,
+}
+
 /// Universal video decoder supporting H.264, H.265, VP8, VP9, AV1, MPEG-2, MPEG-4, and VC-1.
 pub struct UniversalVideoDecoder {
     /// Underlying opened FFmpeg video decoder context.
@@ -78,12 +96,14 @@ pub struct UniversalVideoDecoder {
     scaler: Option<ScalerContext>,
     /// Last pixel format configured in the YUV420P swscale scaler context.
     last_scaler_format: Option<ffmpeg::format::Pixel>,
+    /// Last destination pixel format configured in the planar swscale scaler context.
+    last_scaler_dst_format: Option<ffmpeg::format::Pixel>,
     /// Last width configured in the YUV420P swscale scaler context.
     last_scaler_width: u32,
     /// Last height configured in the YUV420P swscale scaler context.
     last_scaler_height: u32,
-    /// Cached direct-to-RGBA swscale context keyed by `(width, height, src_pixel_format)`.
-    rgba_scaler: Option<(u32, u32, ffmpeg::format::Pixel, ScalerContext)>,
+    /// Cached direct-to-RGBA swscale context keyed by `(w, h, fmt, color_space, color_range, std)`.
+    rgba_scaler: Option<(RgbaScalerKey, ScalerContext)>,
     /// Intermediate frame buffer for YUV420P format conversion.
     intermediate_frame: ffmpeg::util::frame::Video,
     /// Active color standard (BT.601 / BT.709).
@@ -139,6 +159,7 @@ impl UniversalVideoDecoder {
             decoder,
             scaler: None,
             last_scaler_format: None,
+            last_scaler_dst_format: None,
             last_scaler_width: 0,
             last_scaler_height: 0,
             rgba_scaler: None,
@@ -518,6 +539,7 @@ impl UniversalVideoDecoder {
         self.decoder = opened.decoder;
         self.scaler = None;
         self.last_scaler_format = None;
+        self.last_scaler_dst_format = None;
         self.rgba_scaler = None;
         self.intermediate_frame = ffmpeg::util::frame::Video::empty();
         self.hw = None;
@@ -745,8 +767,7 @@ impl UniversalVideoDecoder {
         let packet = Self::build_us_packet(data, pts_us, dts_us, is_keyframe);
         self.select_pts_time_base(ffmpeg::Rational(1, 1_000_000), false);
         self.last_pts_ms = pts_ms;
-        self.decoder
-            .send_packet(&packet)
+        self.submit(&packet)
             .map_err(|e| CodecError::Decoder(format!("send_packet error: {e}")))
     }
 
@@ -807,8 +828,7 @@ impl UniversalVideoDecoder {
         if let Some(pts) = packet.pts() {
             self.last_pts_ms = self.raw_pts_to_ms(pts);
         }
-        self.decoder
-            .send_packet(packet)
+        self.submit(packet)
             .map_err(|e| CodecError::Decoder(format!("send_raw_packet error: {e}")))
     }
 
@@ -963,8 +983,18 @@ impl UniversalVideoDecoder {
         }
 
         let src_fmt = decoded.format();
+        let src_space = decoded.color_space();
+        let src_range_enum = decoded.color_range();
+        let key = RgbaScalerKey {
+            width,
+            height,
+            pixel_format: src_fmt,
+            color_space: src_space,
+            color_range: src_range_enum,
+            color_standard: self.color_standard,
+        };
         let needs_new = match &self.rgba_scaler {
-            Some((w, h, fmt, _)) => *w != width || *h != height || *fmt != src_fmt,
+            Some((cached_key, _)) => *cached_key != key,
             None => true,
         };
         if needs_new {
@@ -979,8 +1009,11 @@ impl UniversalVideoDecoder {
             )
             .map_err(|e| CodecError::Decoder(format!("rgba swscale init failed: {e}")))?;
 
-            let cs = match decoded.color_space() {
+            let cs = match src_space {
                 ffmpeg::color::Space::BT709 => ffmpeg::ffi::SWS_CS_ITU709,
+                ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL => {
+                    ffmpeg::ffi::SWS_CS_BT2020
+                }
                 ffmpeg::color::Space::BT470BG
                 | ffmpeg::color::Space::SMPTE170M
                 | ffmpeg::color::Space::SMPTE240M => ffmpeg::ffi::SWS_CS_ITU601,
@@ -993,7 +1026,7 @@ impl UniversalVideoDecoder {
                 }
             };
             let src_range = std::os::raw::c_int::from(
-                decoded.color_range() == ffmpeg::color::Range::JPEG
+                src_range_enum == ffmpeg::color::Range::JPEG
                     || src_fmt == ffmpeg::format::Pixel::YUVJ420P
                     || src_fmt == ffmpeg::format::Pixel::YUVJ422P
                     || src_fmt == ffmpeg::format::Pixel::YUVJ444P,
@@ -1017,10 +1050,10 @@ impl UniversalVideoDecoder {
                 }
             }
 
-            self.rgba_scaler = Some((width, height, src_fmt, ctx));
+            self.rgba_scaler = Some((key, ctx));
         }
 
-        let (_, _, _, scaler_ctx) = self.rgba_scaler.as_mut().expect("rgba_scaler initialized");
+        let (_, scaler_ctx) = self.rgba_scaler.as_mut().expect("rgba_scaler initialized");
         let dst_stride = rgba.stride as std::os::raw::c_int;
         let dst_ptr = rgba.data.as_mut_slice().as_mut_ptr();
         let mut dst_slices = [
@@ -1087,6 +1120,10 @@ impl UniversalVideoDecoder {
     }
 
     /// Flushes internal decoder buffers (call immediately after random-access seek).
+    ///
+    /// Preserves cached stateless `swscale` contexts (`rgba_scaler`, `scaler`) across seeks
+    /// so scrubbing does not rebuild scaling tables on every seek step; geometry, pixel-format,
+    /// or colorimetry changes automatically invalidate the keyed cache.
     pub fn flush(&mut self) {
         self.pending_replay.clear();
         if let Some(hw) = self.hw.as_mut() {
@@ -1094,11 +1131,6 @@ impl UniversalVideoDecoder {
             hw.probation.clear();
         }
         self.decoder.flush();
-        self.scaler = None;
-        self.last_scaler_format = None;
-        self.last_scaler_width = 0;
-        self.last_scaler_height = 0;
-        self.rgba_scaler = None;
         self.last_pts_ms = 0;
     }
 
@@ -1160,6 +1192,7 @@ impl UniversalVideoDecoder {
             // Lazy format conversion via swscale if source is NV12, P010, RGB, etc.
             let needs_new_scaler = self.scaler.is_none()
                 || self.last_scaler_format != Some(src.format())
+                || self.last_scaler_dst_format != Some(ffmpeg::format::Pixel::YUV420P)
                 || self.last_scaler_width != width
                 || self.last_scaler_height != height;
 
@@ -1175,6 +1208,7 @@ impl UniversalVideoDecoder {
                 ).map_err(|e| CodecError::Decoder(format!("swscale context initialization failed: {e}")))?;
                 self.scaler = Some(s);
                 self.last_scaler_format = Some(src.format());
+                self.last_scaler_dst_format = Some(ffmpeg::format::Pixel::YUV420P);
                 self.last_scaler_width = width;
                 self.last_scaler_height = height;
                 self.intermediate_frame = ffmpeg::util::frame::Video::empty();
@@ -1242,6 +1276,297 @@ impl UniversalVideoDecoder {
         dst_v[v_cap - 16..v_cap].fill(0);
 
         Ok(out)
+    }
+
+    /// Extracts complete colorimetry and HDR transfer metadata from a decoded FFmpeg video frame.
+    ///
+    /// Designed for Wave 2 GPU YUV-to-RGB + HDR tone-mapping shaders so color space, quantization
+    /// range, transfer function (SDR/PQ/HLG), primaries, and bit depth travel with each frame.
+    pub fn extract_colorimetry(&self, frame: &ffmpeg::util::frame::Video) -> VideoColorimetry {
+        let color_space = match frame.color_space() {
+            ffmpeg::color::Space::BT709 => VideoColorSpace::Bt709,
+            ffmpeg::color::Space::BT2020NCL => VideoColorSpace::Bt2020Ncl,
+            ffmpeg::color::Space::BT2020CL => VideoColorSpace::Bt2020Cl,
+            ffmpeg::color::Space::BT470BG
+            | ffmpeg::color::Space::SMPTE170M
+            | ffmpeg::color::Space::SMPTE240M => VideoColorSpace::Bt601,
+            _ => match self.color_standard {
+                ColorStandard::Bt709 => VideoColorSpace::Bt709,
+                ColorStandard::Bt601 => VideoColorSpace::Bt601,
+            },
+        };
+
+        let src_fmt = frame.format();
+        let color_range = match frame.color_range() {
+            ffmpeg::color::Range::JPEG => VideoColorRange::Full,
+            ffmpeg::color::Range::MPEG => VideoColorRange::Limited,
+            _ => {
+                if matches!(
+                    src_fmt,
+                    ffmpeg::format::Pixel::YUVJ420P
+                        | ffmpeg::format::Pixel::YUVJ422P
+                        | ffmpeg::format::Pixel::YUVJ444P
+                ) {
+                    VideoColorRange::Full
+                } else {
+                    VideoColorRange::Limited
+                }
+            }
+        };
+
+        // SAFETY: `frame.as_ptr()` returns a valid `AVFrame` owned by `frame`, and
+        // `av_pix_fmt_desc_get` returns a static descriptor pointer (or NULL) for the pixel format.
+        let (transfer, primaries, bit_depth) = unsafe {
+            let raw = frame.as_ptr();
+            let trc = match (*raw).color_trc {
+                ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => {
+                    VideoTransferFunction::Pq
+                }
+                ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_ARIB_STD_B67 => {
+                    VideoTransferFunction::Hlg
+                }
+                ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_LINEAR => {
+                    VideoTransferFunction::Linear
+                }
+                ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED => {
+                    VideoTransferFunction::Unspecified
+                }
+                _ => VideoTransferFunction::Sdr,
+            };
+            let prim = match (*raw).color_primaries {
+                ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT709 => VideoColorPrimaries::Bt709,
+                ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT470BG => VideoColorPrimaries::Bt601Pal,
+                ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_SMPTE170M
+                | ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_SMPTE240M => {
+                    VideoColorPrimaries::Bt601Ntsc
+                }
+                ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020 => VideoColorPrimaries::Bt2020,
+                _ => VideoColorPrimaries::Unspecified,
+            };
+            let desc = ffmpeg::ffi::av_pix_fmt_desc_get(src_fmt.into());
+            let depth = if !desc.is_null() && (*desc).nb_components > 0 && (*desc).comp[0].depth > 0
+            {
+                (*desc).comp[0].depth.clamp(8, 16) as u8
+            } else {
+                8
+            };
+            (trc, prim, depth)
+        };
+
+        VideoColorimetry {
+            color_space,
+            color_range,
+            transfer,
+            primaries,
+            bit_depth,
+        }
+    }
+
+    /// Maps a decoded FFmpeg video frame into a GPU-ready planar/bi-planar [`VideoFramePlanar`]
+    /// (`Yuv420p8`, `Nv12`, or `P010Le`) along with its full [`VideoColorimetry`].
+    ///
+    /// - `YUV420P` / `YUVJ420P` -> direct zero-swscale copy into [`PlanarPixelFormat::Yuv420p8`].
+    /// - `NV12` -> direct zero-swscale copy into [`PlanarPixelFormat::Nv12`].
+    /// - `P010LE` -> direct zero-swscale copy into [`PlanarPixelFormat::P010Le`].
+    /// - Other 10-bit+ formats -> swscale to `P010LE` preserving 10-bit HDR precision.
+    /// - Other 8-bit formats -> swscale to `YUV420P`.
+    pub fn map_frame_to_planar(
+        &mut self,
+        src: &ffmpeg::util::frame::Video,
+        pts_ms: u64,
+        generation: u64,
+    ) -> Result<VideoFramePlanar, CodecError> {
+        let width = src.width();
+        let height = src.height();
+        let colorimetry = self.extract_colorimetry(src);
+
+        let (target_layout, converted_src): (PlanarPixelFormat, bool) = match src.format() {
+            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
+                (PlanarPixelFormat::Yuv420p8, false)
+            }
+            ffmpeg::format::Pixel::NV12 => (PlanarPixelFormat::Nv12, false),
+            ffmpeg::format::Pixel::P010LE => (PlanarPixelFormat::P010Le, false),
+            other => {
+                let (dst_pix, layout) = if colorimetry.bit_depth > 8 {
+                    (ffmpeg::format::Pixel::P010LE, PlanarPixelFormat::P010Le)
+                } else {
+                    (ffmpeg::format::Pixel::YUV420P, PlanarPixelFormat::Yuv420p8)
+                };
+                let needs_new_scaler = self.scaler.is_none()
+                    || self.last_scaler_format != Some(other)
+                    || self.last_scaler_dst_format != Some(dst_pix)
+                    || self.last_scaler_width != width
+                    || self.last_scaler_height != height;
+                if needs_new_scaler {
+                    let s = ScalerContext::get(
+                        other,
+                        width,
+                        height,
+                        dst_pix,
+                        width,
+                        height,
+                        Flags::BILINEAR,
+                    )
+                    .map_err(|e| {
+                        CodecError::Decoder(format!("planar swscale context init failed: {e}"))
+                    })?;
+                    self.scaler = Some(s);
+                    self.last_scaler_format = Some(other);
+                    self.last_scaler_dst_format = Some(dst_pix);
+                    self.last_scaler_width = width;
+                    self.last_scaler_height = height;
+                    self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                }
+                let s = self.scaler.as_mut().expect("planar scaler initialized");
+                s.run(src, &mut self.intermediate_frame)
+                    .map_err(|e| CodecError::Decoder(format!("planar swscale conversion failed: {e}")))?;
+                (layout, true)
+            }
+        };
+
+        let frame_src = if converted_src {
+            &self.intermediate_frame
+        } else {
+            src
+        };
+
+        let mut out = VideoFramePlanar::new(
+            width,
+            height,
+            pts_ms,
+            generation,
+            target_layout,
+            colorimetry,
+        );
+
+        let w = width as usize;
+        let h = height as usize;
+        let chroma_w = w.div_ceil(2);
+        let chroma_h = h.div_ceil(2);
+
+        if w == 0 || h == 0 {
+            return Ok(out);
+        }
+
+        let copy_plane = |src_plane: &[u8],
+                          src_stride: usize,
+                          dst_plane: &mut [u8],
+                          dst_stride: usize,
+                          row_bytes: usize,
+                          rows: usize| {
+            for r in 0..rows {
+                let s_start = r * src_stride;
+                let d_start = r * dst_stride;
+                dst_plane[d_start..d_start + row_bytes]
+                    .copy_from_slice(&src_plane[s_start..s_start + row_bytes]);
+            }
+        };
+
+        match target_layout {
+            PlanarPixelFormat::Yuv420p8 => {
+                copy_plane(
+                    frame_src.data(0),
+                    frame_src.stride(0),
+                    out.y_plane.as_mut_slice(),
+                    out.stride_y,
+                    w,
+                    h,
+                );
+                copy_plane(
+                    frame_src.data(1),
+                    frame_src.stride(1),
+                    out.uv_plane.as_mut_slice(),
+                    out.stride_uv,
+                    chroma_w,
+                    chroma_h,
+                );
+                if let Some(ref mut v_buf) = out.v_plane {
+                    copy_plane(
+                        frame_src.data(2),
+                        frame_src.stride(2),
+                        v_buf.as_mut_slice(),
+                        out.stride_v,
+                        chroma_w,
+                        chroma_h,
+                    );
+                }
+            }
+            PlanarPixelFormat::Nv12 => {
+                copy_plane(
+                    frame_src.data(0),
+                    frame_src.stride(0),
+                    out.y_plane.as_mut_slice(),
+                    out.stride_y,
+                    w,
+                    h,
+                );
+                copy_plane(
+                    frame_src.data(1),
+                    frame_src.stride(1),
+                    out.uv_plane.as_mut_slice(),
+                    out.stride_uv,
+                    chroma_w * 2,
+                    chroma_h,
+                );
+            }
+            PlanarPixelFormat::P010Le => {
+                copy_plane(
+                    frame_src.data(0),
+                    frame_src.stride(0),
+                    out.y_plane.as_mut_slice(),
+                    out.stride_y,
+                    w * 2,
+                    h,
+                );
+                copy_plane(
+                    frame_src.data(1),
+                    frame_src.stride(1),
+                    out.uv_plane.as_mut_slice(),
+                    out.stride_uv,
+                    chroma_w * 4,
+                    chroma_h,
+                );
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Receives the next decoded video frame as a GPU-ready planar [`VideoFramePlanar`]
+    /// (`Yuv420p8`, `Nv12`, or `P010Le`) carrying full colorimetry/HDR metadata.
+    pub fn receive_frame_planar(
+        &mut self,
+        generation: u64,
+    ) -> Result<Option<VideoFramePlanar>, CodecError> {
+        self.receive_preroll_or_planar(None, generation)
+    }
+
+    /// Receives the next decoded video frame as a GPU-ready [`VideoFramePlanar`], discarding
+    /// preroll frames before `min_pts_ms` without performing pixel format conversions.
+    pub fn receive_preroll_or_planar(
+        &mut self,
+        min_pts_ms: Option<u64>,
+        generation: u64,
+    ) -> Result<Option<VideoFramePlanar>, CodecError> {
+        let mut decoded = ffmpeg::util::frame::Video::empty();
+        loop {
+            match self.receive_decoded(&mut decoded, min_pts_ms) {
+                Ok(()) => {
+                    let pts_ms = self.extract_frame_pts_ms(&decoded);
+                    self.last_pts_ms = pts_ms;
+                    if let Some(min_pts) = min_pts_ms {
+                        if pts_ms + 15 < min_pts {
+                            continue;
+                        }
+                    }
+                    let planar = self.map_frame_to_planar(&decoded, pts_ms, generation)?;
+                    return Ok(Some(planar));
+                }
+                Err(ref e) if Self::is_eagain(e) => return Ok(None),
+                Err(ffmpeg::Error::Eof) => return Ok(None),
+                Err(e) => return Err(CodecError::Decoder(format!("receive_frame_planar error: {e}"))),
+            }
+        }
     }
 }
 
@@ -1489,5 +1814,83 @@ mod tests {
         let reused = pool.acquire(320, 240, 999, 8);
         assert_eq!(reused.generation, 8);
         assert!(reused.data.is_64_aligned());
+    }
+
+    #[test]
+    fn test_rgba_scaler_preserved_across_flush_and_keyed_by_colorimetry() {
+        ffmpeg::init().expect("ffmpeg init");
+        let mut dec =
+            UniversalVideoDecoder::from_codec_id(ffmpeg::codec::Id::H264, Some(64), Some(64), None)
+                .expect("init decoder");
+
+        let mut f1 = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        f1.set_color_space(ffmpeg::color::Space::BT709);
+        f1.set_color_range(ffmpeg::color::Range::MPEG);
+        let _ = dec.scale_frame_to_rgba(&f1, 0, None, 1).expect("scale f1");
+        assert!(dec.rgba_scaler.is_some());
+        let key_before_flush = dec.rgba_scaler.as_ref().unwrap().0;
+
+        // flush() must preserve cached rgba_scaler to avoid rebuilds during seek scrubbing
+        dec.flush();
+        assert!(dec.rgba_scaler.is_some(), "rgba_scaler must survive flush()");
+        assert_eq!(dec.rgba_scaler.as_ref().unwrap().0, key_before_flush);
+
+        // Changing color_space or color_range must invalidate and rebuild the cached scaler key
+        let mut f2 = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        f2.set_color_space(ffmpeg::color::Space::BT2020NCL);
+        f2.set_color_range(ffmpeg::color::Range::JPEG);
+        let _ = dec.scale_frame_to_rgba(&f2, 16, None, 1).expect("scale f2");
+        let key_after_change = dec.rgba_scaler.as_ref().unwrap().0;
+        assert_ne!(key_before_flush, key_after_change);
+        assert_eq!(key_after_change.color_space, ffmpeg::color::Space::BT2020NCL);
+        assert_eq!(key_after_change.color_range, ffmpeg::color::Range::JPEG);
+    }
+
+    #[test]
+    fn test_map_frame_to_planar_and_hdr_colorimetry() {
+        ffmpeg::init().expect("ffmpeg init");
+        let mut dec =
+            UniversalVideoDecoder::from_codec_id(ffmpeg::codec::Id::HEVC, Some(64), Some(64), None)
+                .expect("init decoder");
+
+        // 1. NV12 zero-swscale extraction
+        let mut nv12 = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::NV12, 64, 64);
+        nv12.set_color_space(ffmpeg::color::Space::BT709);
+        nv12.set_color_range(ffmpeg::color::Range::MPEG);
+        let planar_nv12 = dec.map_frame_to_planar(&nv12, 100, 2).expect("planar nv12");
+        assert_eq!(planar_nv12.format, PlanarPixelFormat::Nv12);
+        assert_eq!(planar_nv12.colorimetry.color_space, VideoColorSpace::Bt709);
+        assert_eq!(planar_nv12.colorimetry.color_range, VideoColorRange::Limited);
+        assert_eq!(planar_nv12.colorimetry.bit_depth, 8);
+        assert!(!planar_nv12.colorimetry.is_hdr());
+        assert!(planar_nv12.v_plane.is_none());
+
+        // 2. P010LE 10-bit HDR10 (BT.2020 + PQ)
+        let mut p010 = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::P010LE, 64, 64);
+        p010.set_color_space(ffmpeg::color::Space::BT2020NCL);
+        p010.set_color_range(ffmpeg::color::Range::MPEG);
+        // SAFETY: `p010.as_mut_ptr()` points to a valid allocated AVFrame.
+        unsafe {
+            let raw = p010.as_mut_ptr();
+            (*raw).color_trc = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
+            (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
+        }
+        let planar_hdr = dec.map_frame_to_planar(&p010, 200, 3).expect("planar p010");
+        assert_eq!(planar_hdr.format, PlanarPixelFormat::P010Le);
+        assert_eq!(planar_hdr.colorimetry.color_space, VideoColorSpace::Bt2020Ncl);
+        assert_eq!(planar_hdr.colorimetry.transfer, VideoTransferFunction::Pq);
+        assert_eq!(planar_hdr.colorimetry.primaries, VideoColorPrimaries::Bt2020);
+        assert_eq!(planar_hdr.colorimetry.bit_depth, 10);
+        assert!(planar_hdr.colorimetry.is_hdr());
+
+        // 3. YUV420P full range
+        let mut yuv = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        yuv.set_color_space(ffmpeg::color::Space::SMPTE170M);
+        yuv.set_color_range(ffmpeg::color::Range::JPEG);
+        let planar_i420 = dec.map_frame_to_planar(&yuv, 300, 4).expect("planar i420");
+        assert_eq!(planar_i420.format, PlanarPixelFormat::Yuv420p8);
+        assert_eq!(planar_i420.colorimetry.color_space, VideoColorSpace::Bt601);
+        assert!(planar_i420.colorimetry.is_full_range());
+        assert!(planar_i420.v_plane.is_some());
     }
 }

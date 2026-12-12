@@ -292,45 +292,95 @@ impl SampleTableResolver {
 
     /// Resolves the absolute byte offset of 0-based sample index $S$ in the file.
     ///
+    /// Runs in $O(|stsc| + k)$ where $k$ is the intra-chunk sample index, avoiding the
+    /// $O(N^2)$ per-chunk linear scan over all chunks.
+    ///
     /// Formula:
     /// `Offset(S) = ChunkOffset[C] + sum_{j=S-k}^{S-1} size(j)`
     pub fn compute_sample_offset(&self, sample_index: usize) -> Result<u64, DemuxError> {
+        let cursor = self.resolve_sample_cursor(sample_index)?;
+        Ok(cursor.byte_offset)
+    }
+
+    /// Resolves an initialized O(1)-advanceable [`SampleOffsetCursor`] positioned at `sample_index`.
+    fn resolve_sample_cursor(&self, sample_index: usize) -> Result<SampleOffsetCursor, DemuxError> {
         if self.stsc.is_empty() || self.chunk_offsets.is_empty() {
             return Err(DemuxError::CorruptSampleTable(
                 "empty stsc or chunk_offsets table".into(),
             ));
         }
 
-        let mut current_sample = 0usize;
         let num_chunks = self.chunk_offsets.len();
+        let mut current_sample = 0usize;
 
-        for chunk_idx in 0..num_chunks {
-            let chunk_1based = (chunk_idx + 1) as u32;
+        for (stsc_idx, entry) in self.stsc.iter().enumerate() {
+            let first_chunk_0 = entry
+                .first_chunk
+                .checked_sub(1)
+                .ok_or_else(|| DemuxError::CorruptSampleTable("stsc first_chunk cannot be 0".into()))?
+                as usize;
+            if first_chunk_0 >= num_chunks {
+                break;
+            }
+            if stsc_idx == 0 && first_chunk_0 != 0 {
+                return Err(DemuxError::CorruptSampleTable(format!(
+                    "no stsc entry for chunk 1 (first_chunk={})",
+                    entry.first_chunk
+                )));
+            }
 
-            let stsc_entry = self
+            let next_first_chunk_0 = self
                 .stsc
-                .iter()
-                .rfind(|e| e.first_chunk <= chunk_1based)
-                .ok_or_else(|| {
-                    DemuxError::CorruptSampleTable(format!(
-                        "no stsc entry for chunk {}",
-                        chunk_1based
-                    ))
-                })?;
+                .get(stsc_idx + 1)
+                .map(|next| (next.first_chunk.saturating_sub(1) as usize).min(num_chunks))
+                .unwrap_or(num_chunks);
+            if next_first_chunk_0 <= first_chunk_0 {
+                continue;
+            }
 
-            let samples_in_chunk = stsc_entry.samples_per_chunk as usize;
-            if sample_index < current_sample + samples_in_chunk {
+            let run_chunks = next_first_chunk_0 - first_chunk_0;
+            let spc = entry.samples_per_chunk as usize;
+            let run_samples = run_chunks
+                .checked_mul(spc)
+                .ok_or(DemuxError::IntegerOverflow)?;
+
+            if sample_index < current_sample.saturating_add(run_samples) {
+                let delta = sample_index - current_sample;
+                let chunk_idx = first_chunk_0 + (delta / spc);
+                let sample_in_chunk = delta % spc;
+                let chunk_first_sample = sample_index - sample_in_chunk;
                 let chunk_base_offset = self.chunk_offsets[chunk_idx];
 
-                let mut sample_offset = chunk_base_offset;
-                for j in current_sample..sample_index {
-                    sample_offset = sample_offset
-                        .checked_add(self.get_sample_size(j)?)
+                let byte_offset = if let Some(uniform) = self.uniform_sample_size {
+                    let intra = (uniform as u64)
+                        .checked_mul(sample_in_chunk as u64)
                         .ok_or(DemuxError::IntegerOverflow)?;
-                }
-                return Ok(sample_offset);
+                    chunk_base_offset
+                        .checked_add(intra)
+                        .ok_or(DemuxError::IntegerOverflow)?
+                } else {
+                    let mut off = chunk_base_offset;
+                    for j in chunk_first_sample..sample_index {
+                        off = off
+                            .checked_add(self.get_sample_size(j)?)
+                            .ok_or(DemuxError::IntegerOverflow)?;
+                    }
+                    off
+                };
+
+                return Ok(SampleOffsetCursor {
+                    valid: true,
+                    sample_idx: sample_index,
+                    chunk_idx,
+                    stsc_idx,
+                    sample_in_chunk,
+                    byte_offset,
+                });
             }
-            current_sample += samples_in_chunk;
+
+            current_sample = current_sample
+                .checked_add(run_samples)
+                .ok_or(DemuxError::IntegerOverflow)?;
         }
 
         Err(DemuxError::NotFound(format!(
@@ -338,6 +388,17 @@ impl SampleTableResolver {
             sample_index
         )))
     }
+}
+
+/// Amortized O(1) sequential sample-offset cursor cached per track.
+#[derive(Debug, Clone, Copy, Default)]
+struct SampleOffsetCursor {
+    valid: bool,
+    sample_idx: usize,
+    chunk_idx: usize,
+    stsc_idx: usize,
+    sample_in_chunk: usize,
+    byte_offset: u64,
 }
 
 /// Active track state for ISOBMFF demuxing.
@@ -359,6 +420,68 @@ pub struct Mp4TrackState {
     pub sample_dts_ms: Vec<u64>,
     /// Precomputed presentation timestamps in milliseconds.
     pub sample_pts_ms: Vec<u64>,
+    /// Cached O(1) amortized chunk/sample offset cursor.
+    offset_cursor: SampleOffsetCursor,
+}
+
+impl Mp4TrackState {
+    /// Returns the byte offset for `self.current_sample` in O(1) when cursor is positioned,
+    /// lazily synchronizing the cursor on first access or after a seek.
+    fn current_sample_offset(&mut self) -> Result<u64, DemuxError> {
+        if self.offset_cursor.valid && self.offset_cursor.sample_idx == self.current_sample {
+            return Ok(self.offset_cursor.byte_offset);
+        }
+        let cursor = self.resolver.resolve_sample_cursor(self.current_sample)?;
+        self.offset_cursor = cursor;
+        Ok(cursor.byte_offset)
+    }
+
+    /// Advances `current_sample` and updates the cached chunk cursor in O(1) amortized time.
+    fn advance_sample(&mut self, current_sample_size: u64) {
+        self.current_sample += 1;
+        if !self.offset_cursor.valid {
+            return;
+        }
+        let Some(entry) = self.resolver.stsc.get(self.offset_cursor.stsc_idx) else {
+            self.offset_cursor.valid = false;
+            return;
+        };
+        let spc = entry.samples_per_chunk as usize;
+        if self.offset_cursor.sample_in_chunk + 1 < spc {
+            self.offset_cursor.sample_in_chunk += 1;
+            self.offset_cursor.sample_idx = self.current_sample;
+            match self.offset_cursor.byte_offset.checked_add(current_sample_size) {
+                Some(next_off) => self.offset_cursor.byte_offset = next_off,
+                None => self.offset_cursor.valid = false,
+            }
+        } else {
+            let next_chunk = self.offset_cursor.chunk_idx + 1;
+            if next_chunk >= self.resolver.chunk_offsets.len() {
+                self.offset_cursor.valid = false;
+                return;
+            }
+            let next_chunk_1based = (next_chunk + 1) as u32;
+            let mut next_stsc = self.offset_cursor.stsc_idx;
+            while let Some(next_entry) = self.resolver.stsc.get(next_stsc + 1) {
+                if next_entry.first_chunk <= next_chunk_1based {
+                    next_stsc += 1;
+                } else {
+                    break;
+                }
+            }
+            self.offset_cursor.chunk_idx = next_chunk;
+            self.offset_cursor.stsc_idx = next_stsc;
+            self.offset_cursor.sample_in_chunk = 0;
+            self.offset_cursor.sample_idx = self.current_sample;
+            self.offset_cursor.byte_offset = self.resolver.chunk_offsets[next_chunk];
+        }
+    }
+
+    /// Invalidates the cached offset cursor (e.g., after changing `current_sample` on seek).
+    #[inline]
+    fn invalidate_cursor(&mut self) {
+        self.offset_cursor.valid = false;
+    }
 }
 
 /// Pure-Rust ISOBMFF / MP4 container demuxer.
@@ -834,6 +957,7 @@ impl IsoBmffDemuxer {
             codec_private,
             is_default: false,
             is_forced: false,
+            ..Default::default()
         };
 
         let track_state = Mp4TrackState {
@@ -845,6 +969,7 @@ impl IsoBmffDemuxer {
             total_samples,
             sample_dts_ms,
             sample_pts_ms,
+            offset_cursor: SampleOffsetCursor::default(),
         };
 
         Ok(Some((track_info, track_state)))
@@ -928,6 +1053,7 @@ impl Demuxer for IsoBmffDemuxer {
                 codec_private: None,
                 is_default: false,
                 is_forced: false,
+                ..Default::default()
             });
         }
 
@@ -936,13 +1062,14 @@ impl Demuxer for IsoBmffDemuxer {
             timescale,
             tracks: tracks_info,
             chapters: Vec::new(),
+            replay_gain: None,
         };
 
         // Seek reader to lowest initial sample offset if available
         let mut min_offset = u64::MAX;
-        for track in &self.tracks {
+        for track in &mut self.tracks {
             if track.current_sample < track.total_samples {
-                if let Ok(off) = track.resolver.compute_sample_offset(track.current_sample) {
+                if let Ok(off) = track.current_sample_offset() {
                     if off < min_offset {
                         min_offset = off;
                     }
@@ -967,9 +1094,9 @@ impl Demuxer for IsoBmffDemuxer {
         let mut best_track_idx: Option<usize> = None;
         let mut min_offset = u64::MAX;
 
-        for (i, track) in self.tracks.iter().enumerate() {
+        for (i, track) in self.tracks.iter_mut().enumerate() {
             if track.current_sample < track.total_samples {
-                if let Ok(offset) = track.resolver.compute_sample_offset(track.current_sample) {
+                if let Ok(offset) = track.current_sample_offset() {
                     if offset < min_offset {
                         min_offset = offset;
                         best_track_idx = Some(i);
@@ -985,7 +1112,8 @@ impl Demuxer for IsoBmffDemuxer {
 
         let track = &mut self.tracks[track_idx];
         let sample_idx = track.current_sample;
-        let sample_size = track.resolver.get_sample_size(sample_idx)? as usize;
+        let sample_size_u64 = track.resolver.get_sample_size(sample_idx)?;
+        let sample_size = sample_size_u64 as usize;
         let sample_offset = min_offset;
 
         reader
@@ -1017,7 +1145,7 @@ impl Demuxer for IsoBmffDemuxer {
             data: payload,
         };
 
-        track.current_sample += 1;
+        track.advance_sample(sample_size_u64);
         Ok(Some(packet))
     }
 
@@ -1037,57 +1165,63 @@ impl Demuxer for IsoBmffDemuxer {
             return Ok(target_pts_ms);
         }
 
-        let target_sample = match video_track.sample_pts_ms.binary_search(&target_pts_ms) {
-            Ok(idx) => idx,
-            Err(idx) => {
-                if idx == 0 {
-                    0
-                } else {
-                    idx - 1
-                }
+        // B-frame streams have non-monotonic PTS (`ctts`), so NEVER call binary_search on
+        // `sample_pts_ms`. Search monotonic `stss` keyframes or monotonic `sample_dts_ms` instead.
+        let key_sample = if !video_track.resolver.sync_samples.is_empty() {
+            // Find the latest sync sample whose PTS (or DTS fallback) does not exceed target_pts_ms.
+            let syncs = &video_track.resolver.sync_samples;
+            let pos = syncs.partition_point(|&s_idx| {
+                let ts = video_track
+                    .sample_pts_ms
+                    .get(s_idx)
+                    .or_else(|| video_track.sample_dts_ms.get(s_idx))
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                ts <= target_pts_ms
+            });
+            if pos == 0 {
+                syncs[0]
+            } else {
+                syncs[pos - 1]
             }
-        };
-
-        let key_sample = if video_track.resolver.sync_samples.is_empty() {
-            target_sample
         } else {
-            match video_track.resolver.sync_samples.binary_search(&target_sample) {
-                Ok(idx) => video_track.resolver.sync_samples[idx],
-                Err(idx) => {
-                    if idx == 0 {
-                        video_track.resolver.sync_samples[0]
-                    } else {
-                        video_track.resolver.sync_samples[idx - 1]
-                    }
-                }
+            // No `stss` table (every sample is sync): search monotonic `sample_dts_ms`.
+            let pos = video_track
+                .sample_dts_ms
+                .partition_point(|&dts| dts <= target_pts_ms);
+            if pos == 0 {
+                0
+            } else {
+                (pos - 1).min(video_track.total_samples.saturating_sub(1))
             }
         };
 
-        let landed_pts = video_track.sample_pts_ms.get(key_sample).copied().unwrap_or(0);
+        let landed_pts = video_track
+            .sample_pts_ms
+            .get(key_sample)
+            .or_else(|| video_track.sample_dts_ms.get(key_sample))
+            .copied()
+            .unwrap_or(0);
 
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if i == video_track_idx {
-                track.current_sample = key_sample;
+                track.current_sample = key_sample.min(track.total_samples);
             } else {
-                let audio_sample = match track.sample_pts_ms.binary_search(&landed_pts) {
-                    Ok(idx) => idx,
-                    Err(idx) => {
-                        if idx == 0 {
-                            0
-                        } else {
-                            idx - 1
-                        }
-                    }
-                };
+                // Search monotonic `sample_dts_ms` for secondary tracks (audio/subtitle).
+                let pos = track
+                    .sample_dts_ms
+                    .partition_point(|&dts| dts <= landed_pts);
+                let audio_sample = if pos == 0 { 0 } else { pos - 1 };
                 track.current_sample = audio_sample.min(track.total_samples);
             }
+            track.invalidate_cursor();
         }
 
         if let Some(reader) = &mut self.reader {
             let mut min_offset = u64::MAX;
-            for track in &self.tracks {
+            for track in &mut self.tracks {
                 if track.current_sample < track.total_samples {
-                    if let Ok(offset) = track.resolver.compute_sample_offset(track.current_sample) {
+                    if let Ok(offset) = track.current_sample_offset() {
                         if offset < min_offset {
                             min_offset = offset;
                         }
@@ -1186,5 +1320,96 @@ mod tests {
 
         // Malformed stsc: samples_per_chunk == 0
         assert!(resolver.add_stsc_entry(3, 0, 1).is_err());
+    }
+
+    #[test]
+    fn test_o1_amortized_sample_cursor_matches_direct_lookup() {
+        let mut resolver = SampleTableResolver::new();
+        // Multi-run stsc: chunks 1..=1000 have 3 samples/chunk, chunks 1001..=2000 have 5 samples/chunk
+        resolver.add_stsc_entry(1, 3, 1).unwrap();
+        resolver.add_stsc_entry(1001, 5, 1).unwrap();
+
+        let total_samples = 1000 * 3 + 1000 * 5; // 8,000 samples across 2,000 chunks
+        let mut chunk_offsets = Vec::with_capacity(2000);
+        let mut stsz = Vec::with_capacity(total_samples);
+        let mut off = 4096u64;
+        for c in 0..2000usize {
+            chunk_offsets.push(off);
+            let spc = if c < 1000 { 3 } else { 5 };
+            for k in 0..spc {
+                let sz = 100 + ((c + k) % 50) as u32;
+                stsz.push(sz);
+                off += sz as u64;
+            }
+            off += 16; // inter-chunk gap
+        }
+        resolver.chunk_offsets = chunk_offsets;
+        resolver.stsz = stsz;
+
+        let mut track = Mp4TrackState {
+            track_id: 1,
+            track_type: TrackType::Video,
+            timescale: 1000,
+            resolver: resolver.clone(),
+            current_sample: 0,
+            total_samples,
+            sample_dts_ms: (0..total_samples as u64).collect(),
+            sample_pts_ms: (0..total_samples as u64).collect(),
+            offset_cursor: SampleOffsetCursor::default(),
+        };
+
+        for s in 0..total_samples {
+            let cursor_off = track.current_sample_offset().unwrap();
+            let direct_off = resolver.compute_sample_offset(s).unwrap();
+            assert_eq!(cursor_off, direct_off, "offset mismatch at sample {s}");
+            let sz = resolver.get_sample_size(s).unwrap();
+            track.advance_sample(sz);
+        }
+    }
+
+    #[test]
+    fn test_bframe_seek_uses_monotonic_stss_and_dts() {
+        // Construct a track with non-monotonic B-frame PTS:
+        // Decoding order (DTS): 0, 40, 80, 120, 160, 200, 240, 280
+        // Presentation order (PTS with B-frame reordering):
+        //   idx 0 (I): PTS 80
+        //   idx 1 (P): PTS 200
+        //   idx 2 (B): PTS 120
+        //   idx 3 (B): PTS 160
+        //   idx 4 (I): PTS 240
+        //   idx 5 (P): PTS 360
+        //   idx 6 (B): PTS 280
+        //   idx 7 (B): PTS 320
+        let mut resolver = SampleTableResolver::new();
+        resolver.add_stsc_entry(1, 8, 1).unwrap();
+        resolver.chunk_offsets = vec![0];
+        resolver.stsz = vec![16; 8];
+        resolver.set_sync_samples_1based(&[1, 5]); // 0-based keyframes: 0 (PTS 80) and 4 (PTS 240)
+
+        let video = Mp4TrackState {
+            track_id: 1,
+            track_type: TrackType::Video,
+            timescale: 1000,
+            resolver,
+            current_sample: 0,
+            total_samples: 8,
+            sample_dts_ms: vec![0, 40, 80, 120, 160, 200, 240, 280],
+            sample_pts_ms: vec![80, 200, 120, 160, 240, 360, 280, 320],
+            offset_cursor: SampleOffsetCursor::default(),
+        };
+
+        let mut demuxer = IsoBmffDemuxer::new();
+        demuxer.tracks.push(video);
+
+        // Seek to 150ms (between I-frame 0 @ PTS 80 and I-frame 4 @ PTS 240)
+        // Old broken `sample_pts_ms.binary_search(&150)` could mis-order around 200/120!
+        let landed = demuxer.seek_to(150).unwrap();
+        assert_eq!(landed, 80);
+        assert_eq!(demuxer.tracks[0].current_sample, 0);
+
+        // Seek to 300ms (after I-frame 4 @ PTS 240, despite PTS 360 > 300 at idx 5)
+        let landed2 = demuxer.seek_to(300).unwrap();
+        assert_eq!(landed2, 240);
+        assert_eq!(demuxer.tracks[0].current_sample, 4);
     }
 }

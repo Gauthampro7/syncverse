@@ -13,7 +13,8 @@ pub mod universal;
 pub mod vint;
 
 pub use ebml::{
-    compute_simpleblock_pts, unpack_lacing, CueEntry, EbmlDemuxer, SYNTHETIC_EBML_VECTOR,
+    compute_simpleblock_pts, unpack_lacing, CueEntry, EbmlDemuxer, MAX_EBML_ELEMENT_ALLOC_BYTES,
+    SYNTHETIC_EBML_VECTOR,
 };
 pub use error::{DemuxError, VintError};
 pub use isobmff::{
@@ -29,7 +30,8 @@ pub use synthetic::{
     get_synthetic_full_mp4,
 };
 pub use traits::{
-    ContainerInfo, DemuxPacket, Demuxer, MediaChapter, ReadSeek, TrackInfo, TrackType,
+    ContainerInfo, DemuxPacket, Demuxer, MediaChapter, ReadSeek, ReplayGainTags, TrackInfo,
+    TrackType,
 };
 pub use universal::UniversalDemuxer;
 pub use vint::parse_vint;

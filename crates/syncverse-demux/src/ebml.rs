@@ -251,6 +251,22 @@ fn parse_ebml_string(buf: &[u8]) -> String {
     s.trim_end_matches('\0').to_string()
 }
 
+/// Maximum byte allocation permitted for any single EBML element payload (`64 MiB`).
+///
+/// Prevents untrusted or corrupted VINT sizes from triggering out-of-memory denial-of-service.
+pub const MAX_EBML_ELEMENT_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validates an untrusted EBML element size against [`MAX_EBML_ELEMENT_ALLOC_BYTES`].
+#[inline]
+fn checked_ebml_alloc_size(sz: u64, context: &str) -> Result<usize, DemuxError> {
+    if sz > MAX_EBML_ELEMENT_ALLOC_BYTES {
+        return Err(DemuxError::CorruptedBlock(format!(
+            "EBML {context} size {sz} exceeds maximum allowed allocation ({MAX_EBML_ELEMENT_ALLOC_BYTES} bytes)"
+        )));
+    }
+    usize::try_from(sz).map_err(|_| DemuxError::IntegerOverflow)
+}
+
 fn read_ebml_element_header(
     reader: &mut dyn Read,
 ) -> Result<Option<(u64, Option<u64>, usize)>, DemuxError> {
@@ -276,14 +292,14 @@ fn read_ebml_element_header(
     if w > 8 {
         return Err(DemuxError::Vint(VintError::InvalidZeroPrefix));
     }
-    let mut id_buf = vec![0u8; w];
+    let mut id_buf = [0u8; 8];
     id_buf[0] = b;
     if w > 1 {
         reader
-            .read_exact(&mut id_buf[1..])
+            .read_exact(&mut id_buf[1..w])
             .map_err(|e| DemuxError::Io(e.to_string()))?;
     }
-    let (raw_id, _, id_len) = parse_vint(&id_buf, true)?;
+    let (raw_id, _, id_len) = parse_vint(&id_buf[..w], true)?;
 
     let mut size_first = [0u8; 1];
     reader
@@ -296,14 +312,14 @@ fn read_ebml_element_header(
     if sw > 8 {
         return Err(DemuxError::Vint(VintError::InvalidZeroPrefix));
     }
-    let mut size_buf = vec![0u8; sw];
+    let mut size_buf = [0u8; 8];
     size_buf[0] = size_first[0];
     if sw > 1 {
         reader
-            .read_exact(&mut size_buf[1..])
+            .read_exact(&mut size_buf[1..sw])
             .map_err(|e| DemuxError::Io(e.to_string()))?;
     }
-    let (_, size_opt, size_len) = parse_vint(&size_buf, false)?;
+    let (_, size_opt, size_len) = parse_vint(&size_buf[..sw], false)?;
 
     Ok(Some((raw_id, size_opt, id_len + size_len)))
 }
@@ -541,6 +557,7 @@ impl EbmlDemuxer {
                     codec_private,
                     is_default,
                     is_forced,
+                    ..Default::default()
                 });
             }
         }
@@ -756,7 +773,8 @@ impl Demuxer for EbmlDemuxer {
                     match elem_id {
                         0x114D_9B74 => {
                             if let Some(sz) = size_opt {
-                                let mut buf = vec![0u8; sz as usize];
+                                let alloc_sz = checked_ebml_alloc_size(sz, "SeekHead")?;
+                                let mut buf = vec![0u8; alloc_sz];
                                 reader
                                     .read_exact(&mut buf)
                                     .map_err(|e| DemuxError::Io(e.to_string()))?;
@@ -771,7 +789,8 @@ impl Demuxer for EbmlDemuxer {
                         }
                         0x1549_A966 => {
                             if let Some(sz) = size_opt {
-                                let mut buf = vec![0u8; sz as usize];
+                                let alloc_sz = checked_ebml_alloc_size(sz, "Info")?;
+                                let mut buf = vec![0u8; alloc_sz];
                                 reader
                                     .read_exact(&mut buf)
                                     .map_err(|e| DemuxError::Io(e.to_string()))?;
@@ -780,7 +799,8 @@ impl Demuxer for EbmlDemuxer {
                         }
                         0x1654_AE6B => {
                             if let Some(sz) = size_opt {
-                                let mut buf = vec![0u8; sz as usize];
+                                let alloc_sz = checked_ebml_alloc_size(sz, "Tracks")?;
+                                let mut buf = vec![0u8; alloc_sz];
                                 reader
                                     .read_exact(&mut buf)
                                     .map_err(|e| DemuxError::Io(e.to_string()))?;
@@ -789,7 +809,8 @@ impl Demuxer for EbmlDemuxer {
                         }
                         0x1C53_BB6B => {
                             if let Some(sz) = size_opt {
-                                let mut buf = vec![0u8; sz as usize];
+                                let alloc_sz = checked_ebml_alloc_size(sz, "Cues")?;
+                                let mut buf = vec![0u8; alloc_sz];
                                 reader
                                     .read_exact(&mut buf)
                                     .map_err(|e| DemuxError::Io(e.to_string()))?;
@@ -809,9 +830,13 @@ impl Demuxer for EbmlDemuxer {
                                         {
                                             if cid == 0x1C53_BB6B {
                                                 if let Some(csz) = csz_opt {
-                                                    let mut cbuf = vec![0u8; csz as usize];
-                                                    if reader.read_exact(&mut cbuf).is_ok() {
-                                                        let _ = self.parse_cues_data(&cbuf);
+                                                    if let Ok(alloc_sz) =
+                                                        checked_ebml_alloc_size(csz, "Cues")
+                                                    {
+                                                        let mut cbuf = vec![0u8; alloc_sz];
+                                                        if reader.read_exact(&mut cbuf).is_ok() {
+                                                            let _ = self.parse_cues_data(&cbuf);
+                                                        }
                                                     }
                                                 }
                                             }
@@ -827,8 +852,10 @@ impl Demuxer for EbmlDemuxer {
                         }
                         _ => {
                             if let Some(sz) = size_opt {
+                                let skip = i64::try_from(sz)
+                                    .map_err(|_| DemuxError::IntegerOverflow)?;
                                 reader
-                                    .seek(SeekFrom::Current(sz as i64))
+                                    .seek(SeekFrom::Current(skip))
                                     .map_err(|e| DemuxError::Io(e.to_string()))?;
                             } else {
                                 break;
@@ -853,6 +880,7 @@ impl Demuxer for EbmlDemuxer {
                 codec_private: None,
                 is_default: false,
                 is_forced: false,
+                ..Default::default()
             });
         }
 
@@ -866,6 +894,7 @@ impl Demuxer for EbmlDemuxer {
             timescale: self.timestamp_scale_ns,
             tracks: self.tracks.clone(),
             chapters: Vec::new(),
+            replay_gain: None,
         };
 
         self.info = Some(info.clone());
@@ -898,19 +927,26 @@ impl Demuxer for EbmlDemuxer {
                     continue;
                 }
                 0xE7 => {
-                    // Cluster Timecode
-                    let sz = size_opt.unwrap_or(0) as usize;
-                    let mut tc_bytes = vec![0u8; sz];
+                    // Cluster Timecode (EBML unsigned integer <= 8 bytes; stack buffer)
+                    let sz_raw = size_opt.unwrap_or(0);
+                    if sz_raw > 8 {
+                        return Err(DemuxError::CorruptedBlock(format!(
+                            "Cluster Timecode size {sz_raw} exceeds 8 bytes"
+                        )));
+                    }
+                    let sz = sz_raw as usize;
+                    let mut tc_bytes = [0u8; 8];
                     reader
-                        .read_exact(&mut tc_bytes)
+                        .read_exact(&mut tc_bytes[..sz])
                         .map_err(|e| DemuxError::Io(e.to_string()))?;
-                    self.current_cluster_timecode = parse_ebml_uint(&tc_bytes);
+                    self.current_cluster_timecode = parse_ebml_uint(&tc_bytes[..sz]);
                 }
                 0xA3 => {
                     // SimpleBlock
-                    let sz = size_opt.ok_or_else(|| {
+                    let sz_raw = size_opt.ok_or_else(|| {
                         DemuxError::CorruptedBlock("SimpleBlock cannot have undefined size".into())
-                    })? as usize;
+                    })?;
+                    let sz = checked_ebml_alloc_size(sz_raw, "SimpleBlock")?;
                     let mut block_data = vec![0u8; sz];
                     reader
                         .read_exact(&mut block_data)
@@ -962,9 +998,10 @@ impl Demuxer for EbmlDemuxer {
                 }
                 0xA0 => {
                     // BlockGroup
-                    let sz = size_opt.ok_or_else(|| {
+                    let sz_raw = size_opt.ok_or_else(|| {
                         DemuxError::CorruptedBlock("BlockGroup cannot have undefined size".into())
-                    })? as usize;
+                    })?;
+                    let sz = checked_ebml_alloc_size(sz_raw, "BlockGroup")?;
                     let mut bg_data = vec![0u8; sz];
                     reader
                         .read_exact(&mut bg_data)
@@ -1257,5 +1294,25 @@ mod tests {
         assert_eq!(frames_max_delta[0].len(), 10);
         assert_eq!(frames_max_delta[1].len(), 74);
         assert_eq!(frames_max_delta[2].len(), 5);
+    }
+
+    #[test]
+    fn test_ebml_vint_allocation_cap_prevents_oom_dos() {
+        assert!(checked_ebml_alloc_size(MAX_EBML_ELEMENT_ALLOC_BYTES, "Test").is_ok());
+        let err = checked_ebml_alloc_size(MAX_EBML_ELEMENT_ALLOC_BYTES + 1, "SimpleBlock")
+            .expect_err("oversized VINT allocation must be rejected");
+        assert!(matches!(err, DemuxError::CorruptedBlock(_)));
+
+        // SYNTHETIC_EBML_VECTOR already ends with Segment (0x18538067) + unknown size.
+        // Append an Info element (0x1549A966) with 4-byte VINT size 0x1800_0000 => 128 MiB (> 64 MiB cap).
+        let mut malicious = SYNTHETIC_EBML_VECTOR.to_vec();
+        malicious.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66, 0x18, 0x00, 0x00, 0x00]);
+
+        let mut demuxer = EbmlDemuxer::new();
+        let res = demuxer.init(Box::new(std::io::Cursor::new(malicious)));
+        assert!(
+            matches!(res, Err(DemuxError::CorruptedBlock(_))),
+            "malicious 128 MiB EBML element must return CorruptedBlock instead of OOM, got {res:?}"
+        );
     }
 }

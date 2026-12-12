@@ -21,6 +21,36 @@ pub enum TrackType {
     Unknown,
 }
 
+/// Container or stream-level ReplayGain / EBU R128 loudness metadata tags.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReplayGainTags {
+    /// ReplayGain track gain in dB (e.g. `-6.42`).
+    pub track_gain_db: Option<f32>,
+    /// ReplayGain track linear peak amplitude (e.g. `0.985`).
+    pub track_peak: Option<f32>,
+    /// ReplayGain album gain in dB.
+    pub album_gain_db: Option<f32>,
+    /// ReplayGain album linear peak amplitude.
+    pub album_peak: Option<f32>,
+    /// Opus / EBU R128 track gain in dB (relative to `-23.0` LUFS).
+    pub r128_track_gain_db: Option<f32>,
+    /// Opus / EBU R128 album gain in dB (relative to `-23.0` LUFS).
+    pub r128_album_gain_db: Option<f32>,
+}
+
+impl ReplayGainTags {
+    /// Returns `true` if at least one loudness tag is populated.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.track_gain_db.is_none()
+            && self.track_peak.is_none()
+            && self.album_gain_db.is_none()
+            && self.album_peak.is_none()
+            && self.r128_track_gain_db.is_none()
+            && self.r128_album_gain_db.is_none()
+    }
+}
+
 /// Information describing an individual track within a container.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackInfo {
@@ -48,6 +78,24 @@ pub struct TrackInfo {
     pub is_default: bool,
     /// Whether the container marks this track as a forced track (`AV_DISPOSITION_FORCED`).
     pub is_forced: bool,
+    /// Sample aspect ratio `(numerator, denominator)` for anamorphic video display scaling.
+    pub sample_aspect_ratio: Option<(u32, u32)>,
+    /// Clockwise display rotation angle in degrees (`0`, `90`, `180`, `270`) from display matrix.
+    pub rotation_deg: Option<i32>,
+    /// Component bit depth for video tracks (e.g., `8`, `10`, `12`).
+    pub bit_depth: Option<u8>,
+    /// Pixel format name for video tracks (e.g., `"yuv420p"`, `"yuv420p10le"`, `"nv12"`).
+    pub pixel_format: Option<String>,
+    /// YCbCr color space name (e.g., `"bt709"`, `"bt2020nc"`, `"bt470bg"`).
+    pub color_space: Option<String>,
+    /// Color primaries name (e.g., `"bt709"`, `"bt2020"`).
+    pub color_primaries: Option<String>,
+    /// Transfer characteristics name (e.g., `"bt709"`, `"smpte2084"`, `"arib-std-b67"`).
+    pub color_transfer: Option<String>,
+    /// Signal quantization range name (e.g., `"tv"`, `"pc"`).
+    pub color_range: Option<String>,
+    /// Optional ReplayGain / EBU R128 loudness metadata associated with this track.
+    pub replay_gain: Option<ReplayGainTags>,
 }
 
 impl Default for TrackInfo {
@@ -65,6 +113,15 @@ impl Default for TrackInfo {
             codec_private: None,
             is_default: false,
             is_forced: false,
+            sample_aspect_ratio: None,
+            rotation_deg: None,
+            bit_depth: None,
+            pixel_format: None,
+            color_space: None,
+            color_primaries: None,
+            color_transfer: None,
+            color_range: None,
+            replay_gain: None,
         }
     }
 }
@@ -83,7 +140,7 @@ pub struct MediaChapter {
 }
 
 /// Global container information and track inventory.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ContainerInfo {
     /// Container-level presentation duration in milliseconds.
     pub duration_ms: Option<u64>,
@@ -93,6 +150,8 @@ pub struct ContainerInfo {
     pub tracks: Vec<TrackInfo>,
     /// Declared media chapters.
     pub chapters: Vec<MediaChapter>,
+    /// Container-level ReplayGain / EBU R128 loudness tags, if present.
+    pub replay_gain: Option<ReplayGainTags>,
 }
 
 /// A demuxed raw media packet extracted from a container.

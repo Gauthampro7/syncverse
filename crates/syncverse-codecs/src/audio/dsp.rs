@@ -1,7 +1,7 @@
 //! Zero-allocation audio DSP primitives: peak/RMS metering, decibel/linear conversion,
 //! feed-forward dynamic range compression with soft-knee limiter, and constant-power stereo panning.
 
-use crate::audio::soft_clip_sample;
+use crate::audio::{soft_clip_sample, true_peak_limit_sample};
 
 /// Floor limit for decibel calculations corresponding to -120 dBFS.
 pub const DB_FLOOR: f32 = -120.0;
@@ -94,12 +94,13 @@ pub fn apply_gain(samples: &mut [f32], gain_linear: f32) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioDynamicsCompressor {
     threshold_db: f32,
+    threshold_linear: f32,
     ratio: f32,
     attack_coeff: f32,
     release_coeff: f32,
     makeup_gain_linear: f32,
     sample_rate: u32,
-    envelope_db: f32,
+    envelope_linear: f32,
 }
 
 impl AudioDynamicsCompressor {
@@ -125,51 +126,77 @@ impl AudioDynamicsCompressor {
 
         let attack_coeff = (-1.0 / (attack_sec * sr)).exp();
         let release_coeff = (-1.0 / (release_sec * sr)).exp();
+        let threshold_db = threshold_db.clamp(-60.0, 0.0);
 
         Self {
-            threshold_db: threshold_db.clamp(-60.0, 0.0),
+            threshold_db,
+            threshold_linear: db_to_linear(threshold_db),
             ratio: ratio.max(1.0),
             attack_coeff,
             release_coeff,
             makeup_gain_linear: db_to_linear(makeup_gain_db),
             sample_rate,
-            envelope_db: DB_FLOOR,
+            envelope_linear: 0.0,
         }
     }
 
-    /// Resets the internal envelope follower state to silence (`DB_FLOOR`).
+    /// Resets the internal envelope follower state to silence (`0.0`).
     pub fn reset(&mut self) {
-        self.envelope_db = DB_FLOOR;
+        self.envelope_linear = 0.0;
     }
 
-    /// Processes an in-place slice of audio samples with zero memory allocations.
+    /// Updates the linear-domain envelope follower by one frame and computes the combined linear gain.
+    #[inline(always)]
+    fn step_envelope_gain(&mut self, detector_abs: f32, slope: f32) -> f32 {
+        let coeff = if detector_abs > self.envelope_linear {
+            self.attack_coeff
+        } else {
+            self.release_coeff
+        };
+        self.envelope_linear = coeff * self.envelope_linear + (1.0 - coeff) * detector_abs;
+
+        if self.envelope_linear > self.threshold_linear {
+            let env_db = linear_to_db(self.envelope_linear);
+            let gain_reduction_db = -slope * (env_db - self.threshold_db);
+            db_to_linear(gain_reduction_db) * self.makeup_gain_linear
+        } else {
+            self.makeup_gain_linear
+        }
+    }
+
+    /// Processes an in-place interleaved stereo slice (`[L, R, L, R, ...]`) with zero memory allocations.
     ///
-    /// Updates the dynamic detector envelope, computes gain reduction, applies makeup gain,
-    /// and soft-clips output peaks.
+    /// Performs stereo-linked per-frame peak envelope detection (`max(|L|, |R|)`) once per stereo
+    /// sample frame so attack/release time constants match `sample_rate` accurately and identical
+    /// gain reduction is applied to both channels (eliminating L/R cross-modulation and stereo image
+    /// shifts). Any trailing odd sample is handled cleanly.
     pub fn process(&mut self, samples: &mut [f32]) {
         let slope = 1.0 - (1.0 / self.ratio);
+        let (chunks, remainder) = samples.as_chunks_mut::<2>();
 
+        for [left, right] in chunks {
+            let l = if left.is_finite() { *left } else { 0.0 };
+            let r = if right.is_finite() { *right } else { 0.0 };
+            let linked_abs = l.abs().max(r.abs());
+            let gain_linear = self.step_envelope_gain(linked_abs, slope);
+            *left = true_peak_limit_sample(l * gain_linear);
+            *right = true_peak_limit_sample(r * gain_linear);
+        }
+
+        for s in remainder {
+            let val = if s.is_finite() { *s } else { 0.0 };
+            let gain_linear = self.step_envelope_gain(val.abs(), slope);
+            *s = true_peak_limit_sample(val * gain_linear);
+        }
+    }
+
+    /// Processes an in-place mono audio buffer with per-sample envelope detection.
+    pub fn process_mono(&mut self, samples: &mut [f32]) {
+        let slope = 1.0 - (1.0 / self.ratio);
         for s in samples.iter_mut() {
-            let abs_val = s.abs();
-            let input_db = linear_to_db(abs_val);
-
-            // Ballistics envelope smoothing
-            let coeff = if input_db > self.envelope_db {
-                self.attack_coeff
-            } else {
-                self.release_coeff
-            };
-            self.envelope_db = coeff * self.envelope_db + (1.0 - coeff) * input_db;
-
-            // Compute gain reduction in decibels
-            let gain_reduction_db = if self.envelope_db > self.threshold_db {
-                -slope * (self.envelope_db - self.threshold_db)
-            } else {
-                0.0
-            };
-
-            let gain_linear = db_to_linear(gain_reduction_db) * self.makeup_gain_linear;
-            *s = soft_clip_sample(*s * gain_linear);
+            let val = if s.is_finite() { *s } else { 0.0 };
+            let gain_linear = self.step_envelope_gain(val.abs(), slope);
+            *s = true_peak_limit_sample(val * gain_linear);
         }
     }
 }
@@ -249,6 +276,47 @@ mod tests {
         // The loud burst should have been compressed below 1.0
         let final_peak = calculate_peak(&loud_burst[240..]);
         assert!(final_peak < 0.8, "peak should be compressed: {}", final_peak);
+    }
+
+    #[test]
+    fn test_compressor_stereo_linked_preserves_image_and_attack_rate() {
+        // Stereo-linked detector must apply identical gain to L and R (preserving 4:1 L/R ratio)
+        let mut comp = AudioDynamicsCompressor::new(-12.0, 4.0, 5.0, 50.0, 0.0, 48_000);
+        let frames = 960; // 20ms at 48 kHz
+        let mut buf = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            buf.push(0.8); // Left channel loud
+            buf.push(0.2); // Right channel 4x quieter
+        }
+
+        comp.process(&mut buf);
+
+        // Verify steady-state frames keep exact 4:1 L/R balance (zero cross-modulation shift)
+        for frame_idx in (frames / 2)..frames {
+            let l = buf[frame_idx * 2];
+            let r = buf[frame_idx * 2 + 1];
+            assert!(l < 0.75, "left channel should be compressed, got {l}");
+            assert!(
+                (l / r - 4.0).abs() < 1e-4,
+                "stereo L/R ratio must remain 4.0, got {} (l={l}, r={r})",
+                l / r
+            );
+        }
+
+        // Verify attack rate runs at frame rate (1 step per stereo frame, NOT 2x faster):
+        // After 1 frame of 0 dBFS stereo input, envelope must equal mono 1-sample progression.
+        let mut stereo_comp = AudioDynamicsCompressor::new(-12.0, 4.0, 10.0, 100.0, 0.0, 48_000);
+        let mut mono_comp = AudioDynamicsCompressor::new(-12.0, 4.0, 10.0, 100.0, 0.0, 48_000);
+        let mut stereo_sig = vec![1.0; 480 * 2]; // 10ms stereo = 480 frames
+        let mut mono_sig = vec![1.0; 480]; // 10ms mono = 480 samples
+        stereo_comp.process(&mut stereo_sig);
+        mono_comp.process_mono(&mut mono_sig);
+        assert!(
+            (stereo_comp.envelope_linear - mono_comp.envelope_linear).abs() < 1e-5,
+            "stereo attack envelope {} must match mono frame-rate envelope {}",
+            stereo_comp.envelope_linear,
+            mono_comp.envelope_linear
+        );
     }
 
     #[test]
