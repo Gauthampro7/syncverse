@@ -118,12 +118,56 @@ impl FontAtlasAlpha8 {
 pub enum TransportGlyphKind {
     /// Play glyph (▶).
     Play,
-    /// Pause glyph (❚❚).
+    /// Pause glyph (⏸).
     Pause,
-    /// Fast-forward seek glyph (►►).
+    /// Stop glyph (⏹).
+    Stop,
+    /// Fast-forward seek glyph (⏩).
     SeekForward,
-    /// Rewind seek glyph (◄◄).
+    /// Rewind seek glyph (⏪) — legacy alias retained for compatibility.
     SeekBackward,
+    /// Rewind seek glyph (⏪).
+    SeekBack,
+    /// Audio muted glyph (🔇).
+    Mute,
+    /// Audio unmuted glyph (🔊).
+    Unmute,
+    /// Audio volume level glyph (🔊).
+    Volume,
+    /// Playback speed glyph (⏩).
+    Speed,
+    /// Single-frame step glyph (⏭).
+    FrameStep,
+}
+
+impl TransportGlyphKind {
+    /// Returns the Unicode symbol rendered for this transport glyph.
+    #[inline]
+    pub const fn symbol(&self) -> &'static str {
+        match self {
+            Self::Play => "▶",
+            Self::Pause => "⏸",
+            Self::Stop => "⏹",
+            Self::SeekForward => "⏩",
+            Self::SeekBackward | Self::SeekBack => "⏪",
+            Self::Mute => "🔇",
+            Self::Unmute | Self::Volume => "🔊",
+            Self::Speed => "⚡",
+            Self::FrameStep => "⏭",
+        }
+    }
+
+    /// Returns `true` when this glyph should appear in the left third of the viewport.
+    #[inline]
+    pub const fn is_left_aligned(&self) -> bool {
+        matches!(self, Self::SeekBack | Self::SeekBackward)
+    }
+
+    /// Returns `true` when this glyph should appear in the right third of the viewport.
+    #[inline]
+    pub const fn is_right_aligned(&self) -> bool {
+        matches!(self, Self::SeekForward)
+    }
 }
 
 /// Transport state indicator glyph with 600ms exponential opacity decay:
@@ -137,6 +181,9 @@ pub struct TransportGlyph {
 }
 
 impl TransportGlyph {
+    /// Lifecycle duration of a transport micro-glyph (600ms).
+    pub const DURATION_SECS: f64 = 0.6;
+
     /// Creates a new `TransportGlyph` starting at wall instant `start_time_secs`.
     pub const fn new(kind: TransportGlyphKind, start_time_secs: f64) -> Self {
         Self {
@@ -149,11 +196,174 @@ impl TransportGlyph {
     /// `alpha(t) = 0.8 * e^(-5.0 * dt)`, returning 0.0 when `dt > 0.6s`.
     pub fn opacity(&self, current_time_secs: f64) -> f32 {
         let dt = (current_time_secs - self.start_time_secs).max(0.0);
-        if dt > 0.6 {
+        if dt > Self::DURATION_SECS {
             0.0
         } else {
             (0.8 * (-5.0 * dt).exp()) as f32
         }
+    }
+
+    /// Calculates smooth subtle scale-up progression (`0.90` -> `1.15`) over the 600ms lifecycle.
+    pub fn scale(&self, current_time_secs: f64) -> f32 {
+        let dt = (current_time_secs - self.start_time_secs).clamp(0.0, Self::DURATION_SECS);
+        let t = (dt / Self::DURATION_SECS) as f32;
+        0.90 + 0.25 * t
+    }
+
+    /// Returns `true` while the glyph is still visible (`opacity > 0.0`).
+    #[inline]
+    pub fn is_active(&self, current_time_secs: f64) -> bool {
+        self.opacity(current_time_secs) > 0.0
+    }
+
+    /// Paints the centered (or left/right-third for seek) fading circular transport micro-glyph
+    /// onto the given `egui::Context` viewport rect.
+    pub fn paint(
+        &self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        current_time_secs: f64,
+        caption: Option<&str>,
+    ) {
+        let alpha = self.opacity(current_time_secs);
+        if alpha <= 0.001 || viewport_rect.width() < 64.0 || viewport_rect.height() < 64.0 {
+            return;
+        }
+
+        let scale = self.scale(current_time_secs);
+        let base_radius = (viewport_rect.height() * 0.07).clamp(24.0, 42.0);
+        let radius = base_radius * scale;
+
+        let cx = if self.kind.is_left_aligned() {
+            viewport_rect.left() + viewport_rect.width() * 0.28
+        } else if self.kind.is_right_aligned() {
+            viewport_rect.left() + viewport_rect.width() * 0.72
+        } else {
+            viewport_rect.center().x
+        };
+        let center = egui::pos2(cx, viewport_rect.center().y);
+
+        let bg_a = ((alpha * 0.78).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let fg_a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(Some("syncverse_transport_glyph")),
+        ));
+
+        painter.circle_filled(center, radius, egui::Color32::from_rgba_unmultiplied(15, 18, 26, bg_a));
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(244, 244, 245, fg_a / 2)),
+        );
+
+        let symbol_font = egui::FontId::proportional((radius * 0.85).clamp(16.0, 34.0));
+        let symbol_center = if caption.is_some() {
+            egui::pos2(center.x, center.y - radius * 0.14)
+        } else {
+            center
+        };
+        painter.text(
+            symbol_center,
+            egui::Align2::CENTER_CENTER,
+            self.kind.symbol(),
+            symbol_font,
+            egui::Color32::from_rgba_unmultiplied(244, 244, 245, fg_a),
+        );
+
+        if let Some(text) = caption {
+            let cap_font = egui::FontId::monospace((radius * 0.34).clamp(10.0, 14.0));
+            painter.text(
+                egui::pos2(center.x, center.y + radius * 0.45),
+                egui::Align2::CENTER_CENTER,
+                text,
+                cap_font,
+                egui::Color32::from_rgba_unmultiplied(228, 228, 231, fg_a),
+            );
+        }
+
+        ctx.request_repaint();
+    }
+}
+
+/// 120ms white-edge camera shutter flash feedback overlay for screenshot capture.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ShutterFlash {
+    /// Initiation timestamp in seconds when a screenshot flash is active.
+    pub start_time_secs: Option<f64>,
+}
+
+impl ShutterFlash {
+    /// Total duration of the shutter flash animation (120ms).
+    pub const DURATION_SECS: f64 = 0.120;
+
+    /// Creates an inactive `ShutterFlash`.
+    pub const fn new() -> Self {
+        Self {
+            start_time_secs: None,
+        }
+    }
+
+    /// Triggers a 120ms shutter flash at wall-clock time `now_secs`.
+    pub fn trigger(&mut self, now_secs: f64) {
+        self.start_time_secs = Some(now_secs);
+    }
+
+    /// Computes flash opacity `[0.0, 0.85]` at `now_secs`, decaying smoothly to `0.0` at 120ms.
+    pub fn opacity(&self, now_secs: f64) -> f32 {
+        let Some(start) = self.start_time_secs else {
+            return 0.0;
+        };
+        let dt = (now_secs - start).max(0.0);
+        if dt >= Self::DURATION_SECS {
+            0.0
+        } else {
+            let remaining = 1.0 - (dt / Self::DURATION_SECS);
+            (0.85 * remaining * remaining) as f32
+        }
+    }
+
+    /// Returns `true` if the shutter flash is currently animating at `now_secs`.
+    #[inline]
+    pub fn is_active(&self, now_secs: f64) -> bool {
+        self.opacity(now_secs) > 0.0
+    }
+
+    /// Paints a crisp 120ms white-edge shutter flash around `viewport_rect` and clears once finished.
+    pub fn paint(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect, now_secs: f64) {
+        let alpha = self.opacity(now_secs);
+        if alpha <= 0.001 {
+            self.start_time_secs = None;
+            return;
+        }
+        if viewport_rect.width() < 16.0 || viewport_rect.height() < 16.0 {
+            return;
+        }
+
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(Some("syncverse_shutter_flash")),
+        ));
+
+        let edge_a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let fill_a = ((alpha * 0.22).clamp(0.0, 1.0) * 255.0).round() as u8;
+
+        // Subtle inner white wash
+        painter.rect_filled(
+            viewport_rect,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, fill_a),
+        );
+        // Crisp luminous white edge frame
+        painter.rect_stroke(
+            viewport_rect.shrink(3.0),
+            2.0,
+            egui::Stroke::new(6.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, edge_a)),
+            egui::StrokeKind::Inside,
+        );
+
+        ctx.request_repaint();
     }
 }
 
@@ -243,6 +453,59 @@ mod tests {
         // Beyond 600ms (t = 10.601): opacity strictly 0.0
         assert_eq!(glyph.opacity(10.601), 0.0);
         assert_eq!(glyph.opacity(11.0), 0.0);
+        assert!(!glyph.is_active(10.601));
+    }
+
+    #[test]
+    fn test_transport_glyph_all_kinds_and_shutter_flash() {
+        let kinds = [
+            TransportGlyphKind::Play,
+            TransportGlyphKind::Pause,
+            TransportGlyphKind::Stop,
+            TransportGlyphKind::SeekBack,
+            TransportGlyphKind::SeekBackward,
+            TransportGlyphKind::SeekForward,
+            TransportGlyphKind::Mute,
+            TransportGlyphKind::Unmute,
+            TransportGlyphKind::Volume,
+            TransportGlyphKind::Speed,
+            TransportGlyphKind::FrameStep,
+        ];
+        for kind in kinds {
+            assert!(!kind.symbol().is_empty());
+            let g = TransportGlyph::new(kind, 5.0);
+            assert!(g.is_active(5.0));
+            assert!((g.scale(5.0) - 0.90).abs() < 1e-4);
+            assert!((g.scale(5.6) - 1.15).abs() < 1e-4);
+        }
+        assert!(TransportGlyphKind::SeekBack.is_left_aligned());
+        assert!(TransportGlyphKind::SeekForward.is_right_aligned());
+
+        let mut flash = ShutterFlash::new();
+        assert!(!flash.is_active(1.0));
+        assert_eq!(flash.opacity(1.0), 0.0);
+
+        flash.trigger(1.0);
+        assert!(flash.is_active(1.0));
+        assert!((flash.opacity(1.0) - 0.85).abs() < 1e-4);
+        assert!(flash.opacity(1.06) > 0.0 && flash.opacity(1.06) < 0.85);
+        assert_eq!(flash.opacity(1.12), 0.0);
+        assert!(!flash.is_active(1.12));
+
+        // Paint smoke test on headless egui context
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 360.0));
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let g = TransportGlyph::new(TransportGlyphKind::Volume, 1.0);
+            g.paint(ui.ctx(), rect, 1.1, Some("85%"));
+            flash.trigger(1.0);
+            flash.paint(ui.ctx(), rect, 1.03);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

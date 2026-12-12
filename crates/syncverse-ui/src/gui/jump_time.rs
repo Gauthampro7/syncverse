@@ -102,6 +102,21 @@ impl JumpToTimeDialog {
         self.error_message = None;
     }
 
+    /// Applies a quick relative offset (`delta_ms`) onto the currently parsed input timecode
+    /// (falling back to `current_ms` if the input cannot be parsed), clamping to `[0, duration_ms]`.
+    pub fn apply_quick_offset(&mut self, delta_ms: i64, current_ms: u64, duration_ms: u64) -> u64 {
+        let base_ms = parse_time_input(&self.input_text, current_ms, duration_ms).unwrap_or(current_ms);
+        let new_pos = (base_ms as i64 + delta_ms).max(0) as u64;
+        let bounded = if duration_ms > 0 {
+            new_pos.min(duration_ms)
+        } else {
+            new_pos
+        };
+        self.input_text = ControlsBarState::format_timestamp(bounded);
+        self.error_message = None;
+        bounded
+    }
+
     /// Renders the modal window dialog, returning `Some(target_pts_ms)` if confirmed.
     pub fn show(&mut self, ctx: &Context, current_ms: u64, duration_ms: u64) -> Option<u64> {
         if !self.is_open {
@@ -118,7 +133,9 @@ impl JumpToTimeDialog {
         }
 
         let screen = ctx.content_rect();
-        let max_size = (screen.size() - Vec2::new(24.0, 24.0)).max(Vec2::new(240.0, 160.0));
+        let max_size = (screen.size() - Vec2::new(24.0, 24.0))
+            .max(Vec2::splat(64.0))
+            .min(screen.size());
         let default_size = Vec2::new(360.0, 220.0).min(max_size);
         let default_pos = screen.center() - default_size * 0.5;
 
@@ -177,10 +194,7 @@ impl JumpToTimeDialog {
                     ];
                     for (label, delta_ms) in quick_offsets {
                         if ui.button(label).clicked() {
-                            let new_pos = (current_ms as i64 + delta_ms).max(0) as u64;
-                            let bounded = if duration_ms > 0 { new_pos.min(duration_ms) } else { new_pos };
-                            self.input_text = ControlsBarState::format_timestamp(bounded);
-                            self.error_message = None;
+                            self.apply_quick_offset(delta_ms, current_ms, duration_ms);
                         }
                     }
                 });
@@ -268,6 +282,38 @@ mod tests {
         assert!(parse_time_input("", 0, 10_000_000).is_err());
         assert!(parse_time_input("abc", 0, 10_000_000).is_err());
         assert!(parse_time_input("1:2:3:4", 0, 10_000_000).is_err());
+    }
+
+    #[test]
+    fn test_quick_offset_accumulates_relative_to_input_and_clamps() {
+        let mut dlg = JumpToTimeDialog::new();
+        let current_ms = 60_000; // 00:01:00
+        let duration_ms = 300_000; // 00:05:00
+        dlg.open(current_ms);
+        assert_eq!(dlg.input_text, "00:01:00");
+
+        // Clicking +10s repeatedly accumulates on the edited input field
+        assert_eq!(dlg.apply_quick_offset(10_000, current_ms, duration_ms), 70_000);
+        assert_eq!(dlg.input_text, "00:01:10");
+        assert_eq!(dlg.apply_quick_offset(10_000, current_ms, duration_ms), 80_000);
+        assert_eq!(dlg.input_text, "00:01:20");
+
+        // Clicking +1m adds to 00:01:20 -> 00:02:20
+        assert_eq!(dlg.apply_quick_offset(60_000, current_ms, duration_ms), 140_000);
+        assert_eq!(dlg.input_text, "00:02:20");
+
+        // Clicking +5m clamps cleanly to duration_ms (00:05:00)
+        assert_eq!(dlg.apply_quick_offset(300_000, current_ms, duration_ms), 300_000);
+        assert_eq!(dlg.input_text, "00:05:00");
+
+        // Invalid text falls back to current_ms (60_000) before applying offset
+        dlg.input_text = "not-a-time".to_string();
+        assert_eq!(dlg.apply_quick_offset(-10_000, current_ms, duration_ms), 50_000);
+        assert_eq!(dlg.input_text, "00:00:50");
+
+        // Underflow clamps cleanly to 00:00:00
+        assert_eq!(dlg.apply_quick_offset(-300_000, current_ms, duration_ms), 0);
+        assert_eq!(dlg.input_text, "00:00:00");
     }
 
     #[test]

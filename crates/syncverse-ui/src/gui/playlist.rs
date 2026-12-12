@@ -1,7 +1,8 @@
 //! Playlist and folder queue management, auto-advancing, shuffle, and repeat modes.
 
 use std::path::{Path, PathBuf};
-use egui::{Align2, Color32, Context, RichText, Vec2};
+use egui::{Align2, Color32, Context, RichText, Stroke, Vec2};
+use crate::gui::theme;
 
 /// Supported multimedia container and audio bitstream file extensions for folder discovery.
 pub const SUPPORTED_PLAYLIST_EXTENSIONS: &[&str] = &[
@@ -804,19 +805,21 @@ impl PlaylistDialog {
         let mut action = None;
         let mut is_open = self.is_open;
         let screen = ctx.content_rect();
-        let max_size = (screen.size() - Vec2::new(24.0, 24.0)).max(Vec2::new(240.0, 160.0));
+        let max_size = (screen.size() - Vec2::new(24.0, 24.0))
+            .max(Vec2::splat(64.0))
+            .min(screen.size());
         let default_size = Vec2::new(540.0, 420.0).min(max_size);
 
         egui::Window::new("🎶 Playlist Queue")
             .open(&mut is_open)
             .collapsible(false)
             .resizable(true)
-            .vscroll(true)
             .default_size(default_size)
             .max_size(max_size)
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
+                ui.set_max_width((max_size.x - 16.0).max(64.0));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("➕ Add...").on_hover_text("Add media files to queue").clicked() {
                         action = Some(PlaylistAction::AddMediaFiles);
@@ -824,34 +827,72 @@ impl PlaylistDialog {
                     if ui.button("📂 Load M3U...").on_hover_text("Load playlist from .m3u or .m3u8 file").clicked() {
                         action = Some(PlaylistAction::LoadM3u);
                     }
-                    let save_btn = ui.add_enabled(!manager.items.is_empty(), egui::Button::new("💾 Save M3U..."));
-                    if save_btn.on_hover_text("Save current queue as .m3u playlist").clicked() {
+                    let has_items = !manager.items.is_empty();
+                    let save_btn = ui
+                        .add_enabled(has_items, egui::Button::new("💾 Save M3U..."))
+                        .on_hover_text("Save current queue as .m3u playlist")
+                        .on_disabled_hover_text("Add tracks to save a playlist");
+                    if save_btn.clicked() {
                         action = Some(PlaylistAction::SaveM3u);
                     }
-                    if ui.button("🗑️ Clear").on_hover_text("Clear all tracks from queue").clicked() {
+                    let clear_btn = ui
+                        .add_enabled(has_items, egui::Button::new("🗑️ Clear"))
+                        .on_hover_text("Clear all tracks from queue")
+                        .on_disabled_hover_text("Playlist is already empty");
+                    if clear_btn.clicked() {
                         manager.clear();
                         action = Some(PlaylistAction::ClearQueue);
                     }
 
                     ui.separator();
 
+                    let saved_widgets = ui.visuals().widgets.clone();
+                    if manager.shuffle_enabled {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.inactive.weak_bg_fill = theme::ACCENT_SKY_TINT;
+                        widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 128));
+                        widgets.hovered.weak_bg_fill = theme::ACCENT_SKY_TINT_HOVER;
+                        widgets.hovered.bg_stroke = Stroke::new(1.0, theme::ACCENT_SKY);
+                    }
                     let shuffle_btn = if manager.shuffle_enabled {
-                        RichText::new("🔀 Shuffle On").color(Color32::from_rgb(56, 189, 248))
+                        RichText::new("🔀 Shuffle On").color(theme::ACCENT_SKY).strong()
                     } else {
                         RichText::new("🔀 Shuffle Off").color(Color32::from_rgb(156, 163, 175))
                     };
                     if ui.button(shuffle_btn).clicked() {
                         manager.toggle_shuffle();
                     }
+                    ui.visuals_mut().widgets = saved_widgets.clone();
 
+                    let repeat_active = manager.repeat_mode != PlaylistRepeatMode::Off;
+                    if repeat_active {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.inactive.weak_bg_fill = theme::ACCENT_SKY_TINT;
+                        widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 128));
+                        widgets.hovered.weak_bg_fill = theme::ACCENT_SKY_TINT_HOVER;
+                        widgets.hovered.bg_stroke = Stroke::new(1.0, theme::ACCENT_SKY);
+                    }
                     let rep_label = match manager.repeat_mode {
-                        PlaylistRepeatMode::Off => "🔁 Repeat: Off",
-                        PlaylistRepeatMode::Track => "🔂 Repeat: Track",
-                        PlaylistRepeatMode::All => "🔁 Repeat: All",
+                        PlaylistRepeatMode::Off => {
+                            RichText::new("🔁 Repeat: Off").color(Color32::from_rgb(156, 163, 175))
+                        }
+                        PlaylistRepeatMode::Track => {
+                            RichText::new("🔂 Repeat: Track").color(theme::ACCENT_SKY).strong()
+                        }
+                        PlaylistRepeatMode::All => {
+                            RichText::new("🔁 Repeat: All").color(theme::ACCENT_SKY).strong()
+                        }
                     };
-                    if ui.button(rep_label).clicked() {
+                    if ui
+                        .button(rep_label)
+                        .on_hover_text("Cycle repeat mode (Off → Track → All)")
+                        .clicked()
+                    {
                         manager.cycle_repeat();
                     }
+                    ui.visuals_mut().widgets = saved_widgets;
                 });
 
                 ui.separator();
@@ -864,7 +905,10 @@ impl PlaylistDialog {
 
                 ui.add_space(4.0);
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let scroll_max_h = (ui.available_height() - 12.0).max(80.0);
+                egui::ScrollArea::vertical()
+                    .max_height(scroll_max_h)
+                    .show(ui, |ui| {
                     if manager.items.is_empty() {
                         ui.add_space(20.0);
                         ui.vertical_centered(|ui| {
@@ -1197,5 +1241,46 @@ relative_song.flac
             rect,
             screen
         );
+    }
+
+    #[test]
+    fn test_playlist_dialog_empty_and_short_viewport_with_repeat_modes() {
+        for (w, h) in [(480.0_f32, 270.0_f32), (1280.0, 300.0)] {
+            let ctx = Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h));
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+
+            let mut dlg = PlaylistDialog::new();
+            dlg.open();
+            let mut mgr = PlaylistManager::new();
+            for mode in [
+                PlaylistRepeatMode::Off,
+                PlaylistRepeatMode::Track,
+                PlaylistRepeatMode::All,
+            ] {
+                mgr.repeat_mode = mode;
+                for _ in 0..2 {
+                    let mut out = ctx.run_ui(raw.clone(), |ctx| {
+                        let _ = dlg.show(ctx, &mut mgr);
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::unique(Some("🎶 Playlist Queue"))))
+                .expect("PlaylistDialog area_rect must exist");
+            assert!(
+                screen.contains_rect(rect),
+                "PlaylistDialog {:?} escaped {}x{} {:?}",
+                rect,
+                w,
+                h,
+                screen
+            );
+        }
     }
 }
