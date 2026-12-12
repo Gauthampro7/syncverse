@@ -10,6 +10,7 @@ pub mod effects_dialog;
 pub mod file_dialog;
 pub mod gpu_video;
 pub mod inhibit;
+pub mod ipc;
 pub mod jump_time;
 pub mod media_info;
 pub mod mpris;
@@ -47,6 +48,7 @@ pub use gpu_video::{
     GPU_VIDEO_WGSL,
 };
 pub use inhibit::IdleInhibitor;
+pub use ipc::{IpcError, SingleInstanceIpc, SingleInstanceServer};
 pub use jump_time::{parse_time_input, JumpToTimeDialog};
 pub use media_info::{format_file_size, MediaInfoContext, MediaInfoDialog};
 pub use mpris::MprisManager;

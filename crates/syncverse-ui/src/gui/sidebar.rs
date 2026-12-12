@@ -287,6 +287,14 @@ pub struct SidebarState {
     pub unread_count: usize,
     /// Measured available height (logical px) allocated to the chat `ScrollArea` on the last rendered frame.
     pub last_chat_scroll_height: f32,
+    /// Active barrier unpause countdown state: `(eta_ms, ready_peers, total_peers)`.
+    pub barrier_countdown: Option<(u64, usize, usize)>,
+    /// Usernames of peers currently stalling / buffering playback.
+    pub buffering_peers: Vec<String>,
+    /// Optional amber alert message when local media mismatches peers in the room.
+    pub media_mismatch_warning: Option<String>,
+    /// Zero-based option index voted by the local user on the current active poll.
+    pub voted_poll_option: Option<usize>,
 }
 
 impl Default for SidebarState {
@@ -317,6 +325,10 @@ impl Default for SidebarState {
             is_overlay_active: false,
             unread_count: 0,
             last_chat_scroll_height: 0.0,
+            barrier_countdown: None,
+            buffering_peers: Vec::new(),
+            media_mismatch_warning: None,
+            voted_poll_option: None,
         }
     }
 }
@@ -611,6 +623,9 @@ impl SidebarState {
                     // --- 2. SYNC HEALTH & DIAGNOSTICS HUD ---
                     self.render_sync_health_hud(ui, snapshot);
 
+                    // --- 2b. LIVE WATCH-PARTY STATUS BANNERS (COUNTDOWN / BUFFERING / MISMATCH) ---
+                    self.render_party_status_banners(ui, command_tx);
+
                     ui.separator();
 
                     // --- 3. ROOM MEMBERS LIST ---
@@ -619,7 +634,7 @@ impl SidebarState {
                     // --- 4. ACTIVE POLL CARD (IF RUNNING) ---
                     if let Some(poll) = self.active_poll.clone() {
                         ui.separator();
-                        self.render_poll_card(ui, &poll);
+                        self.render_poll_card(ui, &poll, command_tx);
                     }
                 });
 
@@ -894,6 +909,95 @@ impl SidebarState {
         }
     }
 
+    /// Renders live watch-party status banners: animated barrier countdown, buffering peers pill,
+    /// and amber media mismatch alert bar with a `"Force Ready"` action button.
+    fn render_party_status_banners(&mut self, ui: &mut Ui, command_tx: &Sender<PlayerCommand>) {
+        // 1. Animated barrier countdown banner: "⏳ Resuming in X.Xs — R/T ready"
+        if let Some((eta_ms, ready, total)) = self.barrier_countdown {
+            let eta_secs = eta_ms as f64 / 1000.0;
+            let pulse = ((ui.input(|i| i.time) * 5.0).sin() * 0.5 + 0.5) as f32;
+            let border_alpha = (130.0 + pulse * 125.0).round() as u8;
+
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(14, 165, 233, 30))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(56, 189, 248, border_alpha),
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "⏳ Resuming in {:.1}s — {}/{} ready",
+                                eta_secs, ready, total
+                            ))
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                    });
+                });
+            ui.ctx().request_repaint();
+        }
+
+        // 2. Buffering peers pill: "⏳ Buffering: <names>"
+        if !self.buffering_peers.is_empty() {
+            let names = self.buffering_peers.join(", ");
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 26))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("⏳ Buffering: {}", names))
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(252, 211, 77)),
+                        );
+                    });
+                });
+        }
+
+        // 3. Amber Media Mismatch alert bar with "Force Ready" button
+        if let Some(warning) = self.media_mismatch_warning.clone() {
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(217, 119, 6, 36))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {}", warning))
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(253, 224, 71)),
+                        );
+                        if ui
+                            .small_button(
+                                egui::RichText::new("Force Ready")
+                                    .strong()
+                                    .color(Color32::from_rgb(254, 243, 199)),
+                            )
+                            .on_hover_text("Acknowledge mismatch and mark yourself ready")
+                            .clicked()
+                        {
+                            self.local_ready = true;
+                            self.media_mismatch_warning = None;
+                            let _ = command_tx.send(PlayerCommand::SetReady(true));
+                        }
+                    });
+                });
+        }
+    }
+
     /// Renders list of room members with host/local user highlighting, readiness badges,
     /// loaded media metadata, file matching diagnostics, and host force play controls.
     fn render_members_list(&mut self, ui: &mut Ui, command_tx: &Sender<PlayerCommand>) {
@@ -1045,12 +1149,62 @@ impl SidebarState {
         });
     }
 
-    /// Renders an active voting poll card with vote options.
-    fn render_poll_card(&mut self, ui: &mut Ui, poll: &ActivePoll) {
+    /// Casts a vote for `option_idx` on the active poll if the local user has not voted yet.
+    ///
+    /// Updates optimistic local vote counts, records `voted_poll_option`, and emits
+    /// `PlayerCommand::ExecuteSlashCommand("/vote <1-based>")` so room peers receive the vote.
+    pub fn cast_poll_vote(&mut self, option_idx: usize, command_tx: &Sender<PlayerCommand>) -> bool {
+        if self.voted_poll_option.is_some() {
+            return false;
+        }
+        let Some(poll) = self.active_poll.as_mut() else {
+            return false;
+        };
+        if option_idx >= poll.options.len() {
+            return false;
+        }
+        if let Some(v) = poll.votes.get_mut(option_idx) {
+            *v = v.saturating_add(1);
+        }
+        self.voted_poll_option = Some(option_idx);
+        let _ = command_tx.send(PlayerCommand::ExecuteSlashCommand(format!(
+            "/vote {}",
+            option_idx + 1
+        )));
+        true
+    }
+
+    /// Renders an active voting poll card with interactive progress/tally bars,
+    /// `"✓ Voted"` highlight, and disabled repeat-click after voting.
+    fn render_poll_card(
+        &mut self,
+        ui: &mut Ui,
+        poll: &ActivePoll,
+        command_tx: &Sender<PlayerCommand>,
+    ) {
+        let total_votes: u32 = poll.votes.iter().copied().sum();
+        let already_voted = self.voted_poll_option.is_some();
+        let mut clicked_option: Option<usize> = None;
+
         ui.group(|ui| {
-            ui.label(egui::RichText::new("📊 Active Poll").strong().color(Color32::from_rgb(56, 189, 248)));
-            ui.label(&poll.question);
-            let poll_max_h = (ui.available_height() * 0.25).clamp(0.0, 120.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("📊 Active Poll")
+                        .strong()
+                        .color(Color32::from_rgb(56, 189, 248)),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} vote(s)", total_votes))
+                            .small()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+            });
+            ui.label(egui::RichText::new(&poll.question).strong());
+            ui.add_space(4.0);
+
+            let poll_max_h = (ui.available_height() * 0.30).clamp(0.0, 140.0);
             ScrollArea::vertical()
                 .id_salt("watch_party_poll_scroll")
                 .max_height(poll_max_h)
@@ -1059,16 +1213,136 @@ impl SidebarState {
                 .show(ui, |ui| {
                     for (idx, opt) in poll.options.iter().enumerate() {
                         let votes = poll.votes.get(idx).copied().unwrap_or(0);
-                        if ui.button(format!("{} ({} votes)", opt, votes)).clicked() {
-                            if let Some(p) = &mut self.active_poll {
-                                if let Some(v) = p.votes.get_mut(idx) {
-                                    *v += 1;
-                                }
-                            }
+                        let frac = if total_votes > 0 {
+                            (votes as f32 / total_votes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (frac * 100.0).round() as u32;
+                        let is_my_vote = self.voted_poll_option == Some(idx);
+
+                        let sense = if already_voted {
+                            egui::Sense::hover()
+                        } else {
+                            egui::Sense::click()
+                        };
+                        let row_w = ui.available_width().max(80.0);
+                        let (rect, mut response) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 26.0), sense);
+
+                        if !already_voted && response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
+                        if is_my_vote {
+                            response = response.on_hover_text("✓ Your vote");
+                        } else if already_voted {
+                            response = response.on_hover_text("You have already voted on this poll");
+                        } else {
+                            response = response.on_hover_text(format!("Click to vote for \"{}\"", opt));
+                        }
+
+                        let bg_color = if is_my_vote {
+                            Color32::from_rgb(20, 44, 38)
+                        } else if !already_voted && response.hovered() {
+                            Color32::from_rgb(40, 50, 68)
+                        } else {
+                            Color32::from_rgb(28, 34, 46)
+                        };
+                        let fill_color = if is_my_vote {
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 95)
+                        } else {
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 65)
+                        };
+                        let stroke_color = if is_my_vote {
+                            Color32::from_rgb(52, 211, 153)
+                        } else if !already_voted && response.hovered() {
+                            Color32::from_rgb(56, 189, 248)
+                        } else {
+                            Color32::from_rgb(63, 73, 92)
+                        };
+
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, CornerRadius::same(5), bg_color);
+
+                        if frac > 0.0 {
+                            let fill_rect = egui::Rect::from_min_size(
+                                rect.min,
+                                Vec2::new((rect.width() * frac).max(4.0).min(rect.width()), rect.height()),
+                            );
+                            painter.rect_filled(fill_rect, CornerRadius::same(5), fill_color);
+                        }
+
+                        painter.rect_stroke(
+                            rect,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0, stroke_color),
+                            StrokeKind::Inside,
+                        );
+
+                        let tally_text = if is_my_vote {
+                            format!("✓ Voted · {} ({}%)", votes, pct)
+                        } else {
+                            format!("{} ({}%)", votes, pct)
+                        };
+                        let tally_color = if is_my_vote {
+                            Color32::from_rgb(110, 231, 183)
+                        } else {
+                            Color32::from_rgb(203, 213, 225)
+                        };
+                        let tally_galley = painter.layout_no_wrap(
+                            tally_text,
+                            FontId::monospace(11.0),
+                            tally_color,
+                        );
+                        let tally_w = tally_galley.size().x;
+                        let right_pad = 8.0;
+                        let left_pad = 8.0;
+                        let tally_pos = egui::pos2(
+                            (rect.right() - right_pad - tally_w).max(rect.left() + left_pad),
+                            rect.center().y - tally_galley.size().y * 0.5,
+                        );
+
+                        let max_label_w = (rect.width() - tally_w - left_pad - right_pad - 8.0).max(20.0);
+                        let label_galley = painter.layout(
+                            opt.clone(),
+                            FontId::proportional(12.0),
+                            if is_my_vote {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(226, 232, 240)
+                            },
+                            max_label_w,
+                        );
+                        let label_clip = egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2((tally_pos.x - 4.0).max(rect.left()), rect.bottom()),
+                        )
+                        .intersect(ui.clip_rect());
+                        painter.with_clip_rect(label_clip).galley(
+                            egui::pos2(
+                                rect.left() + left_pad,
+                                rect.center().y - label_galley.size().y * 0.5,
+                            ),
+                            label_galley,
+                            Color32::WHITE,
+                        );
+                        painter.with_clip_rect(rect.intersect(ui.clip_rect())).galley(
+                            tally_pos,
+                            tally_galley,
+                            tally_color,
+                        );
+
+                        if !already_voted && response.clicked() {
+                            clicked_option = Some(idx);
+                        }
+                        ui.add_space(3.0);
                     }
                 });
         });
+
+        if let Some(idx) = clicked_option {
+            self.cast_poll_vote(idx, command_tx);
+        }
     }
 
     /// Renders an individual chat message record with dual timestamps.
@@ -1282,6 +1556,14 @@ impl SidebarState {
                         let _ = command_tx.send(PlayerCommand::ExecuteSlashCommand(text));
                     }
                     DispatchAction::Poll(poll) => {
+                        let is_new_poll = self
+                            .active_poll
+                            .as_ref()
+                            .map(|prev| prev.poll_id != poll.poll_id)
+                            .unwrap_or(true);
+                        if is_new_poll {
+                            self.voted_poll_option = None;
+                        }
                         self.active_poll = Some(poll);
                         let _ = command_tx.send(PlayerCommand::ExecuteSlashCommand(text));
                     }
@@ -1819,5 +2101,68 @@ mod tests {
         assert_eq!(state.pending_seek_ms, Some(90_000));
         let cmd = rx.try_recv().expect("expected PlayerCommand::Seek");
         assert!(matches!(cmd, PlayerCommand::Seek(90_000)));
+    }
+
+    #[test]
+    fn test_sidebar_watch_party_banners_and_poll_tally_voting() {
+        let mut state = SidebarState::new();
+        assert_eq!(state.barrier_countdown, None);
+        assert!(state.buffering_peers.is_empty());
+        assert_eq!(state.media_mismatch_warning, None);
+        assert_eq!(state.voted_poll_option, None);
+
+        state.is_expanded = true;
+        state.barrier_countdown = Some((1_500, 2, 3));
+        state.buffering_peers = vec!["Alice".to_string(), "Bob".to_string()];
+        state.media_mismatch_warning = Some("Duration differs from host by 12s".to_string());
+        state.active_poll = Some(ActivePoll {
+            poll_id: 7,
+            question: "Next episode?".to_string(),
+            options: vec!["Yes!".to_string(), "Take 5 min break".to_string()],
+            votes: vec![2, 1],
+            created_at_ms: 0,
+        });
+
+        let snapshot = PlayerUiSnapshot::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = Context::default();
+        let window_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        // Render before voting
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(window_rect),
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &snapshot, &[], &tx);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(state.last_chat_scroll_height >= 100.0);
+
+        // Cast vote on option 0 -> emits /vote 1 and increments local tally
+        assert!(state.cast_poll_vote(0, &tx));
+        assert_eq!(state.voted_poll_option, Some(0));
+        assert_eq!(state.active_poll.as_ref().unwrap().votes, vec![3, 1]);
+        let cmd = rx.try_recv().expect("expected /vote command");
+        assert_eq!(cmd, PlayerCommand::ExecuteSlashCommand("/vote 1".to_string()));
+
+        // Repeat vote is blocked
+        assert!(!state.cast_poll_vote(1, &tx));
+        assert_eq!(state.voted_poll_option, Some(0));
+        assert!(rx.try_recv().is_err());
+
+        // Render after voting with "✓ Voted" highlight
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(window_rect),
+                ..Default::default()
+            },
+            |ui| {
+                state.show(ui, &snapshot, &[], &tx);
+            },
+        );
+        out2.textures_delta.clear();
     }
 }
