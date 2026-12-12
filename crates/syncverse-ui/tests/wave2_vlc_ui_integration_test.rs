@@ -332,12 +332,6 @@ fn test_multi_resolution_and_dpi_layout_panel_docking_and_truncation() {
                 dpi
             );
 
-            let sidebar_rect = frame_out.sidebar_rect.unwrap_or_else(|| {
-                panic!(
-                    "watch_party_sidebar PanelState missing at {}x{} @ {}x",
-                    w, h, dpi
-                )
-            });
             let controls_rect = frame_out.controls_rect.unwrap_or_else(|| {
                 panic!(
                     "playback_controls_bar PanelState missing at {}x{} @ {}x",
@@ -345,37 +339,80 @@ fn test_multi_resolution_and_dpi_layout_panel_docking_and_truncation() {
                 )
             });
 
-            // Sidebar is docked before controls bar, so controls bar ends at sidebar's left edge.
-            assert!(
-                controls_rect.right() <= sidebar_rect.left() + 1.0,
-                "Bottom controls bar ({:?}) overlapped right sidebar ({:?}) at {}x{} @ {}x",
-                controls_rect,
-                sidebar_rect,
-                w,
-                h,
-                dpi
-            );
+            if w >= syncverse_ui::gui::sidebar::SIDEBAR_DOCK_MIN_WINDOW_W {
+                assert!(
+                    !harn.app.sidebar_state().is_overlay_active,
+                    "Sidebar should dock at {}x{} @ {}x",
+                    w, h, dpi
+                );
+                let sidebar_rect = frame_out.sidebar_rect.unwrap_or_else(|| {
+                    panic!(
+                        "watch_party_sidebar PanelState missing at {}x{} @ {}x",
+                        w, h, dpi
+                    )
+                });
 
-            // Sidebar spans down to the bottom of the screen.
-            assert!(
-                sidebar_rect.bottom() >= h - 1.5,
-                "Sidebar ({:?}) did not span full height {} at {}x{} @ {}x",
-                sidebar_rect,
-                h,
-                w,
-                h,
-                dpi
-            );
+                // Sidebar is docked before controls bar, so controls bar ends at sidebar's left edge.
+                assert!(
+                    controls_rect.right() <= sidebar_rect.left() + 1.0,
+                    "Bottom controls bar ({:?}) overlapped right sidebar ({:?}) at {}x{} @ {}x",
+                    controls_rect,
+                    sidebar_rect,
+                    w,
+                    h,
+                    dpi
+                );
 
-            // Sidebar must stay within sane bounds so viewport isn't crushed.
-            assert!(
-                sidebar_rect.left() > 0.0 && sidebar_rect.width() <= w * 0.5 + 1.0,
-                "Sidebar width ({:?}) unreasonable at {}x{} @ {}x",
-                sidebar_rect,
-                w,
-                h,
-                dpi
-            );
+                // Sidebar spans down to the bottom of the screen.
+                assert!(
+                    sidebar_rect.bottom() >= h - 1.5,
+                    "Sidebar ({:?}) did not span full height {} at {}x{} @ {}x",
+                    sidebar_rect,
+                    h,
+                    w,
+                    h,
+                    dpi
+                );
+
+                // Sidebar must stay within sane bounds so viewport isn't crushed.
+                assert!(
+                    sidebar_rect.left() > 0.0 && sidebar_rect.width() <= w * 0.5 + 1.0,
+                    "Sidebar width ({:?}) unreasonable at {}x{} @ {}x",
+                    sidebar_rect,
+                    w,
+                    h,
+                    dpi
+                );
+
+                // Video viewport rect (if present) must not overlap docked sidebar.
+                if let Some(vrect) = harn.app.viewport().last_video_rect() {
+                    assert!(
+                        vrect.right() <= sidebar_rect.left() + 1.0,
+                        "Video rect ({:?}) overlapped sidebar ({:?}) at {}x{}",
+                        vrect,
+                        sidebar_rect,
+                        w,
+                        h
+                    );
+                }
+            } else {
+                // Below 720px, sidebar renders as a right-anchored overlay drawer so
+                // PlaybackControlsBar and CentralPanel keep 100% width and never crush.
+                assert!(
+                    harn.app.sidebar_state().is_overlay_active,
+                    "Sidebar should activate overlay drawer mode at {}x{} @ {}x",
+                    w, h, dpi
+                );
+                assert!(
+                    controls_rect.width() >= w - 2.0,
+                    "Controls bar ({:?}) should keep full width {} in overlay mode at {}x{} @ {}x",
+                    controls_rect,
+                    w,
+                    w,
+                    h,
+                    dpi
+                );
+            }
 
             // Top menu bar must not wrap vertically or spill outside screen width.
             if let Some(top_bar_rect) = frame_out.top_bar_rect {
@@ -397,16 +434,8 @@ fn test_multi_resolution_and_dpi_layout_panel_docking_and_truncation() {
                 );
             }
 
-            // Video viewport rect (if present) must not overlap sidebar or controls bar.
+            // Video viewport rect (if present) must not overlap controls bar.
             if let Some(vrect) = harn.app.viewport().last_video_rect() {
-                assert!(
-                    vrect.right() <= sidebar_rect.left() + 1.0,
-                    "Video rect ({:?}) overlapped sidebar ({:?}) at {}x{}",
-                    vrect,
-                    sidebar_rect,
-                    w,
-                    h
-                );
                 assert!(
                     vrect.bottom() <= controls_rect.top() + 1.0,
                     "Video rect ({:?}) overlapped controls bar ({:?}) at {}x{}",

@@ -15,6 +15,12 @@ use crate::command::PlayerCommand;
 use crate::overlay::{evaluate_sync_health, SyncBadgeColor};
 use crate::snapshot::PlayerUiSnapshot;
 
+/// Minimum window width (in logical pixels) required to dock the watch-party sidebar as a side panel.
+///
+/// Below this width, the expanded sidebar automatically renders as a right-anchored overlay drawer
+/// so the video viewport and playback controls bar keep 100% width and never crush.
+pub const SIDEBAR_DOCK_MIN_WINDOW_W: f32 = 720.0;
+
 /// Room member in active watch-party session with media & readiness metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomMember {
@@ -275,10 +281,17 @@ pub struct SidebarState {
     pub suppress_floating_handle: bool,
     /// Verified client-side watch-party connection state (WP3).
     pub party_connection_state: Option<crate::event::PartyConnectionState>,
+    /// True when the expanded sidebar is currently rendering in right-anchored overlay drawer mode (`window_w < 720px`).
+    pub is_overlay_active: bool,
+    /// Count of unread incoming chat messages received while the sidebar was collapsed.
+    pub unread_count: usize,
+    /// Measured available height (logical px) allocated to the chat `ScrollArea` on the last rendered frame.
+    pub last_chat_scroll_height: f32,
 }
 
 impl Default for SidebarState {
     fn default() -> Self {
+        let default_user = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
         Self {
             is_expanded: false,
             panel_width: 300.0,
@@ -286,13 +299,9 @@ impl Default for SidebarState {
             autoscroll: true,
             active_poll: None,
             dispatcher: SlashCommandDispatcher::new(),
-            members: vec![RoomMember::new(
-                std::env::var("USER").unwrap_or_else(|_| "You".to_string()),
-                true,
-                true,
-                0.0,
-            )],
-            local_username: std::env::var("USER").unwrap_or_else(|_| "You".to_string()),
+            // Solo startup MUST NOT mark the local user as hosting a room; Host/Join actions stay visible.
+            members: vec![RoomMember::new(default_user.clone(), true, false, 0.0)],
+            local_username: default_user,
             request_open_host_dialog: false,
             request_open_connect_dialog: false,
             local_ready: false,
@@ -305,6 +314,9 @@ impl Default for SidebarState {
             pending_seek_ms: None,
             suppress_floating_handle: false,
             party_connection_state: None,
+            is_overlay_active: false,
+            unread_count: 0,
+            last_chat_scroll_height: 0.0,
         }
     }
 }
@@ -315,12 +327,29 @@ impl SidebarState {
         Self::default()
     }
 
-    /// Toggles sidebar expanded state.
+    /// Toggles sidebar expanded state, clearing the unread badge when expanding.
     pub fn toggle(&mut self) {
         self.is_expanded = !self.is_expanded;
+        if self.is_expanded {
+            self.unread_count = 0;
+        }
     }
 
-    /// Renders the sidebar panel or collapsed toggle handle into the parent UI.
+    /// Returns `true` when the local user is currently hosting, connected to a room, or actively connecting/reconnecting.
+    pub fn is_in_room_or_connecting(&self) -> bool {
+        let is_host = self.members.iter().any(|m| m.is_local && m.is_host);
+        let conn_active = matches!(
+            self.party_connection_state,
+            Some(
+                crate::event::PartyConnectionState::Connecting
+                    | crate::event::PartyConnectionState::Connected
+                    | crate::event::PartyConnectionState::Reconnecting { .. }
+            )
+        );
+        self.members.len() > 1 || is_host || conn_active
+    }
+
+    /// Renders the sidebar panel (docked `>= 720px`, right overlay drawer `< 720px`) or collapsed toggle handle.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -329,6 +358,7 @@ impl SidebarState {
         command_tx: &Sender<PlayerCommand>,
     ) {
         if !self.is_expanded {
+            self.is_overlay_active = false;
             if !self.suppress_floating_handle {
                 let ctx = ui.ctx().clone();
                 self.render_collapsed_handle(&ctx);
@@ -336,18 +366,57 @@ impl SidebarState {
             return;
         }
 
-        let content_w = ui.ctx().content_rect().width().max(1.0);
-        let max_w = (content_w * 0.42).clamp(220.0, 420.0);
-        let min_w = 220.0_f32.min(max_w);
-        let default_w = self.panel_width.clamp(min_w, max_w);
+        self.unread_count = 0;
 
-        egui::Panel::right("watch_party_sidebar")
-            .resizable(true)
-            .default_size(default_w)
-            .size_range(min_w..=max_w)
-            .show(ui, |ui| {
-                self.show_content(ui, snapshot, chat_records, command_tx);
-            });
+        let content_rect = ui.ctx().content_rect();
+        let window_w = content_rect.width().max(1.0);
+
+        if window_w >= SIDEBAR_DOCK_MIN_WINDOW_W {
+            self.is_overlay_active = false;
+            let max_w = (window_w * 0.38).clamp(240.0, 420.0);
+            let min_w = 240.0_f32.min(max_w);
+            let default_w = self.panel_width.clamp(min_w, max_w);
+
+            egui::Panel::right("watch_party_sidebar")
+                .resizable(true)
+                .default_size(default_w)
+                .size_range(min_w..=max_w)
+                .show(ui, |ui| {
+                    self.show_content(ui, snapshot, chat_records, command_tx);
+                });
+        } else {
+            // Narrow window (< 720px): render as a right-anchored overlay drawer so CentralPanel
+            // and PlaybackControlsBar keep 100% width and never crush.
+            self.is_overlay_active = true;
+            let avail = ui.available_rect_before_wrap();
+            let drawer_w = (window_w - 16.0)
+                .clamp(180.0, 300.0)
+                .min(avail.width().max(64.0));
+            let drawer_h = avail.height().max(64.0);
+            let drawer_min = egui::pos2((avail.right() - drawer_w).max(avail.left()), avail.top());
+            let drawer_rect = egui::Rect::from_min_size(drawer_min, Vec2::new(drawer_w, drawer_h))
+                .intersect(content_rect);
+
+            let ctx = ui.ctx().clone();
+            egui::Area::new(egui::Id::unique("watch_party_sidebar_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(drawer_rect.min)
+                .constrain_to(content_rect)
+                .show(&ctx, |ui| {
+                    let frame = egui::Frame::side_top_panel(ui.style())
+                        .fill(ui.style().visuals.panel_fill)
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(51, 65, 85)))
+                        .inner_margin(egui::Margin::symmetric(8, 4));
+                    frame.show(ui, |ui| {
+                        let inner_w = (drawer_rect.width() - 16.0).max(48.0);
+                        let inner_h = (drawer_rect.height() - 8.0).max(48.0);
+                        ui.set_min_size(Vec2::new(inner_w, inner_h));
+                        ui.set_max_size(Vec2::new(inner_w, inner_h));
+                        ui.shrink_clip_rect(drawer_rect);
+                        self.show_content(ui, snapshot, chat_records, command_tx);
+                    });
+                });
+        }
     }
 
     /// Renders the inner content of the watch-party sidebar panel.
@@ -358,6 +427,10 @@ impl SidebarState {
         chat_records: &[ChatRecord],
         command_tx: &Sender<PlayerCommand>,
     ) {
+        let sidebar_total_h = ui.available_height().max(0.0);
+        let compact_height = sidebar_total_h < 420.0;
+        let ultra_short = sidebar_total_h < 300.0;
+
         // --- 0. DOCK CHAT INPUT & QUICK REACTION FOOTER FIRST AT BOTTOM ---
         let ctx = ui.ctx().clone();
         let footer_frame = egui::Frame::new()
@@ -365,123 +438,191 @@ impl SidebarState {
             .inner_margin(egui::Margin {
                 left: 0,
                 right: 0,
-                top: 6,
+                top: if ultra_short { 3 } else { 6 },
                 bottom: 2,
             });
         egui::Panel::bottom("watch_party_sidebar_footer")
             .show_separator_line(true)
             .frame(footer_frame)
             .show(ui, |ui| {
-                self.render_input_bar(ui, &ctx, snapshot, command_tx);
+                self.render_input_bar(ui, &ctx, snapshot, command_tx, !ultra_short);
             });
 
         // Prevent upper/chat widgets from ever painting over the docked footer on extreme heights.
         let body_bounds = ui.available_rect_before_wrap();
         ui.shrink_clip_rect(body_bounds);
 
-        ui.add_space(4.0);
+        ui.add_space(if ultra_short { 2.0 } else { 4.0 });
 
-        // --- 1. HEADER & COLLAPSE BUTTON ---
+        // --- 1. HEADER & COLLAPSE BUTTON (collapse button right-aligned first so it NEVER clips) ---
         ui.horizontal(|ui| {
-            ui.heading("Watch Party");
-            if let Some(ref conn_state) = self.party_connection_state {
-                let (label, color) = match conn_state {
-                    crate::event::PartyConnectionState::Connecting => {
-                        ("Connecting...".to_string(), Color32::from_rgb(250, 204, 21))
-                    }
-                    crate::event::PartyConnectionState::Connected => {
-                        ("Connected".to_string(), Color32::from_rgb(74, 222, 128))
-                    }
-                    crate::event::PartyConnectionState::Reconnecting { attempt } => (
-                        format!("Reconnecting... (attempt {})", attempt),
-                        Color32::from_rgb(251, 146, 60),
-                    ),
-                    crate::event::PartyConnectionState::Failed { reason } => (
-                        format!("Failed: {}", reason),
-                        Color32::from_rgb(248, 113, 113),
-                    ),
-                    crate::event::PartyConnectionState::Closed => {
-                        ("Disconnected".to_string(), Color32::from_rgb(148, 163, 184))
-                    }
-                };
-                ui.label(egui::RichText::new(label).small().strong().color(color));
-            }
-            ui.label(format!("({})", self.members.len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("▶").on_hover_text("Collapse sidebar (Tab)").clicked() {
+                if ui
+                    .button("▶")
+                    .on_hover_text("Collapse sidebar (Tab)")
+                    .clicked()
+                {
                     self.is_expanded = false;
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let heading_size = if ultra_short { 14.0 } else { 18.0 };
+                    ui.label(
+                        egui::RichText::new(format!("Watch Party ({})", self.members.len()))
+                            .size(heading_size)
+                            .strong(),
+                    );
+                });
             });
         });
 
-        // --- 1b. QUICK HOST / JOIN ROOM ACTION BAR ---
-        let is_host = self.members.iter().any(|m| m.is_local && m.is_host);
-        let is_in_room = self.members.len() > 1 || is_host;
-
-        if !is_in_room {
-            ui.add_space(4.0);
+        // Connection status badge placed on its own wrapped sub-row so long strings never push "▶" off-screen.
+        if let Some(ref conn_state) = self.party_connection_state {
+            let (label, color) = match conn_state {
+                crate::event::PartyConnectionState::Connecting => {
+                    ("🟡 Connecting...".to_string(), Color32::from_rgb(250, 204, 21))
+                }
+                crate::event::PartyConnectionState::Connected => {
+                    ("🟢 Connected".to_string(), Color32::from_rgb(74, 222, 128))
+                }
+                crate::event::PartyConnectionState::Reconnecting { attempt } => (
+                    format!("🟠 Reconnecting... (attempt {})", attempt),
+                    Color32::from_rgb(251, 146, 60),
+                ),
+                crate::event::PartyConnectionState::Failed { reason } => (
+                    format!("🔴 Failed: {}", reason),
+                    Color32::from_rgb(248, 113, 113),
+                ),
+                crate::event::PartyConnectionState::Closed => {
+                    ("⚪ Disconnected".to_string(), Color32::from_rgb(148, 163, 184))
+                }
+            };
             ui.horizontal_wrapped(|ui| {
-                if ui.button(egui::RichText::new("🌐 Host Room").strong().color(Color32::from_rgb(74, 222, 128)))
-                    .on_hover_text("Host a synchronized watch party room on this computer")
-                    .clicked()
-                {
-                    self.request_open_host_dialog = true;
-                }
-
-                if ui.button(egui::RichText::new("🔗 Join Room").strong().color(Color32::from_rgb(96, 165, 250)))
-                    .on_hover_text("Connect to a friend's watch party room via IP address")
-                    .clicked()
-                {
-                    self.request_open_connect_dialog = true;
-                }
-            });
-
-            ui.add_space(2.0);
-            ui.group(|ui| {
-                ui.label(
-                    egui::RichText::new("Synchronize playback across WAN links with < 10ms alignment using RFC 5905 NTP & PI PLL speed steering.")
-                        .small()
-                        .color(Color32::from_rgb(148, 163, 184)),
-                );
-            });
-        } else {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if is_host {
-                    ui.label(egui::RichText::new("★ HOSTING ROOM").strong().color(Color32::from_rgb(250, 204, 21)));
-                } else {
-                    ui.label(egui::RichText::new("● CONNECTED").strong().color(Color32::from_rgb(34, 197, 94)));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Disconnect").on_hover_text("Leave the watch party room").clicked() {
-                        let _ = command_tx.send(PlayerCommand::DisconnectParty);
-                        self.members = vec![RoomMember::new(
-                            self.local_username.clone(),
-                            true,
-                            false,
-                            0.0,
-                        )];
-                    }
-                });
+                ui.label(egui::RichText::new(label).small().strong().color(color));
             });
         }
 
-        ui.separator();
+        // --- 1b..4. BOUNDED UPPER CHROME SECTION ---
+        // Cap upper non-chat chrome height to <= 45% of remaining height AND always reserve
+        // enough space for Smart Chat header (+ optional search bar/count) + >= 100px Chat ScrollArea
+        // even at 1280x300 / 480x270.
+        let after_header_h = ui.available_height().max(0.0);
+        let search_extra_h = if self.show_search {
+            if self.search_query.trim().is_empty() {
+                34.0
+            } else {
+                56.0
+            }
+        } else {
+            0.0
+        };
+        let min_chat_section_h = 140.0 + search_extra_h;
+        let upper_max_h = (after_header_h * 0.45)
+            .min((after_header_h - min_chat_section_h).max(0.0));
 
-        // --- 2. SYNC HEALTH & DIAGNOSTICS HUD ---
-        self.render_sync_health_hud(ui, snapshot);
+        if upper_max_h >= 24.0 {
+            ScrollArea::vertical()
+                .id_salt("watch_party_upper_chrome_scroll")
+                .max_height(upper_max_h)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let is_host = self.members.iter().any(|m| m.is_local && m.is_host);
+                    let is_in_room = self.members.len() > 1 || is_host;
 
-        ui.separator();
+                    if !is_in_room {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(
+                                    egui::RichText::new("🌐 Host Room")
+                                        .strong()
+                                        .color(Color32::from_rgb(74, 222, 128)),
+                                )
+                                .on_hover_text(
+                                    "Host a synchronized watch party room on this computer",
+                                )
+                                .clicked()
+                            {
+                                self.request_open_host_dialog = true;
+                            }
 
-        // --- 3. ROOM MEMBERS LIST ---
-        self.render_members_list(ui, command_tx);
+                            if ui
+                                .button(
+                                    egui::RichText::new("🔗 Join Room")
+                                        .strong()
+                                        .color(Color32::from_rgb(96, 165, 250)),
+                                )
+                                .on_hover_text(
+                                    "Connect to a friend's watch party room via IP address",
+                                )
+                                .clicked()
+                            {
+                                self.request_open_connect_dialog = true;
+                            }
+                        });
 
-        ui.separator();
+                        // Collapse explanatory blurb on short windows (< 420px) to protect chat scroll height
+                        if !compact_height {
+                            ui.add_space(2.0);
+                            ui.group(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Synchronize playback across WAN links with < 10ms alignment using RFC 5905 NTP & PI PLL speed steering.")
+                                        .small()
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+                        }
+                    } else {
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if is_host {
+                                ui.label(
+                                    egui::RichText::new("★ HOSTING ROOM")
+                                        .strong()
+                                        .color(Color32::from_rgb(250, 204, 21)),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("● CONNECTED")
+                                        .strong()
+                                        .color(Color32::from_rgb(34, 197, 94)),
+                                );
+                            }
 
-        // --- 4. ACTIVE POLL CARD (IF RUNNING) ---
-        if let Some(poll) = self.active_poll.clone() {
-            self.render_poll_card(ui, &poll);
+                            if ui
+                                .button("Disconnect")
+                                .on_hover_text("Leave the watch party room")
+                                .clicked()
+                            {
+                                let _ = command_tx.send(PlayerCommand::DisconnectParty);
+                                self.party_connection_state = None;
+                                self.members = vec![RoomMember::new(
+                                    self.local_username.clone(),
+                                    true,
+                                    false,
+                                    0.0,
+                                )];
+                            }
+                        });
+                    }
+
+                    ui.separator();
+
+                    // --- 2. SYNC HEALTH & DIAGNOSTICS HUD ---
+                    self.render_sync_health_hud(ui, snapshot);
+
+                    ui.separator();
+
+                    // --- 3. ROOM MEMBERS LIST ---
+                    self.render_members_list(ui, command_tx);
+
+                    // --- 4. ACTIVE POLL CARD (IF RUNNING) ---
+                    if let Some(poll) = self.active_poll.clone() {
+                        ui.separator();
+                        self.render_poll_card(ui, &poll);
+                    }
+                });
+
             ui.separator();
         }
 
@@ -525,8 +666,8 @@ impl SidebarState {
                     }
                     ui.add(
                         TextEdit::singleline(&mut self.search_query)
-                            .hint_text("Search messages (FTS, hashtags, CJK)...")
-                            .desired_width(ui.available_width()),
+                            .hint_text("Filter chat messages...")
+                            .desired_width(ui.available_width().max(40.0)),
                     );
                 });
             });
@@ -535,7 +676,22 @@ impl SidebarState {
 
         let query_trimmed = self.search_query.trim();
         let display_records: Vec<&ChatRecord> = if self.show_search && !query_trimmed.is_empty() {
-            self.chat_index.search(query_trimmed)
+            let fts_hits = self.chat_index.search(query_trimmed);
+            if !fts_hits.is_empty() {
+                fts_hits
+            } else {
+                // Immediate prefix/substring fallback while typing partial tokens
+                let needle = query_trimmed.to_lowercase();
+                chat_records
+                    .iter()
+                    .filter(|r| {
+                        r.sender_name.to_lowercase().contains(&needle)
+                            || String::from_utf8_lossy(&r.payload)
+                                .to_lowercase()
+                                .contains(&needle)
+                    })
+                    .collect()
+            }
         } else {
             chat_records.iter().collect()
         };
@@ -550,6 +706,7 @@ impl SidebarState {
 
         let mut clicked_seek_ms: Option<u64> = None;
         let remaining_height = ui.available_height().max(0.0);
+        self.last_chat_scroll_height = remaining_height;
         ScrollArea::vertical()
             .id_salt("watch_party_chat_scroll")
             .max_height(remaining_height)
@@ -559,7 +716,7 @@ impl SidebarState {
             .show(ui, |ui| {
                 if display_records.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
                         if self.show_search && !query_trimmed.is_empty() {
                             ui.label(
                                 egui::RichText::new("No matching messages found.")
@@ -586,39 +743,129 @@ impl SidebarState {
         }
     }
 
-    /// Renders a sleek floating collapsed toggle button docked on the right window edge.
+    /// Renders a sleek floating collapsed toggle button docked on the right window edge
+    /// with hover tooltip, unread chat badge, and watch-party status dot.
     pub fn render_collapsed_handle(&mut self, ctx: &Context) {
         if self.suppress_floating_handle {
             return;
         }
 
+        let status_dot_color = match &self.party_connection_state {
+            Some(crate::event::PartyConnectionState::Connecting)
+            | Some(crate::event::PartyConnectionState::Reconnecting { .. }) => {
+                Some(Color32::from_rgb(250, 204, 21))
+            }
+            Some(crate::event::PartyConnectionState::Connected) => {
+                Some(Color32::from_rgb(34, 197, 94))
+            }
+            Some(crate::event::PartyConnectionState::Failed { .. }) => {
+                Some(Color32::from_rgb(239, 68, 68))
+            }
+            _ => {
+                let is_host = self.members.iter().any(|m| m.is_local && m.is_host);
+                if self.members.len() > 1 || is_host {
+                    Some(Color32::from_rgb(34, 197, 94))
+                } else {
+                    None
+                }
+            }
+        };
+
+        let tooltip = if self.unread_count > 0 {
+            format!(
+                "Expand Watch-Party Sidebar & Chat (Tab) — {} unread",
+                self.unread_count
+            )
+        } else if self.is_in_room_or_connecting() {
+            format!(
+                "Expand Watch-Party Sidebar (Tab) — {} in room",
+                self.members.len()
+            )
+        } else {
+            "Expand Watch-Party Sidebar & Chat (Tab)".to_string()
+        };
+
         egui::Area::new(egui::Id::unique("sidebar_collapsed_floating_handle"))
             .anchor(Align2::RIGHT_CENTER, [-4.0, 0.0])
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                let button_size = Vec2::new(30.0, 84.0);
+                let button_size = Vec2::new(32.0, 88.0);
                 let (rect, response) = ui.allocate_exact_size(button_size, egui::Sense::click());
                 let is_hovered = response.hovered();
-                let bg_color = if is_hovered {
+                let is_pressed = response.is_pointer_button_down_on();
+                if is_hovered {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let bg_color = if is_pressed {
+                    Color32::from_rgb(30, 41, 59)
+                } else if is_hovered {
                     Color32::from_rgb(50, 50, 65)
                 } else {
-                    Color32::from_rgba_premultiplied(25, 25, 35, 190)
+                    Color32::from_rgba_premultiplied(25, 25, 35, 195)
                 };
 
                 let painter = ui.painter();
                 painter.rect_filled(rect, CornerRadius::same(6), bg_color);
-                painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgb(70, 70, 90)), StrokeKind::Inside);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.0,
+                        if is_hovered {
+                            Color32::from_rgb(56, 189, 248)
+                        } else {
+                            Color32::from_rgb(70, 70, 90)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
 
                 painter.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     "◀\n👥",
                     FontId::proportional(13.0),
-                    if is_hovered { Color32::WHITE } else { Color32::from_rgb(180, 180, 200) },
+                    if is_hovered {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(180, 180, 200)
+                    },
                 );
 
-                if response.clicked() {
+                // Watch-party status dot (bottom-center of handle)
+                if let Some(dot_color) = status_dot_color {
+                    let dot_center = egui::pos2(rect.center().x, rect.bottom() - 10.0);
+                    painter.circle_filled(dot_center, 4.0, dot_color);
+                }
+
+                // Unread count badge pill (top-center of handle)
+                if self.unread_count > 0 {
+                    let badge_text = if self.unread_count > 9 {
+                        "9+".to_string()
+                    } else {
+                        self.unread_count.to_string()
+                    };
+                    let badge_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.top() + 10.0),
+                        Vec2::new(22.0, 15.0),
+                    );
+                    painter.rect_filled(
+                        badge_rect,
+                        CornerRadius::same(7),
+                        Color32::from_rgb(14, 165, 233),
+                    );
+                    painter.text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        badge_text,
+                        FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                }
+
+                if response.on_hover_text(tooltip).clicked() {
                     self.is_expanded = true;
+                    self.unread_count = 0;
                 }
             });
     }
@@ -864,6 +1111,22 @@ impl SidebarState {
                     )
                     .frame(false),
                 );
+                if btn.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let r = btn.rect;
+                    ui.painter().rect_filled(
+                        r.expand(1.5),
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(r.left() + 1.0, r.bottom() - 1.0),
+                            egui::pos2(r.right() - 1.0, r.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgb(125, 211, 252)),
+                    );
+                }
 
                 if btn.on_hover_text("Click to seek to this timestamp").clicked() {
                     let _ = command_tx.send(PlayerCommand::Seek(record.media_timestamp_ms));
@@ -919,32 +1182,39 @@ impl SidebarState {
         ctx: &Context,
         snapshot: &PlayerUiSnapshot,
         command_tx: &Sender<PlayerCommand>,
+        show_reactions: bool,
     ) {
-        // Quick reaction bar (wrapped with compact spacing so it never overflows narrow sidebars)
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.horizontal_wrapped(|ui| {
-                for &(emoji, name) in crate::gui::reactions::REACTION_PRESETS {
-                    if ui
-                        .small_button(emoji)
-                        .on_hover_text(format!("React: {} (Hotkey 1-6)", name))
-                        .clicked()
-                    {
-                        let _ = command_tx.send(PlayerCommand::SendReaction(emoji.to_string()));
+        if show_reactions {
+            // Quick reaction bar (wrapped with compact spacing so it never overflows narrow sidebars)
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.horizontal_wrapped(|ui| {
+                    for &(emoji, name) in crate::gui::reactions::REACTION_PRESETS {
+                        if ui
+                            .small_button(emoji)
+                            .on_hover_text(format!("React: {} (Hotkey 1-6)", name))
+                            .clicked()
+                        {
+                            let _ = command_tx.send(PlayerCommand::SendReaction(emoji.to_string()));
+                        }
                     }
-                }
+                });
             });
-        });
-        ui.add_space(2.0);
+            ui.add_space(2.0);
+        }
 
         // DPI-safe right-to-left layout: allocate Send button first, then TextEdit fills remaining width.
+        let can_send = !self.input_text.trim().is_empty();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let send_clicked = ui.button("Send").clicked();
+            let send_resp = ui
+                .add_enabled(can_send, egui::Button::new("Send"))
+                .on_disabled_hover_text("Type a message or /command to send");
+            let send_clicked = send_resp.clicked();
             let input_response = ui.add(
                 TextEdit::singleline(&mut self.input_text)
                     .hint_text("Type chat or /command...")
                     .font(egui::TextStyle::Body)
-                    .desired_width(ui.available_width()),
+                    .desired_width(ui.available_width().max(40.0)),
             );
 
             let enter_pressed =
@@ -1378,10 +1648,24 @@ mod tests {
     }
 
     #[test]
+    fn test_sidebar_default_solo_not_host() {
+        let state = SidebarState::default();
+        assert_eq!(state.members.len(), 1);
+        assert!(state.members[0].is_local);
+        assert!(
+            !state.members[0].is_host,
+            "Solo startup must NOT mark local user as hosting a room"
+        );
+        assert!(!state.is_in_room_or_connecting());
+    }
+
+    #[test]
     fn test_sidebar_responsive_layout_no_overflow_headless() {
         let sizes = [
             egui::vec2(640.0, 360.0),
-            egui::vec2(480.0, 320.0),
+            egui::vec2(480.0, 270.0),
+            egui::vec2(360.0, 240.0),
+            egui::vec2(1280.0, 300.0),
             egui::vec2(1280.0, 720.0),
         ];
         let dpis = [1.0_f32, 2.0_f32];
@@ -1413,29 +1697,59 @@ mod tests {
                     });
                     output.textures_delta.clear();
 
-                    let sidebar_panel_rect = egui::Rect::from_min_max(
-                        egui::pos2(remaining_rect.right(), window_rect.top()),
-                        window_rect.max,
-                    );
+                    if size.x >= SIDEBAR_DOCK_MIN_WINDOW_W {
+                        assert!(
+                            !state.is_overlay_active,
+                            "sidebar must dock when window_w={} >= {}",
+                            size.x,
+                            SIDEBAR_DOCK_MIN_WINDOW_W
+                        );
+                        let sidebar_panel_rect = egui::Rect::from_min_max(
+                            egui::pos2(remaining_rect.right(), window_rect.top()),
+                            window_rect.max,
+                        );
+                        assert!(
+                            remaining_rect.width() >= 200.0,
+                            "central viewport crushed ({}px) at {:?} dpi={}",
+                            remaining_rect.width(),
+                            size,
+                            dpi
+                        );
+                        let expected_max_w = (size.x * 0.38).clamp(240.0, 420.0);
+                        assert!(
+                            sidebar_panel_rect.width() <= expected_max_w + 1.0,
+                            "sidebar width {} exceeded expected max {} at {:?}",
+                            sidebar_panel_rect.width(),
+                            expected_max_w,
+                            size
+                        );
+                    } else {
+                        assert!(
+                            state.is_overlay_active,
+                            "sidebar must activate overlay drawer mode when window_w={} < {}",
+                            size.x,
+                            SIDEBAR_DOCK_MIN_WINDOW_W
+                        );
+                        // In overlay mode, CentralPanel keeps 100% of window width!
+                        assert!(
+                            (remaining_rect.width() - size.x).abs() <= 1.0,
+                            "overlay sidebar must not shrink CentralPanel (got {}, expected {}) at {:?}",
+                            remaining_rect.width(),
+                            size.x,
+                            size
+                        );
+                    }
 
-                    // Ensure central viewport is never crushed on narrow windows
-                    assert!(
-                        remaining_rect.width() >= 200.0,
-                        "central viewport crushed ({}px) at {:?} dpi={}",
-                        remaining_rect.width(),
-                        size,
-                        dpi
-                    );
-
-                    // Ensure sidebar width respects responsive clamping [220, 420] and <= 42% (when > 220/0.42)
-                    let expected_max_w = (size.x * 0.42).clamp(220.0, 420.0);
-                    assert!(
-                        sidebar_panel_rect.width() <= expected_max_w + 1.0,
-                        "sidebar width {} exceeded expected max {} at {:?}",
-                        sidebar_panel_rect.width(),
-                        expected_max_w,
-                        size
-                    );
+                    // Guaranteed chat scroll height >= 100px at 1280x300 and 480x270 (and taller)
+                    if size.y >= 270.0 {
+                        assert!(
+                            state.last_chat_scroll_height >= 98.0,
+                            "chat scroll height {} fell below 100px floor at {:?} dpi={}",
+                            state.last_chat_scroll_height,
+                            size,
+                            dpi
+                        );
+                    }
 
                     // Ensure every painted clip_rect stays strictly within the window rect
                     for clipped in &output.shapes {
