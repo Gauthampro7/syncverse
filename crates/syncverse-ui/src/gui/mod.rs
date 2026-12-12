@@ -17,6 +17,7 @@ pub mod reactions;
 pub mod recent_files;
 pub mod sidebar;
 pub mod subtitle_overlay;
+pub mod theme;
 pub mod updater;
 pub mod video_effects;
 pub mod viewport;
@@ -56,6 +57,11 @@ pub use sidebar::{
 pub use subtitle_overlay::{
     compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
     ActiveSubtitleTrack, SubtitleCue, SubtitleOverlay, SubtitleOverlayConfig, SubtitleTrack,
+};
+pub use theme::{
+    apply_syncverse_theme, control_button, control_button_styled, ControlAccent,
+    ControlButtonState, CopyFeedback, OptimisticToggle, COPY_FEEDBACK_DURATION,
+    OPTIMISTIC_GRACE_DURATION,
 };
 pub use updater::{
     check_for_updates, open_browser_url, spawn_update_check, UpdateError, UpdateInfo,

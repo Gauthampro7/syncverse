@@ -6,8 +6,12 @@ use crate::debouncer::SeekDebouncer;
 use crate::gui::ab_loop::AbRepeatState;
 use crate::gui::aspect_ratio::AspectRatioOverride;
 use crate::gui::dialogs::{AudioConfigDialog, SubtitleConfigDialog, VideoConfigDialog};
+use crate::gui::theme::{self, ControlAccent, ControlButtonState};
 use crate::overlay::format_timecode_hud;
-use crate::snapshot::PlayerUiSnapshot;
+use crate::snapshot::{
+    PlayerUiSnapshot, PLAYBACK_STATE_BUFFERING, PLAYBACK_STATE_PAUSED, PLAYBACK_STATE_PLAYING,
+    PLAYBACK_STATE_SEEKING,
+};
 
 /// Supported playback speeds in the speed selector.
 pub const SUPPORTED_SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -138,6 +142,26 @@ pub struct ControlsBarState {
     pub chapters: Vec<syncverse_demux::MediaChapter>,
     /// Active A-B repeat playback looping state.
     pub ab_repeat: AbRepeatState,
+    /// Whether the watch-party sidebar panel is currently expanded (lights up `💬`).
+    pub sidebar_open: bool,
+    /// Whether the playlist queue dialog is currently open (lights up `🎶`).
+    pub playlist_open: bool,
+    /// Whether the media info & codec stats dialog is currently open (lights up `ℹ️`).
+    pub media_info_open: bool,
+    /// Whether fullscreen presentation is active (lights up `⛶`, mirrors `is_fullscreen`).
+    pub fullscreen_active: bool,
+    /// Whether a subtitle track is currently active (lights up `CC` with status dot).
+    pub subtitles_active: bool,
+    /// Whether audio EQ, compressor, or sync delay is currently active (lights up `🎚` with status dot).
+    pub audio_fx_active: bool,
+    /// Whether a two-phase watch-party barrier unpause or play request is pending (shows Play spinner).
+    pub barrier_pending: bool,
+    /// Whether playback unpause is currently blocked by unready peers (shows amber Play tint).
+    pub gate_blocked: bool,
+    /// Normalized `[0.0, 1.0]` bookmark / chat timeline marker fractions rendered on the seekbar.
+    pub timeline_markers: Vec<f32>,
+    /// Number of tracks currently loaded in the playlist queue (controls Prev/Next enable state).
+    pub playlist_len: usize,
 }
 
 impl Default for ControlsBarState {
@@ -158,6 +182,16 @@ impl Default for ControlsBarState {
             video_dialog: VideoConfigDialog::default(),
             chapters: Vec::new(),
             ab_repeat: AbRepeatState::default(),
+            sidebar_open: false,
+            playlist_open: false,
+            media_info_open: false,
+            fullscreen_active: false,
+            subtitles_active: false,
+            audio_fx_active: false,
+            barrier_pending: false,
+            gate_blocked: false,
+            timeline_markers: Vec::new(),
+            playlist_len: 0,
         }
     }
 }
@@ -347,11 +381,11 @@ impl PlaybackControlsBar {
     ) -> Vec<ControlsBarAction> {
         let mut actions = Vec::new();
 
-        // 1. Container frame with sleek dark styling
+        // 1. Container frame with sleek dark styling (compact horizontal margin for narrow viewports)
         egui::Frame::new()
             .fill(style::BAR_BACKGROUND)
             .stroke(Stroke::new(1.0, style::BAR_BORDER))
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .inner_margin(egui::Margin::symmetric(6, 6))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     let snapshot_ms = snapshot.media_position_pts / 1_000_000;
@@ -381,13 +415,27 @@ impl PlaybackControlsBar {
         let mut actions = Vec::new();
 
         let duration_ms = snapshot.media_duration_pts / 1_000_000;
+        let has_seekable_media = duration_ms > 0;
+        let raw_playback = snapshot.playback_state & 0xFF;
+        let is_seeking_or_buffering =
+            raw_playback == PLAYBACK_STATE_SEEKING || raw_playback == PLAYBACK_STATE_BUFFERING;
 
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 16.0),
-            egui::Sense::click_and_drag(),
-        );
+        let sense = if has_seekable_media {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, mut response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width().max(0.0), 16.0), sense);
 
-        let is_active = response.hovered() || response.dragged();
+        if has_seekable_media {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        } else {
+            response = response.on_hover_text("Load a media file to seek");
+        }
+
+        let safe_width = rect.width().max(1.0);
+        let is_active = has_seekable_media && (response.hovered() || response.dragged());
         let track_height = if is_active { 8.0 } else { 4.0 };
         let y_center = rect.center().y;
 
@@ -399,18 +447,23 @@ impl PlaybackControlsBar {
 
         let painter = ui.painter();
 
-        // Background track line
+        // Background track line (dimmed slightly when no media is loaded)
+        let track_color = if has_seekable_media {
+            style::SEEKBAR_TRACK
+        } else {
+            Color32::from_rgba_unmultiplied(63, 63, 70, 110)
+        };
         painter.line_segment(
             [
                 egui::pos2(rect.min.x, y_center),
                 egui::pos2(rect.max.x, y_center),
             ],
-            Stroke::new(track_height, style::SEEKBAR_TRACK),
+            Stroke::new(track_height, track_color),
         );
 
         // Played progress line
         let played_x = rect.min.x + (progress_fraction as f32 * rect.width());
-        if played_x > rect.min.x {
+        if has_seekable_media && played_x > rect.min.x {
             painter.line_segment(
                 [
                     egui::pos2(rect.min.x, y_center),
@@ -420,8 +473,21 @@ impl PlaybackControlsBar {
             );
         }
 
-        // Chapter notch markers
+        // Chapter, bookmark/chat timeline markers, and A-B repeat ticks
         if duration_ms > 0 {
+            for &marker_frac in &state.timeline_markers {
+                if marker_frac.is_finite() && (0.0..=1.0).contains(&marker_frac) {
+                    let m_x = rect.min.x + (marker_frac * rect.width());
+                    painter.line_segment(
+                        [
+                            egui::pos2(m_x, y_center - (track_height * 0.9)),
+                            egui::pos2(m_x, y_center + (track_height * 0.9)),
+                        ],
+                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(125, 211, 252, 210)),
+                    );
+                }
+            }
+
             for chapter in &state.chapters {
                 if chapter.start_ms > 0 && chapter.start_ms < duration_ms {
                     let ch_fraction = (chapter.start_ms as f64 / duration_ms as f64).clamp(0.0, 1.0);
@@ -473,28 +539,42 @@ impl PlaybackControlsBar {
             }
         }
 
-        // Seekhead thumb rendering
-        if is_active {
-            painter.circle_filled(
-                egui::pos2(played_x, y_center),
-                8.0,
-                style::SEEKBAR_THUMB_GLOW,
-            );
-            painter.circle_filled(
-                egui::pos2(played_x, y_center),
-                5.5,
-                style::SEEKBAR_THUMB,
-            );
-        } else {
-            painter.circle_filled(
-                egui::pos2(played_x, y_center),
-                4.0,
-                style::SEEKBAR_THUMB,
-            );
+        // Seekhead thumb rendering (plus subtle pulse ring when seeking/buffering)
+        if has_seekable_media {
+            if is_seeking_or_buffering {
+                let pulse = (ui.input(|i| i.time) * 6.0).sin().abs() as f32;
+                let pulse_radius = 6.0 + pulse * 4.5;
+                let pulse_alpha = (180.0 * (1.0 - pulse * 0.6)) as u8;
+                painter.circle_stroke(
+                    egui::pos2(played_x, y_center),
+                    pulse_radius,
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(56, 189, 248, pulse_alpha)),
+                );
+                ui.ctx().request_repaint();
+            }
+
+            if is_active {
+                painter.circle_filled(
+                    egui::pos2(played_x, y_center),
+                    8.0,
+                    style::SEEKBAR_THUMB_GLOW,
+                );
+                painter.circle_filled(
+                    egui::pos2(played_x, y_center),
+                    5.5,
+                    style::SEEKBAR_THUMB,
+                );
+            } else {
+                painter.circle_filled(
+                    egui::pos2(played_x, y_center),
+                    4.0,
+                    style::SEEKBAR_THUMB,
+                );
+            }
         }
 
         // Hover tooltip preview (HH:MM:SS with Chapter title) & mouse wheel seek
-        if response.hovered() && duration_ms > 0 {
+        if response.hovered() && has_seekable_media {
             // Mouse wheel scroll to seek (±5s) - ignored if actively dragging to prevent conflicts
             let is_dragging = response.dragged() || state.drag_pts_ms.is_some();
             if !is_dragging {
@@ -509,7 +589,7 @@ impl PlaybackControlsBar {
             }
 
             if let Some(mouse_pos) = response.hover_pos() {
-                let rel_x = ((mouse_pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let rel_x = ((mouse_pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
                 let hover_pts = (rel_x as f64 * duration_ms as f64).round() as u64;
                 state.hover_pts_ms = Some(hover_pts);
 
@@ -574,10 +654,10 @@ impl PlaybackControlsBar {
         }
 
         // Drag scrubbing (10 Hz debounced)
-        if response.dragged() && duration_ms > 0 {
+        if response.dragged() && has_seekable_media {
             state.on_user_activity(now);
             if let Some(mouse_pos) = response.interact_pointer_pos() {
-                let rel_x = ((mouse_pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let rel_x = ((mouse_pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
                 let target_pts = (rel_x as f64 * duration_ms as f64).round() as u64;
                 state.drag_pts_ms = Some(target_pts);
 
@@ -588,18 +668,18 @@ impl PlaybackControlsBar {
         }
 
         // Drag release (Authoritative final seek)
-        if response.drag_stopped() && duration_ms > 0 {
+        if response.drag_stopped() && has_seekable_media {
             state.on_user_activity(now);
             if let Some(drag_pts) = state.drag_pts_ms.take() {
                 let final_pts = state.debouncer.on_release_instant(drag_pts, now);
                 state.pending_seek_ms = Some((final_pts, now));
                 actions.push(ControlsBarAction::Seek(final_pts));
             }
-        } else if response.clicked() && duration_ms > 0 {
+        } else if response.clicked() && has_seekable_media {
             // Click-to-seek (guarded by else-if so it does not trigger on drag release)
             state.on_user_activity(now);
             if let Some(mouse_pos) = response.interact_pointer_pos() {
-                let rel_x = ((mouse_pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                let rel_x = ((mouse_pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
                 let target_pts = (rel_x as f64 * duration_ms as f64).round() as u64;
                 state.pending_seek_ms = Some((target_pts, now));
                 actions.push(ControlsBarAction::Seek(target_pts));
@@ -621,17 +701,34 @@ impl PlaybackControlsBar {
         }
     }
 
-    /// Renders a uniform dark icon button with fixed minimum size for predictable budgeting.
-    fn icon_button(ui: &mut Ui, label: RichText, active: bool, hover_text: &str) -> egui::Response {
-        let btn = egui::Button::new(label)
-            .min_size(Vec2::new(28.0, 28.0))
-            .fill(if active {
-                style::BUTTON_BG
-            } else {
-                Color32::TRANSPARENT
-            })
-            .corner_radius(6.0);
-        ui.add(btn).on_hover_text(hover_text)
+    /// Formats compact dual timecode (`MM:SS / MM:SS`, upgrading to `HH:MM:SS` when >= 1 hour).
+    fn format_compact_dual_timecode(current_ms: u64, duration_ms: u64) -> String {
+        format!(
+            "{} / {}",
+            Self::format_compact_timecode(current_ms),
+            Self::format_compact_timecode(duration_ms)
+        )
+    }
+
+    /// Renders a uniform tactile dark icon button via [`theme::control_button_styled`].
+    fn icon_button(
+        ui: &mut Ui,
+        label: RichText,
+        state: ControlButtonState,
+        accent: ControlAccent,
+        indicator_dot: bool,
+        hover_text: &str,
+    ) -> egui::Response {
+        theme::control_button_styled(
+            ui,
+            label,
+            Vec2::new(28.0, 28.0),
+            state,
+            accent,
+            false,
+            indicator_dot,
+            hover_text,
+        )
     }
 
     /// Renders the horizontal controls row: strictly partitioned left transport group and
@@ -668,89 +765,152 @@ impl PlaybackControlsBar {
         let row_height = 34.0;
         let (_row_id, row_rect) = ui.allocate_space(Vec2::new(bar_width, row_height));
 
-        // 1. Left transport group inside row_rect (clipped to row_rect so it never overflows right)
+        // Decode low byte playback state cleanly (0=Paused, 1=Playing, 2=Seeking, 3=Buffering)
+        let raw_playback = snapshot.playback_state & 0xFF;
+        let is_playing = raw_playback == PLAYBACK_STATE_PLAYING;
+        let is_seeking = raw_playback == PLAYBACK_STATE_SEEKING;
+        let is_buffering = raw_playback == PLAYBACK_STATE_BUFFERING;
+        let is_pending = state.barrier_pending || is_seeking || is_buffering;
+        let is_gate_blocked = state.gate_blocked || snapshot.is_gate_blocked();
+        let duration_ms = snapshot.media_duration_pts / 1_000_000;
+        let has_media = duration_ms > 0 || current_ms > 0 || raw_playback != PLAYBACK_STATE_PAUSED;
+
+        // Always reserve space for the `⋯` overflow button on the right before placing optional left controls.
+        let min_right_reserve = if bar_width >= 76.0 { 36.0 } else { 0.0 };
+        let left_max_right = (row_rect.right() - min_right_reserve).max(row_rect.left());
+        let left_rect = egui::Rect::from_min_max(
+            row_rect.min,
+            egui::pos2(left_max_right, row_rect.bottom()),
+        );
+
+        // 1. Left transport group inside left_rect (clipped so `⋯` is ALWAYS reserved first)
         let mut left_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(row_rect)
+                .max_rect(left_rect)
                 .layout(Layout::left_to_right(egui::Align::Center)),
         );
         left_ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
-        left_ui.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+        left_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
 
-        // Play / Pause Button (Bit 0: 1 = Playing, 0 = Paused/Stopped)
-        let is_playing = (snapshot.playback_state & 1) != 0;
-        let play_label = if is_playing { "⏸" } else { "▶" };
-        let play_btn = egui::Button::new(
+        // Play / Pause Button (tactile accent, pending spinner during barrier/seeking/buffering, amber when gate-blocked)
+        let (play_label, play_state, play_accent, play_tooltip) = if is_pending {
+            let tip = if state.barrier_pending {
+                "Syncing start with peers..."
+            } else if is_seeking {
+                "Seeking..."
+            } else {
+                "Buffering..."
+            };
+            ("", ControlButtonState::Pending, ControlAccent::Sky, tip)
+        } else if is_gate_blocked && !is_playing {
+            (
+                "▶",
+                ControlButtonState::Active,
+                ControlAccent::Amber,
+                "Waiting on unready peers (Space / Force Play)",
+            )
+        } else if is_playing {
+            (
+                "⏸",
+                ControlButtonState::Idle,
+                ControlAccent::Sky,
+                "Pause (Space)",
+            )
+        } else {
+            (
+                "▶",
+                ControlButtonState::Idle,
+                ControlAccent::PrimarySolid,
+                "Play (Space)",
+            )
+        };
+
+        if theme::control_button_styled(
+            &mut left_ui,
             RichText::new(play_label)
                 .size(16.0)
                 .color(style::TEXT_PRIMARY),
+            Vec2::new(36.0, 32.0),
+            play_state,
+            play_accent,
+            is_playing,
+            false,
+            play_tooltip,
         )
-        .min_size(Vec2::new(36.0, 32.0))
-        .fill(if is_playing {
-            style::BUTTON_BG
-        } else {
-            style::PLAY_ACCENT_BG
-        })
-        .corner_radius(6.0);
-
-        if left_ui
-            .add(play_btn)
-            .on_hover_text(if is_playing { "Pause (Space)" } else { "Play (Space)" })
-            .clicked()
+        .clicked()
         {
             actions.push(ControlsBarAction::TogglePause);
         }
 
-        // Stop Button
-        let stop_btn = egui::Button::new(
-            RichText::new("⏹")
-                .size(14.0)
-                .color(style::TEXT_PRIMARY),
-        )
-        .min_size(Vec2::new(32.0, 32.0))
-        .fill(style::BUTTON_BG)
-        .corner_radius(6.0);
-
-        if left_ui
-            .add(stop_btn)
-            .on_hover_text("Stop Playback (returns to 00:00:00)")
+        // Stop Button: hidden below 150px so `⋯` is always reserved first; disabled when no media loaded
+        if bar_width >= 150.0 {
+            let stop_state = if has_media {
+                ControlButtonState::Idle
+            } else {
+                ControlButtonState::Disabled("No media loaded")
+            };
+            if theme::control_button_styled(
+                &mut left_ui,
+                RichText::new("⏹")
+                    .size(14.0)
+                    .color(style::TEXT_PRIMARY),
+                Vec2::new(32.0, 32.0),
+                stop_state,
+                ControlAccent::Sky,
+                true,
+                false,
+                "Stop Playback (returns to 00:00:00)",
+            )
             .clicked()
-        {
-            actions.push(ControlsBarAction::Stop);
+            {
+                actions.push(ControlsBarAction::Stop);
+            }
         }
 
-        // Previous / Next Track buttons at >= 420px
-        if bar_width >= 420.0 {
-            let prev_trk_btn = egui::Button::new(
+        // Previous / Next Track buttons at >= 560px (monotonic progression eliminates the 420px jump)
+        let track_disabled_reason = if state.playlist_len == 0 {
+            Some("No tracks in playlist")
+        } else if state.playlist_len == 1 {
+            Some("Only one track in playlist")
+        } else {
+            None
+        };
+        if bar_width >= ULTRA_COMPACT_LAYOUT_THRESHOLD_PX {
+            let track_state = match track_disabled_reason {
+                Some(reason) => ControlButtonState::Disabled(reason),
+                None => ControlButtonState::Idle,
+            };
+
+            if theme::control_button_styled(
+                &mut left_ui,
                 RichText::new("⏮")
                     .size(13.0)
                     .color(style::TEXT_PRIMARY),
+                Vec2::new(26.0, 32.0),
+                track_state,
+                ControlAccent::Sky,
+                true,
+                false,
+                "Previous File / Track (P)",
             )
-            .min_size(Vec2::new(26.0, 32.0))
-            .fill(style::BUTTON_BG)
-            .corner_radius(6.0);
-
-            if left_ui
-                .add(prev_trk_btn)
-                .on_hover_text("Previous File / Track (P)")
-                .clicked()
+            .clicked()
             {
                 actions.push(ControlsBarAction::PreviousTrack);
             }
 
-            let next_trk_btn = egui::Button::new(
+            if theme::control_button_styled(
+                &mut left_ui,
                 RichText::new("⏭")
                     .size(13.0)
                     .color(style::TEXT_PRIMARY),
+                Vec2::new(26.0, 32.0),
+                track_state,
+                ControlAccent::Sky,
+                true,
+                false,
+                "Next File / Track (N)",
             )
-            .min_size(Vec2::new(26.0, 32.0))
-            .fill(style::BUTTON_BG)
-            .corner_radius(6.0);
-
-            if left_ui
-                .add(next_trk_btn)
-                .on_hover_text("Next File / Track (N)")
-                .clicked()
+            .clicked()
             {
                 actions.push(ControlsBarAction::NextTrack);
             }
@@ -759,58 +919,72 @@ impl PlaybackControlsBar {
         // Compact A-B Repeat pill on left at >= 700px (!is_compact)
         let ab_inline_on_left = !is_compact;
         if ab_inline_on_left {
-            let (ab_label, ab_color) = match state.ab_repeat {
+            let (ab_label, ab_color, ab_active) = match state.ab_repeat {
                 AbRepeatState::Disabled => (
                     if bar_width >= 820.0 { "🔁 A-B" } else { "🔁" },
                     style::TEXT_SECONDARY,
+                    false,
                 ),
-                AbRepeatState::PointASet(_) => ("A➔...", Color32::from_rgb(74, 222, 128)),
-                AbRepeatState::Active { .. } => ("A⇄B", Color32::from_rgb(168, 85, 247)),
+                AbRepeatState::PointASet(_) => ("A➔...", Color32::from_rgb(74, 222, 128), true),
+                AbRepeatState::Active { .. } => ("A⇄B", Color32::from_rgb(168, 85, 247), true),
             };
             let ab_min_w = if bar_width >= 820.0 { 44.0 } else { 30.0 };
-            let ab_btn = egui::Button::new(
+            let ab_state = if duration_ms == 0 {
+                ControlButtonState::Disabled("Load a media file to use A-B repeat")
+            } else if ab_active {
+                ControlButtonState::Active
+            } else {
+                ControlButtonState::Idle
+            };
+            let ab_tip = format!(
+                "{} (R / Shift+L — Left-click: cycle, Right-click: clear)",
+                state.ab_repeat.status_text()
+            );
+
+            let resp = theme::control_button_styled(
+                &mut left_ui,
                 RichText::new(ab_label)
                     .size(11.0)
                     .strong()
                     .color(ab_color),
-            )
-            .min_size(Vec2::new(ab_min_w, 32.0))
-            .fill(style::BUTTON_BG)
-            .corner_radius(6.0);
-
-            let resp = left_ui
-                .add(ab_btn)
-                .on_hover_text(format!(
-                    "{} (Left-click: cycle, Right-click: clear)",
-                    state.ab_repeat.status_text()
-                ));
+                Vec2::new(ab_min_w, 32.0),
+                ab_state,
+                ControlAccent::Sky,
+                true,
+                false,
+                &ab_tip,
+            );
             if resp.clicked() {
                 actions.push(ControlsBarAction::CycleAbRepeat);
-            } else if resp.secondary_clicked() {
+            } else if resp.secondary_clicked() && duration_ms > 0 {
                 actions.push(ControlsBarAction::ClearAbRepeat);
             }
         }
 
-        // Timecode HUD: compact MM:SS at < 420px, full HH:MM:SS / HH:MM:SS at >= 420px
-        let duration_ms = snapshot.media_duration_pts / 1_000_000;
-        let timecode_str = if bar_width < 420.0 {
-            Self::format_compact_timecode(current_ms)
-        } else {
-            format_timecode_hud(current_ms, duration_ms)
-        };
+        // Monotonic Timecode HUD: hidden < 115px, MM:SS < 360px, MM:SS / MM:SS < 560px, full HH:MM:SS >= 560px
+        if bar_width >= 115.0 {
+            let (timecode_str, tc_size) = if bar_width < 360.0 {
+                (Self::format_compact_timecode(current_ms), 12.0)
+            } else if bar_width < ULTRA_COMPACT_LAYOUT_THRESHOLD_PX {
+                (
+                    Self::format_compact_dual_timecode(current_ms, duration_ms),
+                    12.0,
+                )
+            } else {
+                (format_timecode_hud(current_ms, duration_ms), 13.0)
+            };
 
-        left_ui.add(
-            egui::Label::new(
+            left_ui.add(egui::Label::new(
                 RichText::new(timecode_str)
                     .monospace()
-                    .size(if bar_width < 420.0 { 12.0 } else { 13.0 })
+                    .size(tc_size)
                     .color(style::TEXT_PRIMARY),
-            ),
-        );
+            ));
+        }
 
         // 2. Measure exact left boundary and allocate strictly bounded right sub-UI
-        let left_end_x = left_ui.min_rect().right().min(row_rect.right());
-        let gap = 8.0;
+        let left_end_x = left_ui.min_rect().right().min(left_max_right);
+        let gap = if bar_width < 180.0 { 4.0 } else { 8.0 };
         let right_start_x = (left_end_x + gap).min(row_rect.right());
         let remaining_w = (row_rect.right() - right_start_x).max(0.0);
 
@@ -830,11 +1004,23 @@ impl PlaybackControlsBar {
         // 3. Width-budgeted progressive folding for right-side controls
         let plan = RightControlsPlan::compute(bar_width, remaining_w, spacing, is_compact);
 
+        let is_fullscreen_active = state.is_fullscreen || state.fullscreen_active;
         if plan.show_fullscreen {
-            let fs_label = if state.is_fullscreen { "🗗" } else { "⛶" };
+            let fs_label = if is_fullscreen_active { "🗗" } else { "⛶" };
+            let fs_state = if is_fullscreen_active {
+                ControlButtonState::Active
+            } else {
+                ControlButtonState::Idle
+            };
             if Self::icon_button(
                 &mut right_ui,
-                RichText::new(fs_label).size(14.0).color(style::TEXT_PRIMARY),
+                RichText::new(fs_label).size(14.0).color(if is_fullscreen_active {
+                    style::SEEKBAR_PLAYED
+                } else {
+                    style::TEXT_PRIMARY
+                }),
+                fs_state,
+                ControlAccent::Sky,
                 false,
                 "Toggle Fullscreen (F / F11 / Double-Click)",
             )
@@ -845,65 +1031,174 @@ impl PlaybackControlsBar {
         }
 
         if plan.show_more_menu {
-            let menu_resp = right_ui.menu_button(
-                RichText::new("⋯")
-                    .size(15.0)
-                    .strong()
-                    .color(style::TEXT_PRIMARY),
-                |ui| {
-                    ui.set_min_width(215.0);
-                    Self::render_overflow_menu(ui, state, &plan, &mut actions);
-                },
-            );
-            menu_resp.response.on_hover_text("More Controls");
+            let has_folded_active = (!plan.show_speed && (state.speed - 1.0).abs() > 0.01)
+                || (!plan.show_aspect && state.aspect_ratio != AspectRatioOverride::Original)
+                || (!plan.show_mute && (state.volume.is_muted || state.volume.volume == 0.0))
+                || (!ab_inline_on_left && !matches!(state.ab_repeat, AbRepeatState::Disabled))
+                || (!plan.show_sidebar && state.sidebar_open)
+                || (!plan.show_playlist && state.playlist_open)
+                || (!plan.show_info_screenshot && state.media_info_open)
+                || (!plan.show_fullscreen && is_fullscreen_active)
+                || (!plan.show_cc_video
+                    && (state.subtitles_active
+                        || state.subtitle_dialog.is_open
+                        || state.video_dialog.is_open))
+                || (!plan.show_audio && (state.audio_fx_active || state.audio_dialog.is_open));
+
+            let content_h = right_ui.ctx().content_rect().height();
+            let menu_max_h = (content_h - 100.0).max(120.0);
+
+            let menu_resp = right_ui
+                .scope(|ui| {
+                    let visuals = ui.visuals_mut();
+                    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+                    if has_folded_active {
+                        visuals.widgets.inactive.weak_bg_fill = theme::ACCENT_SKY_TINT;
+                        visuals.widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 128));
+                    } else {
+                        visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                    }
+                    visuals.widgets.hovered.weak_bg_fill = theme::SURFACE_HOVERED;
+                    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, theme::BORDER_HOVERED);
+                    visuals.widgets.active.weak_bg_fill = theme::SURFACE_PRESSED;
+                    visuals.widgets.active.bg_stroke = Stroke::new(1.0, theme::ACCENT_SKY);
+
+                    ui.menu_button(
+                        RichText::new("⋯")
+                            .size(15.0)
+                            .strong()
+                            .color(if has_folded_active {
+                                style::SEEKBAR_PLAYED
+                            } else {
+                                style::TEXT_PRIMARY
+                            }),
+                        |ui| {
+                            ui.set_min_width(215.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("controls_overflow_menu_scroll")
+                                .max_height(menu_max_h)
+                                .show(ui, |ui| {
+                                    Self::render_overflow_menu(
+                                        ui,
+                                        state,
+                                        &plan,
+                                        has_media,
+                                        duration_ms,
+                                        track_disabled_reason,
+                                        &mut actions,
+                                    );
+                                });
+                        },
+                    )
+                })
+                .inner;
+
+            if has_folded_active {
+                let dot_pos = egui::pos2(
+                    menu_resp.response.rect.right() - 4.0,
+                    menu_resp.response.rect.top() + 4.0,
+                );
+                right_ui.painter().circle_filled(dot_pos, 2.5, theme::ACCENT_SKY);
+            }
+            menu_resp.response.on_hover_text(if has_folded_active {
+                "More Controls (active settings inside)"
+            } else {
+                "More Controls"
+            });
         }
 
-        if plan.show_info_screenshot
-            && Self::icon_button(
+        if plan.show_info_screenshot {
+            let shot_state = if has_media {
+                ControlButtonState::Idle
+            } else {
+                ControlButtonState::Disabled("Load a media file to take a screenshot")
+            };
+            if Self::icon_button(
                 &mut right_ui,
                 RichText::new("📸").size(14.0).color(style::TEXT_PRIMARY),
+                shot_state,
+                ControlAccent::Sky,
                 false,
                 "Take Lossless Screenshot (F8 / Ctrl+S)",
             )
             .clicked()
-        {
-            actions.push(ControlsBarAction::TakeScreenshot);
+            {
+                actions.push(ControlsBarAction::TakeScreenshot);
+            }
         }
 
-        if plan.show_sidebar
-            && Self::icon_button(
+        if plan.show_sidebar {
+            let sb_state = if state.sidebar_open {
+                ControlButtonState::Active
+            } else {
+                ControlButtonState::Idle
+            };
+            if Self::icon_button(
                 &mut right_ui,
-                RichText::new("💬").size(14.0).color(style::TEXT_PRIMARY),
+                RichText::new("💬").size(14.0).color(if state.sidebar_open {
+                    style::SEEKBAR_PLAYED
+                } else {
+                    style::TEXT_PRIMARY
+                }),
+                sb_state,
+                ControlAccent::Sky,
                 false,
                 "Toggle Watch-Party Chat & Member Panel",
             )
             .clicked()
-        {
-            actions.push(ControlsBarAction::ToggleSidebar);
+            {
+                actions.push(ControlsBarAction::ToggleSidebar);
+            }
         }
 
-        if plan.show_playlist
-            && Self::icon_button(
+        if plan.show_playlist {
+            let pl_state = if state.playlist_open {
+                ControlButtonState::Active
+            } else {
+                ControlButtonState::Idle
+            };
+            if Self::icon_button(
                 &mut right_ui,
-                RichText::new("🎶").size(14.0).color(style::TEXT_PRIMARY),
+                RichText::new("🎶").size(14.0).color(if state.playlist_open {
+                    style::SEEKBAR_PLAYED
+                } else {
+                    style::TEXT_PRIMARY
+                }),
+                pl_state,
+                ControlAccent::Sky,
                 false,
                 "Playlist Queue (Ctrl+L)",
             )
             .clicked()
-        {
-            actions.push(ControlsBarAction::TogglePlaylist);
+            {
+                actions.push(ControlsBarAction::TogglePlaylist);
+            }
         }
 
-        if plan.show_info_screenshot
-            && Self::icon_button(
+        if plan.show_info_screenshot {
+            let info_state = if state.media_info_open {
+                ControlButtonState::Active
+            } else {
+                ControlButtonState::Idle
+            };
+            if Self::icon_button(
                 &mut right_ui,
-                RichText::new("ℹ️").size(14.0).color(style::TEXT_PRIMARY),
+                RichText::new("ℹ️").size(14.0).color(if state.media_info_open {
+                    style::SEEKBAR_PLAYED
+                } else {
+                    style::TEXT_PRIMARY
+                }),
+                info_state,
+                ControlAccent::Sky,
                 false,
                 "Media Information & Codec Statistics (Ctrl+I)",
             )
             .clicked()
-        {
-            actions.push(ControlsBarAction::ToggleMediaInfo);
+            {
+                actions.push(ControlsBarAction::ToggleMediaInfo);
+            }
         }
 
         if plan.show_cc_video {
@@ -917,7 +1212,13 @@ impl PlaybackControlsBar {
                 } else {
                     style::TEXT_PRIMARY
                 }),
-                video_active,
+                if video_active {
+                    ControlButtonState::Active
+                } else {
+                    ControlButtonState::Idle
+                },
+                ControlAccent::Sky,
+                false,
                 "Video Settings (Aspect Ratio, Playback Speed, Stream Info)",
             )
             .clicked()
@@ -930,18 +1231,24 @@ impl PlaybackControlsBar {
                 actions.push(ControlsBarAction::OpenVideoSettings);
             }
 
-            let sub_active = state.subtitle_dialog.is_open;
+            let sub_highlighted = state.subtitle_dialog.is_open || state.subtitles_active;
             if Self::icon_button(
                 &mut right_ui,
                 RichText::new("CC")
                     .strong()
                     .size(12.0)
-                    .color(if sub_active {
+                    .color(if sub_highlighted {
                         style::SEEKBAR_PLAYED
                     } else {
                         style::TEXT_PRIMARY
                     }),
-                sub_active,
+                if sub_highlighted {
+                    ControlButtonState::Active
+                } else {
+                    ControlButtonState::Idle
+                },
+                ControlAccent::Sky,
+                state.subtitles_active,
                 "Subtitle Settings (Tracks, External Subtitles, Sync Offset)",
             )
             .clicked()
@@ -952,15 +1259,21 @@ impl PlaybackControlsBar {
         }
 
         if plan.show_audio {
-            let audio_active = state.audio_dialog.is_open;
+            let audio_highlighted = state.audio_dialog.is_open || state.audio_fx_active;
             if Self::icon_button(
                 &mut right_ui,
-                RichText::new("🎚").size(13.0).color(if audio_active {
+                RichText::new("🎚").size(13.0).color(if audio_highlighted {
                     style::SEEKBAR_PLAYED
                 } else {
                     style::TEXT_PRIMARY
                 }),
-                audio_active,
+                if audio_highlighted {
+                    ControlButtonState::Active
+                } else {
+                    ControlButtonState::Idle
+                },
+                ControlAccent::Sky,
+                state.audio_fx_active,
                 "Audio Settings (Track Selection, Volume, Sync Delay)",
             )
             .clicked()
@@ -977,13 +1290,20 @@ impl PlaybackControlsBar {
         if plan.show_aspect {
             right_ui.separator();
 
-            let aspect_label = format!("📐 {}", state.aspect_ratio.display_name());
+            let aspect_short = match state.aspect_ratio {
+                AspectRatioOverride::FillStretch => "Fill",
+                other => other.display_name(),
+            };
+            let aspect_non_default = state.aspect_ratio != AspectRatioOverride::Original;
+            let aspect_label = format!("📐 {}", aspect_short);
             egui::ComboBox::from_id_salt("aspect_ratio_selector")
-                .selected_text(
-                    RichText::new(aspect_label)
-                        .size(12.0)
-                        .color(style::TEXT_PRIMARY),
-                )
+                .selected_text(RichText::new(aspect_label).size(12.0).color(
+                    if aspect_non_default {
+                        style::SEEKBAR_PLAYED
+                    } else {
+                        style::TEXT_PRIMARY
+                    },
+                ))
                 .width(88.0)
                 .show_ui(&mut right_ui, |ui| {
                     for &ar in &AspectRatioOverride::ALL {
@@ -999,13 +1319,18 @@ impl PlaybackControlsBar {
         if plan.show_speed {
             right_ui.separator();
 
+            let speed_non_default = (state.speed - 1.0).abs() > 0.01;
             let speed_label = format!("{:.2}x", state.speed);
             egui::ComboBox::from_id_salt("playback_speed_selector")
                 .selected_text(
                     RichText::new(speed_label)
                         .monospace()
                         .size(12.0)
-                        .color(style::TEXT_PRIMARY),
+                        .color(if speed_non_default {
+                            style::SEEKBAR_PLAYED
+                        } else {
+                            style::TEXT_PRIMARY
+                        }),
                 )
                 .width(68.0)
                 .show_ui(&mut right_ui, |ui| {
@@ -1045,7 +1370,11 @@ impl PlaybackControlsBar {
             let slider = egui::Slider::new(&mut vol, 0.0..=VolumeControlState::MAX_VOLUME)
                 .show_value(false)
                 .trailing_fill(true);
-            let slider_resp = right_ui.add_sized(Vec2::new(plan.slider_width, 16.0), slider);
+            let mut slider_resp = right_ui.add_sized(Vec2::new(plan.slider_width, 16.0), slider);
+            if !plan.show_volume_pct {
+                slider_resp = slider_resp
+                    .on_hover_text(format!("Volume: {}", state.volume.formatted_percentage()));
+            }
             if slider_resp.changed() {
                 state.volume.set_volume(vol);
                 actions.push(ControlsBarAction::SetVolume(state.volume.effective_volume()));
@@ -1063,17 +1392,39 @@ impl PlaybackControlsBar {
             }
         }
 
-        if plan.show_mute
-            && Self::icon_button(
+        if plan.show_mute {
+            let is_muted = state.volume.is_muted || state.volume.volume == 0.0;
+            if Self::icon_button(
                 &mut right_ui,
-                RichText::new(state.volume.glyph()).font(FontId::proportional(14.0)),
+                RichText::new(state.volume.glyph())
+                    .font(FontId::proportional(14.0))
+                    .color(if is_muted {
+                        theme::ACCENT_RED
+                    } else {
+                        style::TEXT_PRIMARY
+                    }),
+                if is_muted {
+                    ControlButtonState::Active
+                } else {
+                    ControlButtonState::Idle
+                },
+                if is_muted {
+                    ControlAccent::Crimson
+                } else {
+                    ControlAccent::Sky
+                },
                 false,
-                "Toggle Mute (M)",
+                if is_muted {
+                    "Unmute (M)"
+                } else {
+                    "Mute (M)"
+                },
             )
             .clicked()
-        {
-            state.volume.toggle_mute();
-            actions.push(ControlsBarAction::ToggleMute);
+            {
+                state.volume.toggle_mute();
+                actions.push(ControlsBarAction::ToggleMute);
+            }
         }
 
         let right_min = right_ui.min_rect();
@@ -1101,6 +1452,9 @@ impl PlaybackControlsBar {
         ui: &mut Ui,
         state: &mut ControlsBarState,
         plan: &RightControlsPlan,
+        has_media: bool,
+        duration_ms: u64,
+        track_disabled_reason: Option<&'static str>,
         actions: &mut Vec<ControlsBarAction>,
     ) {
         if !plan.show_fullscreen && ui.button("⛶ Toggle Fullscreen (F)").clicked() {
@@ -1172,11 +1526,21 @@ impl PlaybackControlsBar {
                     .color(style::TEXT_SECONDARY),
             );
             ui.separator();
-            if ui.button("Cycle A-B Point (L)").clicked() {
+            let ab_enabled = duration_ms > 0;
+            if ui
+                .add_enabled(ab_enabled, egui::Button::new("Cycle A-B Point (R / Shift+L)"))
+                .on_disabled_hover_text("Load a media file to use A-B repeat")
+                .clicked()
+            {
                 actions.push(ControlsBarAction::CycleAbRepeat);
                 ui.close();
             }
-            if ui.button("Clear A-B Loop").clicked() {
+            let clear_enabled = !matches!(state.ab_repeat, AbRepeatState::Disabled);
+            if ui
+                .add_enabled(clear_enabled, egui::Button::new("Clear A-B Loop"))
+                .on_disabled_hover_text("A-B repeat is not active")
+                .clicked()
+            {
                 actions.push(ControlsBarAction::ClearAbRepeat);
                 ui.close();
             }
@@ -1220,26 +1584,50 @@ impl PlaybackControlsBar {
             actions.push(ControlsBarAction::ToggleMediaInfo);
             ui.close();
         }
-        if ui.button("📸 Take Screenshot").clicked() {
+        if ui
+            .add_enabled(has_media, egui::Button::new("📸 Take Screenshot"))
+            .on_disabled_hover_text("Load a media file to take a screenshot")
+            .clicked()
+        {
             actions.push(ControlsBarAction::TakeScreenshot);
             ui.close();
         }
 
         ui.separator();
 
-        if ui.button("⏮ Previous Track").clicked() {
+        let tracks_enabled = track_disabled_reason.is_none();
+        let track_tip = track_disabled_reason.unwrap_or("No tracks in playlist");
+        if ui
+            .add_enabled(tracks_enabled, egui::Button::new("⏮ Previous Track"))
+            .on_disabled_hover_text(track_tip)
+            .clicked()
+        {
             actions.push(ControlsBarAction::PreviousTrack);
             ui.close();
         }
-        if ui.button("⏭ Next Track").clicked() {
+        if ui
+            .add_enabled(tracks_enabled, egui::Button::new("⏭ Next Track"))
+            .on_disabled_hover_text(track_tip)
+            .clicked()
+        {
             actions.push(ControlsBarAction::NextTrack);
             ui.close();
         }
-        if ui.button("⏪ Previous Chapter").clicked() {
+
+        let has_chapters = !state.chapters.is_empty();
+        if ui
+            .add_enabled(has_chapters, egui::Button::new("⏪ Previous Chapter"))
+            .on_disabled_hover_text("No chapters in this media")
+            .clicked()
+        {
             actions.push(ControlsBarAction::PreviousChapter);
             ui.close();
         }
-        if ui.button("⏩ Next Chapter").clicked() {
+        if ui
+            .add_enabled(has_chapters, egui::Button::new("⏩ Next Chapter"))
+            .on_disabled_hover_text("No chapters in this media")
+            .clicked()
+        {
             actions.push(ControlsBarAction::NextChapter);
             ui.close();
         }
@@ -1337,7 +1725,8 @@ impl RightControlsPlan {
             };
         }
 
-        let mut budget = remaining_w - 30.0;
+        // Account for `⋯` button plus trailing spacing accurately.
+        let mut budget = (remaining_w - (30.0 + spacing)).max(0.0);
         let btn_step = btn_w + spacing;
 
         let show_fullscreen = if budget >= btn_step {
@@ -1376,43 +1765,50 @@ impl RightControlsPlan {
                 false
             };
 
-        // Reserve optional separator before volume slider if any secondary left-of-volume group fits.
-        let show_speed = if !is_compact && budget >= speed_cost + sep_cost {
-            budget -= speed_cost;
+        // Charge the optional volume separator at most once when the first left-of-volume group fits.
+        let mut vol_sep_charged = !show_volume_slider;
+        let extra_sep = |charged: bool| if charged { 0.0 } else { sep_cost };
+
+        let show_speed = if !is_compact && budget >= speed_cost + extra_sep(vol_sep_charged) {
+            budget -= speed_cost + extra_sep(vol_sep_charged);
+            vol_sep_charged = true;
             true
         } else {
             false
         };
 
-        let show_aspect = if !is_compact && budget >= aspect_cost + sep_cost {
-            budget -= aspect_cost;
+        let show_aspect = if !is_compact && budget >= aspect_cost + extra_sep(vol_sep_charged) {
+            budget -= aspect_cost + extra_sep(vol_sep_charged);
+            vol_sep_charged = true;
             true
         } else {
             false
         };
 
-        let show_audio = if budget >= btn_step + sep_cost {
+        let show_audio = if budget >= btn_step + extra_sep(vol_sep_charged) {
+            budget -= btn_step + extra_sep(vol_sep_charged);
+            vol_sep_charged = true;
+            true
+        } else {
+            false
+        };
+
+        let show_cc_video =
+            if bar_width >= 560.0 && budget >= cc_video_cost + extra_sep(vol_sep_charged) {
+                budget -= cc_video_cost + extra_sep(vol_sep_charged);
+                true
+            } else {
+                false
+            };
+
+        let show_playlist = if budget >= btn_step {
             budget -= btn_step;
             true
         } else {
             false
         };
 
-        let show_cc_video = if bar_width >= 560.0 && budget >= cc_video_cost + sep_cost {
-            budget -= cc_video_cost;
-            true
-        } else {
-            false
-        };
-
-        let show_playlist = if budget >= btn_step + sep_cost {
-            budget -= btn_step;
-            true
-        } else {
-            false
-        };
-
-        let show_info_screenshot = !is_compact && budget >= info_screenshot_cost + sep_cost;
+        let show_info_screenshot = !is_compact && budget >= info_screenshot_cost;
 
         let any_left_of_vol = show_speed || show_aspect || show_audio || show_cc_video;
         let show_volume_separator = show_volume_slider && any_left_of_vol;
@@ -1700,6 +2096,94 @@ mod tests {
         assert!(plan_wide.show_cc_video);
         assert!(plan_wide.show_info_screenshot);
         assert_eq!(plan_wide.slider_width, 80.0);
+    }
+
+    #[test]
+    fn test_controls_bar_zero_viewport_states_and_monotonic_breakpoints() {
+        let now = Instant::now();
+        let ctx = egui::Context::default();
+
+        // 1. 0x0 viewport with active markers, seeking/buffering, and barrier/gate flags must never panic or produce NaN
+        for playback_state in [
+            PLAYBACK_STATE_PAUSED,
+            PLAYBACK_STATE_PLAYING,
+            PLAYBACK_STATE_SEEKING,
+            PLAYBACK_STATE_BUFFERING,
+            PLAYBACK_STATE_PAUSED | crate::snapshot::SNAPSHOT_FLAG_GATE_BLOCKED,
+        ] {
+            let snapshot = PlayerUiSnapshot {
+                media_position_pts: 45_000_000_000,
+                media_duration_pts: 300_000_000_000,
+                playback_state,
+                ..Default::default()
+            };
+            let mut state = ControlsBarState {
+                sidebar_open: true,
+                playlist_open: true,
+                media_info_open: true,
+                fullscreen_active: true,
+                subtitles_active: true,
+                audio_fx_active: true,
+                barrier_pending: playback_state == PLAYBACK_STATE_PAUSED,
+                gate_blocked: snapshot.is_gate_blocked(),
+                timeline_markers: vec![0.1, 0.5, 0.9, f32::NAN],
+                playlist_len: 3,
+                ..Default::default()
+            };
+            state.volume.is_muted = true;
+            state.aspect_ratio = AspectRatioOverride::FillStretch;
+
+            let raw_zero = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::ZERO)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_zero, |ui| {
+                let _ = PlaybackControlsBar::show(ui, &snapshot, &mut state, now);
+            });
+            out.textures_delta.clear();
+        }
+
+        // 2. Monotonic breakpoint check: `⋯` is always reserved at 100px..560px and 420px has no discontinuity
+        let snapshot = PlayerUiSnapshot {
+            media_position_pts: 65_000_000_000,
+            media_duration_pts: 600_000_000_000,
+            playback_state: PLAYBACK_STATE_PLAYING,
+            ..Default::default()
+        };
+        let mut rem_419 = 0.0_f32;
+        let mut rem_420 = 0.0_f32;
+        for &w in &[100.0_f32, 160.0, 320.0, 419.0, 420.0, 480.0, 560.0] {
+            let mut state = ControlsBarState::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, 80.0))),
+                ..Default::default()
+            };
+            let mut bounds_out = None;
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_width(w);
+                ui.set_height(60.0);
+                let (_, b) = PlaybackControlsBar::render_controls_row_with_bounds(
+                    ui, &snapshot, &mut state, 65_000,
+                );
+                bounds_out = Some(b);
+            });
+            out.textures_delta.clear();
+            let b = bounds_out.expect("bounds captured");
+            assert!(
+                b.right_rect.width() >= 26.0,
+                "width={w}: overflow `⋯` must stay reserved (remaining_w={})",
+                b.right_rect.width()
+            );
+            if (w - 419.0).abs() < 0.1 {
+                rem_419 = b.right_rect.width();
+            } else if (w - 420.0).abs() < 0.1 {
+                rem_420 = b.right_rect.width();
+            }
+        }
+        assert!(
+            rem_420 >= rem_419,
+            "420px must not drop remaining width below 419px ({rem_420} < {rem_419})"
+        );
     }
 }
 

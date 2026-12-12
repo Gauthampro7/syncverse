@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use egui::{Align2, Color32, Context, RichText, Vec2};
 use crate::gui::aspect_ratio::{AspectRatioOverride, ZoomMode};
 use crate::gui::dialogs::{AudioTrackItem, VideoStreamMetadata};
+use crate::gui::theme::CopyFeedback;
 use crate::snapshot::PlayerUiSnapshot;
 
 /// Formats a byte size into human-readable representation (B, KB, MB, GB).
@@ -54,8 +55,10 @@ pub struct MediaInfoContext<'a> {
 pub struct MediaInfoDialog {
     /// Whether the dialog window is open.
     pub is_open: bool,
-    /// Transient status message (e.g. "Diagnostics copied to clipboard!").
+    /// Legacy transient status message retained for compatibility.
     pub status_message: Option<String>,
+    /// Auto-clearing copy/refresh button confirmation feedback (1.8s morph).
+    pub copy_feedback: CopyFeedback,
     /// Cached path for avoiding per-frame `std::fs::metadata` syscalls.
     cached_file_path: Option<PathBuf>,
     /// Cached file size in bytes corresponding to `cached_file_path`.
@@ -68,6 +71,7 @@ impl MediaInfoDialog {
         Self {
             is_open: false,
             status_message: None,
+            copy_feedback: CopyFeedback::new(),
             cached_file_path: None,
             cached_file_size: None,
         }
@@ -77,6 +81,7 @@ impl MediaInfoDialog {
     pub fn open(&mut self) {
         self.is_open = true;
         self.status_message = None;
+        self.copy_feedback.clear();
     }
 
     /// Closes the media info dialog window.
@@ -125,7 +130,9 @@ impl MediaInfoDialog {
 
         let mut is_open = self.is_open;
         let screen = ctx.content_rect();
-        let max_size = (screen.size() - Vec2::new(24.0, 24.0)).max(Vec2::new(240.0, 160.0));
+        let max_size = (screen.size() - Vec2::new(24.0, 24.0))
+            .max(Vec2::splat(64.0))
+            .min(screen.size());
         let default_size = Vec2::new(540.0, 480.0).min(max_size);
 
         egui::Window::new("ℹ️ Media Information & Codec Statistics")
@@ -145,23 +152,27 @@ impl MediaInfoDialog {
                             .color(Color32::from_rgb(156, 163, 175)),
                     );
 
-                    if ui.button("📋 Copy Diagnostics").clicked() {
+                    if self
+                        .copy_feedback
+                        .copy_button(ui, "diagnostics", "📋 Copy Diagnostics")
+                        .clicked()
+                    {
                         let text = Self::build_diagnostics_report(info);
                         ctx.copy_text(text);
-                        self.status_message = Some("Copied to clipboard!".to_string());
+                        self.copy_feedback.trigger("diagnostics");
                     }
-                    if ui.button("🔄 Refresh").clicked() {
+                    if self
+                        .copy_feedback
+                        .button_with_labels(ui, "refresh", "🔄 Refresh", "✓ Refreshed")
+                        .clicked()
+                    {
                         self.cached_file_path = current_file.cloned();
                         self.cached_file_size = current_file
                             .and_then(|p| std::fs::metadata(p).ok())
                             .map(|m| m.len());
-                        self.status_message = Some("Refreshed statistics".to_string());
+                        self.copy_feedback.trigger("refresh");
                     }
                 });
-
-                if let Some(ref msg) = self.status_message {
-                    ui.label(RichText::new(msg).color(Color32::from_rgb(74, 222, 128)).strong());
-                }
 
                 ui.separator();
 
@@ -451,8 +462,11 @@ mod tests {
 
         dlg.status_message = Some("Refreshed statistics".to_string());
         assert_eq!(dlg.status_message.as_deref(), Some("Refreshed statistics"));
+        dlg.copy_feedback.trigger("diagnostics");
+        assert!(dlg.copy_feedback.is_copied("diagnostics"));
         dlg.open();
         assert_eq!(dlg.status_message, None);
+        assert!(!dlg.copy_feedback.is_copied("diagnostics"));
     }
 
     #[test]

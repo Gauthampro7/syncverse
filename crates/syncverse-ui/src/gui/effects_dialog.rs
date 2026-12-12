@@ -1,8 +1,12 @@
 //! Unified Audio & Video Effects and Adjustments dialog (Ctrl+E) conforming to VLC extended settings.
 
+use std::time::{Duration, Instant};
 use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, Vec2, Window};
 use syncverse_codecs::audio::{AudioEqualizerConfig, EqualizerPreset, BAND_FREQUENCIES};
 use crate::gui::video_effects::VideoColorAdjustments;
+
+/// Duration for displaying the subtle `"✓ Auto-enabled"` inline badge after dragging a slider.
+const AUTO_ENABLE_HINT_DURATION: Duration = Duration::from_secs(2);
 
 /// Active tab within the Effects & Filters dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,6 +63,14 @@ pub struct EffectsDialog {
     pub stereo_pan: f32,
     /// Active video picture adjustments.
     pub video_adjustments: VideoColorAdjustments,
+    /// Whether any EQ band slider has been manually edited since the last preset selection.
+    pub is_custom_preset: bool,
+    /// Transient deadline for displaying `"✓ Auto-enabled"` next to the EQ toggle.
+    eq_auto_enabled_until: Option<Instant>,
+    /// Transient deadline for displaying `"✓ Auto-enabled"` next to the Compressor toggle.
+    compressor_auto_enabled_until: Option<Instant>,
+    /// Transient deadline for displaying `"✓ Auto-enabled"` next to the Video Adjustments toggle.
+    video_auto_enabled_until: Option<Instant>,
 }
 
 impl Default for EffectsDialog {
@@ -74,6 +86,10 @@ impl Default for EffectsDialog {
             compressor_makeup_gain_db: 2.0,
             stereo_pan: 0.0,
             video_adjustments: VideoColorAdjustments::default(),
+            is_custom_preset: false,
+            eq_auto_enabled_until: None,
+            compressor_auto_enabled_until: None,
+            video_auto_enabled_until: None,
         }
     }
 }
@@ -95,12 +111,35 @@ impl EffectsDialog {
         self.is_open = false;
     }
 
+    /// Returns `true` if any audio effect (non-flat EQ, Night Mode compressor, or stereo pan) is active.
+    pub fn has_active_audio_effects(&self) -> bool {
+        let eq_active = self.equalizer_config.enabled
+            && (self.equalizer_config.pre_amp_db.abs() > 0.05
+                || self.equalizer_config.bands.iter().any(|g| g.abs() > 0.05));
+        eq_active || self.compressor_enabled || self.stereo_pan.abs() > 0.02
+    }
+
+    /// Returns `true` if any audio or video effect is currently active and non-neutral.
+    pub fn has_active_effects(&self) -> bool {
+        self.has_active_audio_effects() || !self.video_adjustments.is_identity()
+    }
+
+    /// Returns the display label for the equalizer preset selector (`"Custom"` when manually edited).
+    pub fn preset_display_label(&self) -> &'static str {
+        if self.is_custom_preset {
+            "Custom"
+        } else {
+            self.selected_preset.name()
+        }
+    }
+
     /// Renders the Effects & Filters window dialog and collects emitted actions.
     pub fn show(&mut self, ctx: &Context) -> Vec<EffectsAction> {
         if !self.is_open {
             return Vec::new();
         }
 
+        let now = Instant::now();
         let mut actions = Vec::new();
         let mut close_dialog = false;
         let mut is_open = self.is_open;
@@ -110,7 +149,9 @@ impl EffectsDialog {
         }
 
         let screen = ctx.content_rect();
-        let max_size = (screen.size() - Vec2::new(24.0, 24.0)).max(Vec2::new(240.0, 160.0));
+        let max_size = (screen.size() - Vec2::new(24.0, 24.0))
+            .max(Vec2::splat(64.0))
+            .min(screen.size());
         let default_size = Vec2::new(560.0, 420.0).min(max_size);
         let default_pos = screen.center() - default_size * 0.5;
 
@@ -146,17 +187,43 @@ impl EffectsDialog {
                         ui.horizontal_wrapped(|ui| {
                             if ui.checkbox(&mut self.equalizer_config.enabled, "Enable 10-Band Equalizer").changed() {
                                 eq_changed = true;
+                                if !self.equalizer_config.enabled {
+                                    self.eq_auto_enabled_until = None;
+                                }
+                            }
+                            if let Some(until) = self.eq_auto_enabled_until {
+                                if now < until {
+                                    ctx.request_repaint_after(until.saturating_duration_since(now));
+                                    ui.label(
+                                        RichText::new("✓ Auto-enabled")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(74, 222, 128)),
+                                    );
+                                } else {
+                                    self.eq_auto_enabled_until = None;
+                                }
+                            } else if !self.equalizer_config.enabled {
+                                ui.label(
+                                    RichText::new("(adjust any slider to enable)")
+                                        .small()
+                                        .italics()
+                                        .color(Color32::from_rgb(130, 130, 145)),
+                                );
                             }
 
                             ui.label("Preset:");
-                            // Presets Dropdown
+                            // Presets Dropdown (displays "Custom" once any band is manually edited)
                             ComboBox::from_id_salt("eq_presets_dropdown")
-                                .selected_text(self.selected_preset.name())
+                                .selected_text(self.preset_display_label())
                                 .show_ui(ui, |ui| {
                                     for preset in EqualizerPreset::ALL {
-                                        if ui.selectable_label(self.selected_preset == *preset, preset.name()).clicked() {
+                                        let is_selected =
+                                            !self.is_custom_preset && self.selected_preset == *preset;
+                                        if ui.selectable_label(is_selected, preset.name()).clicked() {
                                             self.selected_preset = *preset;
                                             self.equalizer_config = AudioEqualizerConfig::from_preset(*preset);
+                                            self.is_custom_preset = false;
                                             eq_changed = true;
                                         }
                                     }
@@ -165,13 +232,15 @@ impl EffectsDialog {
                             if ui.button("↺ Reset to Flat").clicked() {
                                 self.equalizer_config = AudioEqualizerConfig::flat();
                                 self.selected_preset = EqualizerPreset::Flat;
+                                self.is_custom_preset = false;
+                                self.eq_auto_enabled_until = None;
                                 eq_changed = true;
                             }
                         });
 
                         ui.add_space(4.0);
 
-                        // Pre-amp slider
+                        // Pre-amp slider (auto-enables EQ on drag so adjustments apply immediately)
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Pre-amp:").small().color(Color32::from_rgb(180, 180, 195)));
                             let pre_resp = ui.add(
@@ -180,6 +249,10 @@ impl EffectsDialog {
                                     .text_color(Color32::WHITE),
                             );
                             if pre_resp.changed() {
+                                if !self.equalizer_config.enabled {
+                                    self.equalizer_config.enabled = true;
+                                    self.eq_auto_enabled_until = Some(now + AUTO_ENABLE_HINT_DURATION);
+                                }
                                 eq_changed = true;
                             }
                         });
@@ -208,6 +281,12 @@ impl EffectsDialog {
                                                         .show_value(false),
                                                 );
                                                 if slider.changed() {
+                                                    if !self.equalizer_config.enabled {
+                                                        self.equalizer_config.enabled = true;
+                                                        self.eq_auto_enabled_until =
+                                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                                    }
+                                                    self.is_custom_preset = true;
                                                     eq_changed = true;
                                                 }
 
@@ -234,21 +313,49 @@ impl EffectsDialog {
 
                         // 2. Dynamics Compressor (Night Mode) & Stereo Pan
                         ui.horizontal_wrapped(|ui| {
-                            // Compressor
+                            // Compressor (auto-enables on Threshold/Ratio drag)
                             ui.vertical(|ui| {
                                 let mut comp_changed = false;
-                                if ui.checkbox(&mut self.compressor_enabled, "Night Mode (Compressor)").changed() {
-                                    comp_changed = true;
-                                }
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut self.compressor_enabled, "Night Mode (Compressor)").changed() {
+                                        comp_changed = true;
+                                        if !self.compressor_enabled {
+                                            self.compressor_auto_enabled_until = None;
+                                        }
+                                    }
+                                    if let Some(until) = self.compressor_auto_enabled_until {
+                                        if now < until {
+                                            ctx.request_repaint_after(until.saturating_duration_since(now));
+                                            ui.label(
+                                                RichText::new("✓ Auto-enabled")
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(74, 222, 128)),
+                                            );
+                                        } else {
+                                            self.compressor_auto_enabled_until = None;
+                                        }
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Threshold:").small());
                                     if ui.add(Slider::new(&mut self.compressor_threshold_db, -40.0..=0.0).suffix(" dB")).changed() {
+                                        if !self.compressor_enabled {
+                                            self.compressor_enabled = true;
+                                            self.compressor_auto_enabled_until =
+                                                Some(now + AUTO_ENABLE_HINT_DURATION);
+                                        }
                                         comp_changed = true;
                                     }
                                 });
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Ratio:").small());
                                     if ui.add(Slider::new(&mut self.compressor_ratio, 1.0..=8.0).suffix(":1")).changed() {
+                                        if !self.compressor_enabled {
+                                            self.compressor_enabled = true;
+                                            self.compressor_auto_enabled_until =
+                                                Some(now + AUTO_ENABLE_HINT_DURATION);
+                                        }
                                         comp_changed = true;
                                     }
                                 });
@@ -264,7 +371,7 @@ impl EffectsDialog {
 
                             ui.separator();
 
-                            // Stereo Balance Pan
+                            // Stereo Balance Pan with Center reset button
                             ui.vertical(|ui| {
                                 ui.label(RichText::new("Stereo Balance").strong());
                                 ui.horizontal(|ui| {
@@ -274,14 +381,26 @@ impl EffectsDialog {
                                     }
                                     ui.label(RichText::new("R").small().color(Color32::from_rgb(150, 150, 165)));
                                 });
-                                let pan_label = if self.stereo_pan < -0.05 {
-                                    format!("Left {:.0}%", -self.stereo_pan * 100.0)
-                                } else if self.stereo_pan > 0.05 {
-                                    format!("Right {:.0}%", self.stereo_pan * 100.0)
-                                } else {
-                                    "Center".to_string()
-                                };
-                                ui.label(RichText::new(pan_label).small().color(Color32::from_rgb(180, 180, 195)));
+                                ui.horizontal(|ui| {
+                                    let pan_label = if self.stereo_pan < -0.05 {
+                                        format!("Left {:.0}%", -self.stereo_pan * 100.0)
+                                    } else if self.stereo_pan > 0.05 {
+                                        format!("Right {:.0}%", self.stereo_pan * 100.0)
+                                    } else {
+                                        "Center".to_string()
+                                    };
+                                    ui.label(RichText::new(pan_label).small().color(Color32::from_rgb(180, 180, 195)));
+                                    let is_off_center = self.stereo_pan.abs() > 0.005;
+                                    if ui
+                                        .add_enabled(is_off_center, egui::Button::new("Center").small())
+                                        .on_hover_text("Reset stereo balance to Center (0%)")
+                                        .on_disabled_hover_text("Stereo balance is already centered")
+                                        .clicked()
+                                    {
+                                        self.stereo_pan = 0.0;
+                                        actions.push(EffectsAction::AudioStereoPanChanged(0.0));
+                                    }
+                                });
                             });
                         });
                     }
@@ -291,9 +410,33 @@ impl EffectsDialog {
                         ui.horizontal_wrapped(|ui| {
                             if ui.checkbox(&mut self.video_adjustments.enabled, "Enable Video Adjustments").changed() {
                                 vid_changed = true;
+                                if !self.video_adjustments.enabled {
+                                    self.video_auto_enabled_until = None;
+                                }
+                            }
+                            if let Some(until) = self.video_auto_enabled_until {
+                                if now < until {
+                                    ctx.request_repaint_after(until.saturating_duration_since(now));
+                                    ui.label(
+                                        RichText::new("✓ Auto-enabled")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(74, 222, 128)),
+                                    );
+                                } else {
+                                    self.video_auto_enabled_until = None;
+                                }
+                            } else if !self.video_adjustments.enabled {
+                                ui.label(
+                                    RichText::new("(adjust any slider to enable)")
+                                        .small()
+                                        .italics()
+                                        .color(Color32::from_rgb(130, 130, 145)),
+                                );
                             }
                             if ui.button("↺ Reset to Defaults").clicked() {
                                 self.video_adjustments.reset();
+                                self.video_auto_enabled_until = None;
                                 vid_changed = true;
                             }
                         });
@@ -303,7 +446,7 @@ impl EffectsDialog {
                         ui.group(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 12.0);
 
-                            // Brightness slider
+                            // Brightness slider (auto-enables video adjustments on drag)
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Brightness:").strong().color(Color32::WHITE));
                                 let resp = ui.add(
@@ -312,6 +455,11 @@ impl EffectsDialog {
                                         .text_color(Color32::WHITE),
                                 );
                                 if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
                                     vid_changed = true;
                                 }
                             });
@@ -325,6 +473,11 @@ impl EffectsDialog {
                                         .text_color(Color32::WHITE),
                                 );
                                 if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
                                     vid_changed = true;
                                 }
                             });
@@ -338,6 +491,11 @@ impl EffectsDialog {
                                         .text_color(Color32::WHITE),
                                 );
                                 if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
                                     vid_changed = true;
                                 }
                             });
@@ -351,6 +509,11 @@ impl EffectsDialog {
                                         .text_color(Color32::WHITE),
                                 );
                                 if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
                                     vid_changed = true;
                                 }
                             });
@@ -418,6 +581,40 @@ mod tests {
 
         assert!(dlg.equalizer_config.enabled);
         assert_eq!(dlg.equalizer_config.bands, EqualizerPreset::Rock.band_gains());
+    }
+
+    #[test]
+    fn test_effects_dialog_has_active_effects_and_custom_preset_label() {
+        let mut dlg = EffectsDialog::new();
+        assert!(!dlg.has_active_effects());
+        assert!(!dlg.has_active_audio_effects());
+        assert_eq!(dlg.preset_display_label(), "Flat");
+
+        // Manual band tweak switches label to "Custom" and marks audio effects active when enabled
+        dlg.equalizer_config.enabled = true;
+        dlg.equalizer_config.bands[0] = 4.0;
+        dlg.is_custom_preset = true;
+        assert_eq!(dlg.preset_display_label(), "Custom");
+        assert!(dlg.has_active_audio_effects());
+        assert!(dlg.has_active_effects());
+
+        // Resetting EQ back to flat clears active audio effects
+        dlg.equalizer_config = AudioEqualizerConfig::flat();
+        dlg.is_custom_preset = false;
+        assert!(!dlg.has_active_effects());
+
+        // Stereo pan off-center marks audio effects active
+        dlg.stereo_pan = -0.35;
+        assert!(dlg.has_active_audio_effects());
+        assert!(dlg.has_active_effects());
+        dlg.stereo_pan = 0.0;
+        assert!(!dlg.has_active_effects());
+
+        // Video adjustment alone marks has_active_effects (but not has_active_audio_effects)
+        dlg.video_adjustments.enabled = true;
+        dlg.video_adjustments.contrast = 1.25;
+        assert!(!dlg.has_active_audio_effects());
+        assert!(dlg.has_active_effects());
     }
 
     #[test]
