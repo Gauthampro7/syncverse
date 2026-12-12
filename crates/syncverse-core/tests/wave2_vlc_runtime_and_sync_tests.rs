@@ -176,7 +176,7 @@ fn test_wave2_multi_audio_instant_switch_and_zero_video_stall() {
     };
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
@@ -288,7 +288,7 @@ fn test_wave2_seek_storm_coalescing_near_eof_and_monotonic_epoch() {
     };
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
@@ -469,7 +469,7 @@ fn test_wave2_subtitles_mov_text_ass_buffering_and_autoselect() {
     };
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
@@ -572,7 +572,7 @@ fn run_encrypted_party_sync_case(connect_addr_prefix: &str) {
     let (host_audio_tx, _host_audio_rx) = channel::<AudioWorkerCommand>();
     let (host_event_tx, host_event_rx) = channel::<UiEvent>();
     let host_exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let host_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let host_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let host_clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
 
     let host_handle = {
@@ -597,7 +597,7 @@ fn run_encrypted_party_sync_case(connect_addr_prefix: &str) {
     let (client_audio_tx, _client_audio_rx) = channel::<AudioWorkerCommand>();
     let (client_event_tx, client_event_rx) = channel::<UiEvent>();
     let client_exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let client_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let client_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let client_clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
 
     let client_handle = {

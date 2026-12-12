@@ -13,7 +13,10 @@
 //! * Per-file audio/subtitle track, delays and aspect are remembered and restored
 //!   regardless of policy (and also inside a party, they are local presentation state).
 
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 use syncverse_common::userdata::{FileKey, ResumeEntry, ResumeStore, UserDataError};
 
@@ -110,11 +113,106 @@ pub struct OpenOutcome {
     pub memory: Option<FileMemory>,
 }
 
+enum ResumeIoJob {
+    Save(ResumeStore),
+    Flush(Sender<()>),
+}
+
+/// Dedicated background disk I/O worker that offloads atomic `ResumeStore::save` (`fsync`)
+/// off the playback and NTP sync thread.
+struct AsyncResumeSaver {
+    tx: Option<Sender<ResumeIoJob>>,
+    err_rx: Receiver<UserDataError>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for AsyncResumeSaver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncResumeSaver")
+            .field("active", &self.tx.is_some())
+            .finish()
+    }
+}
+
+impl AsyncResumeSaver {
+    fn spawn(path: PathBuf) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<ResumeIoJob>();
+        let (err_tx, err_rx) = mpsc::channel::<UserDataError>();
+        let handle = thread::Builder::new()
+            .name("syncverse-resume-io".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let mut latest_store: Option<ResumeStore> = None;
+                    let mut flush_waiters: Vec<Sender<()>> = Vec::new();
+                    match job {
+                        ResumeIoJob::Save(store) => latest_store = Some(store),
+                        ResumeIoJob::Flush(ack) => flush_waiters.push(ack),
+                    }
+                    // Coalesce bursty save requests into a single atomic fsync.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            ResumeIoJob::Save(store) => latest_store = Some(store),
+                            ResumeIoJob::Flush(ack) => flush_waiters.push(ack),
+                        }
+                    }
+                    if let Some(store) = latest_store {
+                        if let Err(err) = store.save(&path) {
+                            let _ = err_tx.send(err);
+                        }
+                    }
+                    for ack in flush_waiters {
+                        let _ = ack.send(());
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            err_rx,
+            handle: Some(handle),
+        })
+    }
+
+    fn enqueue(&self, store: ResumeStore) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(ResumeIoJob::Save(store)).is_ok())
+    }
+
+    fn drain_latest_error(&self) -> Option<UserDataError> {
+        let mut latest = None;
+        while let Ok(err) = self.err_rx.try_recv() {
+            latest = Some(err);
+        }
+        latest
+    }
+
+    fn flush_sync(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if tx.send(ResumeIoJob::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+}
+
+impl Drop for AsyncResumeSaver {
+    fn drop(&mut self) {
+        // Closing `tx` signals the worker to finish any queued save and exit cleanly.
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Tracks the current file and persists its resume state.
 #[derive(Debug)]
 pub struct ResumeTracker {
     store: ResumeStore,
     store_path: Option<PathBuf>,
+    saver: Option<AsyncResumeSaver>,
     policy: ResumePolicy,
     remember_per_file: bool,
     current: Option<Current>,
@@ -161,9 +259,11 @@ impl ResumeTracker {
         store_path: Option<PathBuf>,
         policy: ResumePolicy,
     ) -> Self {
+        let saver = store_path.clone().and_then(AsyncResumeSaver::spawn);
         Self {
             store,
             store_path,
+            saver,
             policy,
             remember_per_file: true,
             current: None,
@@ -200,7 +300,25 @@ impl ResumeTracker {
 
     /// Takes the last persistence error, if any (saves never fail playback).
     pub fn take_error(&mut self) -> Option<UserDataError> {
+        if let Some(ref saver) = self.saver {
+            if let Some(err) = saver.drain_latest_error() {
+                self.last_error = Some(err);
+            }
+        }
         self.last_error.take()
+    }
+
+    /// Waits for any queued background disk flush to complete on the I/O worker thread.
+    ///
+    /// Useful for tests or deterministic shutdown checkpoints; normal playback relies on
+    /// asynchronous saves and automatic drain-on-drop.
+    pub fn flush_pending_io(&mut self) {
+        if let Some(ref saver) = self.saver {
+            saver.flush_sync();
+            if let Some(err) = saver.drain_latest_error() {
+                self.last_error = Some(err);
+            }
+        }
     }
 
     /// Declares whether the session is inside a watch-party (host or client).
@@ -353,6 +471,15 @@ impl ResumeTracker {
 
     fn persist(&mut self, now_ms: u64) -> bool {
         self.last_save_ms = Some(now_ms);
+        if let Some(ref saver) = self.saver {
+            if let Some(err) = saver.drain_latest_error() {
+                self.last_error = Some(err);
+            }
+            if saver.enqueue(self.store.clone()) {
+                self.writes += 1;
+                return true;
+            }
+        }
         if let Some(p) = &self.store_path {
             if let Err(err) = self.store.save(p) {
                 self.last_error = Some(err);

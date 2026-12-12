@@ -181,7 +181,7 @@ fn test_playback_workers_watch_party_network_and_chat_e2e() {
     let (host_audio_tx, _host_audio_rx) = channel::<AudioWorkerCommand>();
     let (host_event_tx, host_event_rx) = channel::<UiEvent>();
     let host_exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let host_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let host_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let host_clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let host_running = Arc::clone(&running);
 
@@ -202,7 +202,7 @@ fn test_playback_workers_watch_party_network_and_chat_e2e() {
     let (client_audio_tx, _client_audio_rx) = channel::<AudioWorkerCommand>();
     let (client_event_tx, client_event_rx) = channel::<UiEvent>();
     let client_exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let client_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let client_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let client_clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let client_running = Arc::clone(&running);
 

@@ -15,11 +15,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
-    format_help, format_sync_status_report, format_timecode, ChatRecord, ParsedSlashCommand,
-    RoomAnnouncement, SlashCommandParser, SyncDiagnostics,
+    commands::parse_vote_command, format_help, format_sync_status_report, format_timecode,
+    ActivePoll, ChatRecord, ChatStore, DispatchAction, ParsedSlashCommand, RoomAnnouncement,
+    SearchResult, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
-use syncverse_codecs::audio::LinearResampler;
+use syncverse_codecs::audio::{LinearResampler, WsolaTimeStretcher, WSOLA_MIN_SPEED};
 use syncverse_codecs::frame::RgbaFramePool;
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
 use syncverse_codecs::{
@@ -38,15 +39,17 @@ use syncverse_sync::{
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
 use syncverse_ui::{
     evaluate_file_match, FileMatchStatus, PlayerCommand, PlayerUiSnapshot, RoomMember,
-    TripleBufferSnapshotExchange, UiEvent, SNAPSHOT_FLAG_FORCE_PLAY, SNAPSHOT_FLAG_GATE_BLOCKED,
-    SNAPSHOT_FLAG_HAS_MISMATCH, SNAPSHOT_FLAG_LOCAL_READY, SNAPSHOT_FLAG_LOOP_ENABLED,
-    SNAPSHOT_FLAG_MUTED,
+    TripleBufferSnapshotExchange, UiEvent, PLAYBACK_STATE_BUFFERING, PLAYBACK_STATE_PAUSED,
+    PLAYBACK_STATE_PLAYING, PLAYBACK_STATE_SEEKING, SNAPSHOT_FLAG_FORCE_PLAY,
+    SNAPSHOT_FLAG_GATE_BLOCKED, SNAPSHOT_FLAG_HAS_MISMATCH, SNAPSHOT_FLAG_LOCAL_READY,
+    SNAPSHOT_FLAG_LOOP_ENABLED, SNAPSHOT_FLAG_MUTED,
 };
 
 use crate::audio_sink::{create_default_audio_sink, AudioSink};
 use crate::error::CoreError;
 use crate::frame_step::{
-    plan_step_for_role, PtsHistory, StepError, StepPlan, StepRole, CLIENT_STEP_DISABLED_HUD,
+    estimate_frame_ms, plan_step_for_role, PtsHistory, StepError, StepPlan, StepRole,
+    CLIENT_STEP_DISABLED_HUD,
 };
 use crate::resume::{FileMemory, ResumeDecision, ResumePolicy, ResumeTracker};
 use crate::subtitle_runtime::{
@@ -58,6 +61,102 @@ use crate::sync_runtime::{
     broadcast_chat_announcement, broadcast_local_peer_status, get_sender_name,
     poll_host_upnp_status, send_client_peer_control, WatchPartyRole,
 };
+
+/// Capacity of the lock-free SPSC decoded video frame ring buffer (8 frames).
+///
+/// Paired with auto-recycling [`RgbaFramePool`] buffers, an 8-frame ring cuts peak
+/// uncompressed RGBA RAM footprint by ~75% versus 32 frames while keeping >130ms of
+/// headroom at 60fps and >330ms at 24fps.
+pub const VIDEO_RING_CAPACITY: usize = 8;
+
+/// Speed deviation threshold beyond which pitch-preserving [`WsolaTimeStretcher`] activates.
+///
+/// Subtle +/-4% watch-party PLL micro-speed steering stays on zero-latency linear resampling,
+/// while user playback speed selections (`0.5x`, `1.25x`, `1.5x`, `2.0x`, etc.) preserve pitch.
+pub const WSOLA_ACTIVATION_THRESHOLD: f64 = 0.05;
+
+/// Maximum number of recent persisted chat records replayed into the desktop sidebar on startup.
+const MAX_RESTORED_CHAT_HISTORY: usize = 50;
+
+/// Duration the video ring must remain starved while playing before `PLAYBACK_STATE_BUFFERING`
+/// is emitted, avoiding transient single-frame handoff flicker.
+const VIDEO_BUFFERING_STARVATION_MS: u64 = 50;
+
+/// Returns `true` when `speed` deviates enough from `1.0x` to engage pitch-preserving
+/// [`WsolaTimeStretcher`] instead of low-latency linear resampling.
+#[inline]
+pub fn should_use_wsola(speed: f64) -> bool {
+    speed.is_finite()
+        && speed >= WSOLA_MIN_SPEED
+        && (speed - 1.0).abs() > WSOLA_ACTIVATION_THRESHOLD + 1e-9
+}
+
+/// Maps the active [`MasterClock`] state and video-ring starvation flag to the low-byte
+/// `PlayerUiSnapshot::playback_state` code (`PAUSED=0`, `PLAYING=1`, `SEEKING=2`, `BUFFERING=3`).
+#[inline]
+pub fn resolve_snapshot_playback_state(clock_state: PlaybackState, is_video_buffering: bool) -> u64 {
+    match clock_state {
+        PlaybackState::Seeking => PLAYBACK_STATE_SEEKING,
+        PlaybackState::Buffering => PLAYBACK_STATE_BUFFERING,
+        PlaybackState::Playing if is_video_buffering => PLAYBACK_STATE_BUFFERING,
+        PlaybackState::Playing => PLAYBACK_STATE_PLAYING,
+        PlaybackState::Paused => PLAYBACK_STATE_PAUSED,
+    }
+}
+
+/// Derives a deterministic 16-byte sender identifier from a username for [`ChatRecord`]
+/// attribution and per-sender `/vote` deduplication.
+fn derive_sender_id(username: &str) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in username.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= (b as u64).rotate_left(3);
+    }
+    id[..8].copy_from_slice(&h1.to_le_bytes());
+    id[8..].copy_from_slice(&h2.to_le_bytes());
+    id
+}
+
+/// Formats an [`ActivePoll`] live vote tally for chat display.
+fn format_poll_tally(poll: &ActivePoll) -> String {
+    let total: u32 = poll.votes.iter().sum();
+    let mut parts = Vec::with_capacity(poll.options.len());
+    for (idx, (opt, &count)) in poll.options.iter().zip(poll.votes.iter()).enumerate() {
+        parts.push(format!("{}. {} ({})", idx + 1, opt, count));
+    }
+    format!(
+        "📊 Poll: {} [{} total] — {}",
+        poll.question,
+        total,
+        parts.join(" | ")
+    )
+}
+
+/// Formats full-text search hits from [`ChatStore`] (`InvertedIndexFts`) for chat display.
+fn format_chat_search_results(query: &str, hits: &[SearchResult]) -> String {
+    if hits.is_empty() {
+        return format!("🔍 No chat messages matched \"{}\".", query);
+    }
+    const MAX_SHOWN: usize = 10;
+    let start = hits.len().saturating_sub(MAX_SHOWN);
+    let mut lines = Vec::with_capacity(MAX_SHOWN + 1);
+    lines.push(format!(
+        "🔍 Found {} match{} for \"{}\":",
+        hits.len(),
+        if hits.len() == 1 { "" } else { "es" },
+        query
+    ));
+    for hit in &hits[start..] {
+        let tc = format_timecode(hit.record.media_timestamp_ms);
+        let body = String::from_utf8_lossy(&hit.record.payload);
+        lines.push(format!("  [{}] {}: {}", tc, hit.record.sender_name, body));
+    }
+    lines.join("\n")
+}
 
 /// Commands delivered to the asynchronous audio streaming thread.
 #[derive(Debug, Clone)]
@@ -115,6 +214,7 @@ fn handle_audio_worker_command(
     speed: &mut f64,
     audio_delay_ms: &mut i64,
     resampler: &LinearResampler,
+    wsola: &mut WsolaTimeStretcher,
     clock: &MasterClock,
 ) -> bool {
     match cmd {
@@ -126,6 +226,7 @@ fn handle_audio_worker_command(
                 c.reset();
             }
             resampler.reset();
+            wsola.reset();
             // Smooth micro-fade-out of remaining front audio to eliminate DC offset clicks/pops
             if let Some((_, ref samples, _)) = pending_queue.front() {
                 let fade_len = samples.len().min(256);
@@ -169,12 +270,18 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::SetSpeed(spd) => {
             let clamped = spd.clamp(0.2, 4.0);
-            let was_bypass = (*speed - 1.0).abs() < 1e-4;
-            let now_active = (clamped - 1.0).abs() >= 1e-4;
-            if was_bypass && now_active {
+            let was_wsola = should_use_wsola(*speed);
+            let now_wsola = should_use_wsola(clamped);
+            let was_linear = !was_wsola && (*speed - 1.0).abs() >= 1e-4;
+            let now_linear = !now_wsola && (clamped - 1.0).abs() >= 1e-4;
+            if was_wsola != now_wsola {
+                wsola.reset();
+            }
+            if !was_linear && now_linear {
                 resampler.reset();
             }
             *speed = clamped;
+            wsola.set_speed(clamped);
             let _ = resampler.set_speed_ratio(clamped);
         }
         AudioWorkerCommand::SetAudioDelay(delay) => {
@@ -218,6 +325,7 @@ fn run_audio_sink_worker(
     let mut audio_delay_ms: i64 = 0;
     let resampler = LinearResampler::new(48_000, 48_000, 2)
         .expect("48kHz stereo LinearResampler initialization must succeed");
+    let mut wsola = WsolaTimeStretcher::new(48_000, 2);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(4096);
 
     while running.load(Ordering::Relaxed) {
@@ -237,6 +345,7 @@ fn run_audio_sink_worker(
                 &mut speed,
                 &mut audio_delay_ms,
                 &resampler,
+                &mut wsola,
                 &clock,
             ) {
                 return;
@@ -270,6 +379,7 @@ fn run_audio_sink_worker(
                     &mut speed,
                     &mut audio_delay_ms,
                     &resampler,
+                    &mut wsola,
                     &clock,
                 ) {
                     return;
@@ -329,8 +439,14 @@ fn run_audio_sink_worker(
                 equalizer.process_interleaved(&mut samples);
             }
 
-            // Continuous micro-speed / playback rate resampling (bypassed at 1.0x)
-            if (speed - 1.0).abs() >= 1e-4
+            // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
+            // low-latency linear resampling for subtle +/-4% PLL micro-speed steering;
+            // transparent passthrough at 1.0x.
+            if should_use_wsola(speed) {
+                resampled_buf.clear();
+                wsola.process(&samples, &mut resampled_buf);
+                std::mem::swap(&mut samples, &mut resampled_buf);
+            } else if (speed - 1.0).abs() >= 1e-4
                 && resampler.resample_into(&samples, &mut resampled_buf).is_ok()
             {
                 std::mem::swap(&mut samples, &mut resampled_buf);
@@ -388,10 +504,9 @@ fn format_track_info(track: &TrackInfo) -> String {
     parts.join(" - ")
 }
 
-/// Active media playback session managing dual demuxers, decoders, pooled RGBA frames, and subtitles.
+/// Active media playback session managing container demuxing, decoders, pooled RGBA frames, and subtitles.
 struct PlaybackSession {
     demuxer: UniversalDemuxer,
-    audio_demuxer: Option<UniversalDemuxer>,
     video_decoder: Option<UniversalVideoDecoder>,
     audio_decoder: Option<UniversalAudioDecoder>,
     video_track_id: Option<u64>,
@@ -403,7 +518,6 @@ struct PlaybackSession {
     subtitle_decoders: HashMap<u64, EmbeddedSubtitleDecoderEntry>,
     duration_ms: u64,
     eof_reached: bool,
-    audio_eof_reached: bool,
     pending_video_packets: VecDeque<DemuxPacket>,
     unsent_video_packet: Option<DemuxPacket>,
     video_eof_sent: bool,
@@ -414,6 +528,54 @@ struct PlaybackSession {
     video_metadata: syncverse_ui::gui::dialogs::VideoStreamMetadata,
     chapters: Vec<syncverse_demux::MediaChapter>,
     fallback_notice: Option<String>,
+}
+
+/// Outcome of an interruptible [`PlaybackSession::seek_preroll`] operation.
+enum SeekPrerollOutcome {
+    /// Preroll finished at `(landed_pts_ms, first_video_frame)`.
+    Completed(u64, Option<VideoFrameRGBA>),
+    /// A newer [`PlayerCommand::Seek`] superseded this seek mid-GOP.
+    SupersededBySeek(u64),
+    /// Aborted mid-GOP because `OpenFile`, `Stop`, or worker shutdown arrived.
+    Aborted,
+}
+
+/// Polls `command_rx` during seek preroll to abort superseded seeks mid-GOP without losing
+/// non-seek commands (which are preserved in FIFO order inside `deferred_commands`).
+fn poll_seek_interrupt(
+    command_rx: Option<&Receiver<PlayerCommand>>,
+    deferred_commands: Option<&mut VecDeque<PlayerCommand>>,
+    running: Option<&AtomicBool>,
+) -> Option<SeekPrerollOutcome> {
+    if let Some(flag) = running {
+        if !flag.load(Ordering::Relaxed) {
+            return Some(SeekPrerollOutcome::Aborted);
+        }
+    }
+    let (Some(rx), Some(deferred)) = (command_rx, deferred_commands) else {
+        return None;
+    };
+    let mut latest_seek: Option<u64> = None;
+    let mut aborted = false;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            PlayerCommand::Seek(ts) => {
+                latest_seek = Some(ts);
+            }
+            PlayerCommand::OpenFile(_) | PlayerCommand::Stop => {
+                deferred.push_back(cmd);
+                aborted = true;
+            }
+            other => {
+                deferred.push_back(other);
+            }
+        }
+    }
+    if aborted {
+        Some(SeekPrerollOutcome::Aborted)
+    } else {
+        latest_seek.map(SeekPrerollOutcome::SupersededBySeek)
+    }
 }
 
 impl PlaybackSession {
@@ -518,19 +680,7 @@ impl PlaybackSession {
             }
         });
 
-        // Open independent audio demuxer when both video and audio streams exist for <1ms track switch
-        let mut audio_demuxer = if video_track_id.is_some() && audio_track_id.is_some() {
-            UniversalDemuxer::open_file(path).ok()
-        } else {
-            None
-        };
-
-        if let Some(ref mut ad) = audio_demuxer {
-            ad.set_active_streams(None, audio_track_id, false);
-            demuxer.set_active_streams(video_track_id, None, true);
-        } else {
-            demuxer.set_active_streams(video_track_id, audio_track_id, true);
-        }
+        demuxer.set_active_streams(video_track_id, audio_track_id, true);
 
         let video_decoder = if let Some(ref track) = vt {
             if let Some(params) = demuxer.stream_parameters(track.track_id as usize) {
@@ -549,10 +699,9 @@ impl PlaybackSession {
             None
         };
 
-        let audio_demuxer_ref = audio_demuxer.as_ref().unwrap_or(&demuxer);
         let audio_decoder = if let Some(ref track) = at {
-            let tb = audio_demuxer_ref.stream_time_base(track.track_id as usize);
-            if let Some(params) = audio_demuxer_ref.stream_parameters(track.track_id as usize) {
+            let tb = demuxer.stream_time_base(track.track_id as usize);
+            if let Some(params) = demuxer.stream_parameters(track.track_id as usize) {
                 UniversalAudioDecoder::from_parameters(params, tb).ok()
             } else {
                 UniversalAudioDecoder::from_codec_name(
@@ -578,15 +727,14 @@ impl PlaybackSession {
                 .map(|d| d.decoder_description())
                 .or_else(|| vt.as_ref().map(|v| v.codec_id.clone())),
             frame_rate: video_frame_rate,
-            bit_depth: Some(8),
-            pixel_format: Some("yuv420p".to_string()),
+            bit_depth: vt.as_ref().and_then(|v| v.bit_depth).map(u32::from),
+            pixel_format: vt.as_ref().and_then(|v| v.pixel_format.clone()),
             timescale: Some(info.timescale),
         };
         let chapters = demuxer.chapters().to_vec();
 
         Ok(Self {
             demuxer,
-            audio_demuxer,
             video_decoder,
             audio_decoder,
             video_track_id,
@@ -598,13 +746,12 @@ impl PlaybackSession {
             subtitle_decoders,
             duration_ms,
             eof_reached: false,
-            audio_eof_reached: false,
             pending_video_packets: VecDeque::with_capacity(64),
             unsent_video_packet: None,
             video_eof_sent: false,
             last_demuxed_video_dts: None,
             last_demuxed_audio_pts_ms: None,
-            rgba_pool: RgbaFramePool::new(48),
+            rgba_pool: RgbaFramePool::new(12),
             video_fps: video_frame_rate,
             video_metadata,
             chapters,
@@ -651,7 +798,7 @@ impl PlaybackSession {
     /// Switches the active audio track to the specified `track_id`.
     ///
     /// Constructs a new `UniversalAudioDecoder` for the selected stream and updates
-    /// stream discard masks on the audio demuxer (if dedicated) or primary demuxer.
+    /// stream discard masks on the primary demuxer.
     fn select_audio_track(&mut self, track_id: u64) -> Result<String, CoreError> {
         let track = self
             .available_audio_tracks
@@ -660,32 +807,22 @@ impl PlaybackSession {
             .cloned()
             .ok_or_else(|| CoreError::Runtime(format!("Audio track ID {} not found", track_id)))?;
 
-        let tb = {
-            let source_demuxer = self.audio_demuxer.as_ref().unwrap_or(&self.demuxer);
-            source_demuxer.stream_time_base(track.track_id as usize)
-        };
-        let new_decoder = {
-            let source_demuxer = self.audio_demuxer.as_ref().unwrap_or(&self.demuxer);
-            if let Some(params) = source_demuxer.stream_parameters(track.track_id as usize) {
-                UniversalAudioDecoder::from_parameters(params, tb)?
-            } else {
-                UniversalAudioDecoder::from_codec_name(
-                    &track.codec_id,
-                    tb,
-                    track.codec_private.as_deref(),
-                )?
-            }
+        let tb = self.demuxer.stream_time_base(track.track_id as usize);
+        let new_decoder = if let Some(params) = self.demuxer.stream_parameters(track.track_id as usize)
+        {
+            UniversalAudioDecoder::from_parameters(params, tb)?
+        } else {
+            UniversalAudioDecoder::from_codec_name(
+                &track.codec_id,
+                tb,
+                track.codec_private.as_deref(),
+            )?
         };
 
         self.audio_decoder = Some(new_decoder);
         self.audio_track_id = Some(track_id);
-
-        if let Some(ref mut ad) = self.audio_demuxer {
-            ad.set_active_streams(None, Some(track_id), false);
-        } else {
-            self.demuxer
-                .set_active_streams(self.video_track_id, Some(track_id), true);
-        }
+        self.demuxer
+            .set_active_streams(self.video_track_id, Some(track_id), true);
 
         let desc = format_track_info(&track);
         Ok(desc)
@@ -751,14 +888,139 @@ impl PlaybackSession {
         sent_any
     }
 
+    /// Decodes the next single video frame in stream order without flushing the decoder
+    /// or re-seeking from the previous keyframe, enabling <5ms forward frame-stepping.
+    fn decode_next_video_frame(
+        &mut self,
+        subtitle_delay_ms: i64,
+        ui_event_tx: Option<&Sender<UiEvent>>,
+    ) -> Option<VideoFrameRGBA> {
+        let video_track_id = self.video_track_id?;
+        let mut frame_out: Option<VideoFrameRGBA> = None;
+
+        // 1. Check if the decoder already has a reordered frame ready in its output queue.
+        if let Some(ref mut vdec) = self.video_decoder {
+            if let Ok(Some(rgba)) = vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0) {
+                frame_out = Some(rgba);
+            }
+        }
+
+        // 2. Otherwise feed queued/demuxed video packets until exactly one frame emerges.
+        if frame_out.is_none() {
+            const MAX_STEP_VIDEO_PACKETS: usize = 64;
+            const MAX_STEP_TOTAL_PACKETS: usize = 256;
+            let mut video_packets_fed = 0usize;
+            let mut total_packets = 0usize;
+
+            while frame_out.is_none()
+                && video_packets_fed < MAX_STEP_VIDEO_PACKETS
+                && total_packets < MAX_STEP_TOTAL_PACKETS
+            {
+                let next_packet = if let Some(pkt) = self.unsent_video_packet.take() {
+                    Some(pkt)
+                } else if let Some(pkt) = self.pending_video_packets.pop_front() {
+                    Some(pkt)
+                } else if self.eof_reached {
+                    None
+                } else {
+                    match self.demuxer.read_packet() {
+                        Ok(Some(packet)) => {
+                            total_packets += 1;
+                            if packet.track_id == video_track_id {
+                                let pkt_dts = packet.dts_ms.unwrap_or(packet.pts_ms);
+                                self.last_demuxed_video_dts = Some(pkt_dts);
+                                Some(packet)
+                            } else {
+                                if let Some(entry) =
+                                    self.subtitle_decoders.get_mut(&packet.track_id)
+                                {
+                                    process_embedded_subtitle_packet(
+                                        entry,
+                                        &packet.data,
+                                        packet.pts_ms,
+                                        packet.duration_ms.unwrap_or(3000),
+                                        &mut self.available_subtitle_tracks,
+                                        self.selected_subtitle_track_index,
+                                        ui_event_tx,
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                        Ok(None) => {
+                            self.eof_reached = true;
+                            None
+                        }
+                        Err(_) => break,
+                    }
+                };
+
+                let Some(ref mut vdec) = self.video_decoder else {
+                    break;
+                };
+
+                match next_packet {
+                    Some(packet) => {
+                        video_packets_fed += 1;
+                        match vdec.try_send_packet_with_dts(
+                            &packet.data,
+                            packet.pts_ms,
+                            packet.dts_ms,
+                            packet.is_keyframe,
+                        ) {
+                            Ok(true) => {
+                                if let Ok(Some(rgba)) =
+                                    vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
+                                {
+                                    frame_out = Some(rgba);
+                                }
+                            }
+                            Ok(false) => {
+                                // Decoder buffer full (EAGAIN): pop one frame and retain packet for next step.
+                                if let Ok(Some(rgba)) =
+                                    vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
+                                {
+                                    frame_out = Some(rgba);
+                                    self.unsent_video_packet = Some(packet);
+                                } else {
+                                    self.unsent_video_packet = Some(packet);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    None => {
+                        if self.eof_reached && !self.video_eof_sent {
+                            let _ = vdec.send_eof();
+                            self.video_eof_sent = true;
+                        }
+                        if let Ok(Some(rgba)) = vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0) {
+                            frame_out = Some(rgba);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(ref mut frame) = frame_out {
+            let pts_ms = frame.pts_ms;
+            let active_sub = self
+                .selected_subtitle_track_index
+                .and_then(|idx| self.available_subtitle_tracks.get(idx));
+            composite_active_bitmap_subtitle(frame, active_sub, pts_ms, subtitle_delay_ms);
+        }
+
+        frame_out
+    }
+
     /// Performs synchronous random-access seek and keyframe preroll forward to `target_ms`.
     ///
     /// Never pops from `video_ring` (worker owns the producer side only). Decodes up to 600
     /// reference video packets into the `RgbaFramePool`, handles near-EOF draining safely, decodes
-    /// interleaved embedded subtitles, and prerolls up to 64 audio packets with unity gain.
-    ///
-    /// Returns `(actual_landed_pts, first_video_frame)` so the caller updates `MasterClock`
-    /// once and stamps `first_video_frame` with the final post-seek `seek_generation()`.
+    /// interleaved embedded subtitles, and checks `command_rx` mid-GOP so rapid scrubbing aborts
+    /// superseded seeks immediately without losing non-seek commands.
     #[allow(clippy::too_many_arguments)]
     fn seek_preroll(
         &mut self,
@@ -768,14 +1030,14 @@ impl PlaybackSession {
         audio_delay_ms: i64,
         subtitle_delay_ms: i64,
         ui_event_tx: Option<&Sender<UiEvent>>,
-    ) -> (u64, Option<VideoFrameRGBA>) {
+        command_rx: Option<&Receiver<PlayerCommand>>,
+        mut deferred_commands: Option<&mut VecDeque<PlayerCommand>>,
+        running: Option<&AtomicBool>,
+    ) -> SeekPrerollOutcome {
         self.pending_video_packets.clear();
         self.unsent_video_packet = None;
         self.video_eof_sent = false;
         let _ = self.demuxer.seek_to(target_ms);
-        if let Some(ref mut ad) = self.audio_demuxer {
-            let _ = ad.seek_to(target_ms);
-        }
         self.last_demuxed_video_dts = Some(target_ms);
         self.last_demuxed_audio_pts_ms = Some(target_ms);
 
@@ -789,7 +1051,6 @@ impl PlaybackSession {
             entry.decoder.flush();
         }
         self.eof_reached = false;
-        self.audio_eof_reached = false;
 
         let mut first_video_frame: Option<VideoFrameRGBA> = None;
         let mut last_drained_frame: Option<VideoFrameRGBA> = None;
@@ -801,6 +1062,13 @@ impl PlaybackSession {
         let mut packets_read = 0usize;
 
         while packets_read < MAX_TOTAL_READ_PACKETS {
+            if packets_read & 3 == 0 {
+                if let Some(interrupt) =
+                    poll_seek_interrupt(command_rx, deferred_commands.as_deref_mut(), running)
+                {
+                    return interrupt;
+                }
+            }
             match self.demuxer.read_packet() {
                 Ok(Some(packet)) => {
                     packets_read += 1;
@@ -858,9 +1126,7 @@ impl PlaybackSession {
                         } else {
                             self.pending_video_packets.push_back(packet);
                         }
-                    } else if self.audio_demuxer.is_none()
-                        && Some(packet.track_id) == self.audio_track_id
-                    {
+                    } else if Some(packet.track_id) == self.audio_track_id {
                         let dur = packet.duration_ms.unwrap_or(25);
                         let delayed_pts = (packet.pts_ms as i64 + audio_delay_ms).max(0) as u64;
                         if delayed_pts + dur >= target_ms {
@@ -894,9 +1160,7 @@ impl PlaybackSession {
                     }
 
                     let v_done = self.video_track_id.is_none() || first_video_frame.is_some();
-                    let a_done = self.audio_demuxer.is_some()
-                        || self.audio_track_id.is_none()
-                        || first_audio_sent;
+                    let a_done = self.audio_track_id.is_none() || first_audio_sent;
                     if v_done && a_done {
                         break;
                     }
@@ -907,6 +1171,12 @@ impl PlaybackSession {
                 }
                 Err(_) => break,
             }
+        }
+
+        if let Some(interrupt) =
+            poll_seek_interrupt(command_rx, deferred_commands.as_deref_mut(), running)
+        {
+            return interrupt;
         }
 
         // Near-EOF or extreme-GOP drain fallback so a valid frame is surfaced instead of blanking
@@ -930,6 +1200,15 @@ impl PlaybackSession {
                     self.video_eof_sent = false;
                     let mut fallback_pkts = 0usize;
                     while fallback_pkts < 64 {
+                        if fallback_pkts & 3 == 0 {
+                            if let Some(interrupt) = poll_seek_interrupt(
+                                command_rx,
+                                deferred_commands.as_deref_mut(),
+                                running,
+                            ) {
+                                return interrupt;
+                            }
+                        }
                         match self.demuxer.read_packet() {
                             Ok(Some(packet)) => {
                                 if Some(packet.track_id) == self.video_track_id {
@@ -983,59 +1262,10 @@ impl PlaybackSession {
             composite_active_bitmap_subtitle(frame, active_sub, pts_ms, subtitle_delay_ms);
         }
 
-        // Preroll independent audio demuxer (bounded <= 64 audio packets) aligned to landed PTS
-        if let (Some(ref mut ad), Some(audio_id), Some(ref mut adec)) = (
-            self.audio_demuxer.as_mut(),
-            self.audio_track_id,
-            self.audio_decoder.as_mut(),
-        ) {
-            let mut audio_packets = 0usize;
-            while audio_packets < 64 {
-                match ad.read_packet() {
-                    Ok(Some(packet)) => {
-                        if packet.track_id == audio_id {
-                            audio_packets += 1;
-                            self.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
-                            let dur = packet.duration_ms.unwrap_or(25);
-                            let delayed_pts = (packet.pts_ms as i64 + audio_delay_ms).max(0) as u64;
-                            if delayed_pts + dur >= actual_landed_pts {
-                                if let Ok(pcm_frames) =
-                                    adec.decode_packet_us(&packet.data, packet.pts_us)
-                                {
-                                    if Self::trim_and_send_audio_frames(
-                                        pcm_frames,
-                                        actual_landed_pts,
-                                        audio_delay_ms,
-                                        audio_tx,
-                                        audio_generation,
-                                    ) {
-                                        first_audio_sent = true;
-                                        if delayed_pts > actual_landed_pts.saturating_add(80) {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        self.audio_eof_reached = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            let _ = first_audio_sent;
-        }
-
-        (actual_landed_pts, first_video_frame)
+        SeekPrerollOutcome::Completed(actual_landed_pts, first_video_frame)
     }
 
     /// Performs non-disruptive audio track catch-up preroll without flushing video or resetting clock.
-    ///
-    /// When the dedicated `audio_demuxer` is present, seeks ONLY `audio_demuxer` in <1ms without
-    /// touching the primary demuxer, video decoder, or `pending_video_packets`. Falls back to
-    /// single-demuxer catch-up when `audio_demuxer` is absent.
     fn switch_audio_track_preroll(
         &mut self,
         current_pts: u64,
@@ -1043,53 +1273,6 @@ impl PlaybackSession {
         audio_generation: u64,
         audio_delay_ms: i64,
     ) {
-        if let (Some(ref mut ad), Some(audio_id), Some(ref mut adec)) = (
-            self.audio_demuxer.as_mut(),
-            self.audio_track_id,
-            self.audio_decoder.as_mut(),
-        ) {
-            let _ = ad.seek_to(current_pts);
-            self.audio_eof_reached = false;
-            self.last_demuxed_audio_pts_ms = Some(current_pts);
-
-            let mut packets_read = 0usize;
-            while packets_read < 64 {
-                match ad.read_packet() {
-                    Ok(Some(packet)) => {
-                        if packet.track_id != audio_id {
-                            continue;
-                        }
-                        packets_read += 1;
-                        self.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
-                        let dur = packet.duration_ms.unwrap_or(25);
-                        let delayed_pts = (packet.pts_ms as i64 + audio_delay_ms).max(0) as u64;
-                        if delayed_pts + dur >= current_pts {
-                            if let Ok(pcm_frames) =
-                                adec.decode_packet_us(&packet.data, packet.pts_us)
-                            {
-                                Self::trim_and_send_audio_frames(
-                                    pcm_frames,
-                                    current_pts,
-                                    audio_delay_ms,
-                                    audio_tx,
-                                    audio_generation,
-                                );
-                            }
-                            if delayed_pts > current_pts.saturating_add(120) {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        self.audio_eof_reached = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            return;
-        }
-
         let catchup_dts = self.last_demuxed_video_dts;
         let _ = self.demuxer.seek_to(current_pts);
         self.eof_reached = false;
@@ -1156,7 +1339,7 @@ impl PlaybackSession {
 fn push_video_frame_stamped(
     mut frame: VideoFrameRGBA,
     generation: u64,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, 32>,
+    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
     overflow_frame: &mut Option<VideoFrameRGBA>,
 ) -> bool {
     frame.set_generation(generation);
@@ -1179,7 +1362,7 @@ fn feed_video_packet_with_backpressure(
     active_subtitle_track: Option<&CommonSubtitleTrack>,
     subtitle_delay_ms: i64,
     generation: u64,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, 32>,
+    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
     overflow_frame: &mut Option<VideoFrameRGBA>,
 ) {
     let drain_ready = |vdec: &mut UniversalVideoDecoder,
@@ -1238,54 +1421,113 @@ fn feed_video_packet_with_backpressure(
     }
 }
 
-/// Synchronizes session seek preroll, `MasterClock` epoch update, stamped first frame push,
-/// and audio worker reset/pause state without ever calling `video_ring.try_pop()`.
+/// Synchronizes interruptible session seek preroll, `PLAYBACK_STATE_SEEKING` snapshot emission,
+/// `MasterClock` epoch update, stamped first frame push, and audio worker reset/pause state
+/// without ever calling `video_ring.try_pop()`.
 #[allow(clippy::too_many_arguments)]
 fn perform_session_seek(
     sess: &mut PlaybackSession,
     target_ms: u64,
     was_playing: bool,
     clock: &MasterClock,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, 32>,
+    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
     overflow_frame: &mut Option<VideoFrameRGBA>,
     audio_tx: &Sender<AudioWorkerCommand>,
     current_audio_generation: &mut u64,
     audio_delay_ms: i64,
     subtitle_delay_ms: i64,
     event_tx: &Sender<UiEvent>,
+    exchange: &TripleBufferSnapshotExchange,
+    last_published_snapshot: &mut PlayerUiSnapshot,
+    command_rx: Option<&Receiver<PlayerCommand>>,
+    mut deferred_commands: Option<&mut VecDeque<PlayerCommand>>,
+    running: Option<&AtomicBool>,
 ) -> u64 {
-    *overflow_frame = None;
-    let now = Instant::now();
-    clock.set_state(now, PlaybackState::Seeking);
+    let mut active_target = target_ms;
 
-    *current_audio_generation = current_audio_generation.wrapping_add(1);
-    let _ = audio_tx.send(AudioWorkerCommand::Reset);
+    loop {
+        *overflow_frame = None;
+        let now = Instant::now();
+        clock.set_state(now, PlaybackState::Seeking);
 
-    let (landed_pts, first_frame) = sess.seek_preroll(
-        target_ms,
-        audio_tx,
-        *current_audio_generation,
-        audio_delay_ms,
-        subtitle_delay_ms,
-        Some(event_tx),
-    );
+        // Immediately surface PLAYBACK_STATE_SEEKING (2) to UI while prerolling the GOP.
+        let mut seeking_snap = *last_published_snapshot;
+        seeking_snap.media_position_pts = active_target.saturating_mul(1_000_000);
+        seeking_snap.media_duration_pts = sess.duration_ms.saturating_mul(1_000_000);
+        seeking_snap.playback_state =
+            (seeking_snap.playback_state & !0xFF) | PLAYBACK_STATE_SEEKING;
+        *last_published_snapshot = seeking_snap;
+        exchange.publish(seeking_snap);
 
-    let resume_now = Instant::now();
-    clock.seek_to(landed_pts as f64, resume_now);
-    let current_gen = clock.seek_generation();
-    if let Some(frame) = first_frame {
-        let _ = push_video_frame_stamped(frame, current_gen, video_ring, overflow_frame);
+        *current_audio_generation = current_audio_generation.wrapping_add(1);
+        let _ = audio_tx.send(AudioWorkerCommand::Reset);
+
+        match sess.seek_preroll(
+            active_target,
+            audio_tx,
+            *current_audio_generation,
+            audio_delay_ms,
+            subtitle_delay_ms,
+            Some(event_tx),
+            command_rx,
+            deferred_commands.as_deref_mut(),
+            running,
+        ) {
+            SeekPrerollOutcome::SupersededBySeek(newer_target) => {
+                active_target = if sess.duration_ms > 0 {
+                    newer_target.min(sess.duration_ms)
+                } else {
+                    newer_target
+                };
+                continue;
+            }
+            SeekPrerollOutcome::Aborted => {
+                let abort_now = Instant::now();
+                let restored_state = if was_playing {
+                    clock.set_state(abort_now, PlaybackState::Playing);
+                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                    PLAYBACK_STATE_PLAYING
+                } else {
+                    clock.set_state(abort_now, PlaybackState::Paused);
+                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                    PLAYBACK_STATE_PAUSED
+                };
+                let mut done_snap = *last_published_snapshot;
+                done_snap.playback_state = (done_snap.playback_state & !0xFF) | restored_state;
+                *last_published_snapshot = done_snap;
+                exchange.publish(done_snap);
+                return active_target;
+            }
+            SeekPrerollOutcome::Completed(landed_pts, first_frame) => {
+                let resume_now = Instant::now();
+                clock.seek_to(landed_pts as f64, resume_now);
+                let current_gen = clock.seek_generation();
+                if let Some(frame) = first_frame {
+                    let _ =
+                        push_video_frame_stamped(frame, current_gen, video_ring, overflow_frame);
+                }
+
+                let restored_state = if was_playing {
+                    clock.set_state(resume_now, PlaybackState::Playing);
+                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                    PLAYBACK_STATE_PLAYING
+                } else {
+                    clock.set_state(resume_now, PlaybackState::Paused);
+                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                    PLAYBACK_STATE_PAUSED
+                };
+
+                let mut done_snap = *last_published_snapshot;
+                done_snap.media_position_pts = landed_pts.saturating_mul(1_000_000);
+                done_snap.media_duration_pts = sess.duration_ms.saturating_mul(1_000_000);
+                done_snap.playback_state = (done_snap.playback_state & !0xFF) | restored_state;
+                *last_published_snapshot = done_snap;
+                exchange.publish(done_snap);
+
+                return landed_pts;
+            }
+        }
     }
-
-    if was_playing {
-        clock.set_state(resume_now, PlaybackState::Playing);
-        let _ = audio_tx.send(AudioWorkerCommand::Resume);
-    } else {
-        clock.set_state(resume_now, PlaybackState::Paused);
-        let _ = audio_tx.send(AudioWorkerCommand::Pause);
-    }
-
-    landed_pts
 }
 
 fn current_file_memory(
@@ -1321,7 +1563,7 @@ pub fn run_playback_worker(
     audio_tx: Sender<AudioWorkerCommand>,
     event_tx: Sender<UiEvent>,
     exchange: Arc<TripleBufferSnapshotExchange>,
-    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, 32>>,
+    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>>,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
 ) {
@@ -1344,7 +1586,7 @@ pub fn run_playback_worker_with_dirs(
     audio_tx: Sender<AudioWorkerCommand>,
     event_tx: Sender<UiEvent>,
     exchange: Arc<TripleBufferSnapshotExchange>,
-    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, 32>>,
+    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>>,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
     user_dirs: Option<UserDirs>,
@@ -1369,7 +1611,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
     audio_tx: Sender<AudioWorkerCommand>,
     event_tx: Sender<UiEvent>,
     exchange: Arc<TripleBufferSnapshotExchange>,
-    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, 32>>,
+    video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>>,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
     user_dirs: Option<UserDirs>,
@@ -1399,6 +1641,35 @@ pub fn run_playback_worker_with_hw_and_dirs(
         resume_policy,
     );
     resume_tracker.set_remember_per_file(remember_per_file);
+
+    // Open persistent local chat store (syncplay_chat.bin + InvertedIndexFts) and replay recent history.
+    let mut chat_store = match user_dirs.as_ref() {
+        Some(dirs) => {
+            let _ = std::fs::create_dir_all(&dirs.state);
+            let chat_path = dirs.state.join("syncplay_chat.bin");
+            ChatStore::open(&chat_path).unwrap_or_else(|_| ChatStore::new_in_memory())
+        }
+        None => ChatStore::new_in_memory(),
+    };
+    {
+        let existing: Vec<ChatRecord> = chat_store.records().to_vec();
+        // Rebuild active poll/vote state from persisted commands before surfacing history.
+        for rec in &existing {
+            let body = String::from_utf8_lossy(&rec.payload);
+            let trimmed = body.trim();
+            if trimmed.starts_with("/poll") || parse_vote_command(trimmed).is_some() {
+                let _ = chat_store.dispatcher_mut().dispatch_for_sender(
+                    trimmed,
+                    Some(rec.media_timestamp_ms),
+                    rec.sender_id,
+                );
+            }
+        }
+        let start = existing.len().saturating_sub(MAX_RESTORED_CHAT_HISTORY);
+        for rec in existing.into_iter().skip(start) {
+            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+        }
+    }
 
     let mut session: Option<PlaybackSession> = None;
     let mut current_file_name: Option<String> = None;
@@ -1436,12 +1707,17 @@ pub fn run_playback_worker_with_hw_and_dirs(
     let mut speed: f64 = 1.0;
     let mut overflow_frame: Option<VideoFrameRGBA> = None;
     let mut last_snapshot_instant = Instant::now();
+    let mut last_published_snapshot = PlayerUiSnapshot::default();
+    let mut video_ring_starved_since: Option<Instant> = None;
+    let mut is_video_buffering: bool = false;
+    let mut deferred_commands: VecDeque<PlayerCommand> = VecDeque::new();
     let mut party_role = WatchPartyRole::None;
     let mut current_audio_generation: u64 = 0;
 
     while running.load(Ordering::Relaxed) {
-        // 1. Drain all pending UI commands, coalescing consecutive Seek commands
-        let mut command_batch = Vec::new();
+        // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
+        // coalescing consecutive Seek commands.
+        let mut command_batch: Vec<PlayerCommand> = deferred_commands.drain(..).collect();
         while let Ok(cmd) = command_rx.try_recv() {
             command_batch.push(cmd);
         }
@@ -1585,8 +1861,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
 
                             session = Some(new_session);
                             overflow_frame = None;
-                            current_audio_generation = current_audio_generation.wrapping_add(1);
-                            let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                            video_ring_starved_since = None;
+                            is_video_buffering = false;
 
                             let now = Instant::now();
                             clock.seek_to(0.0, now);
@@ -1615,6 +1891,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                             audio_delay_ms,
                                             subtitle_delay_ms,
                                             &event_tx,
+                                            &exchange,
+                                            &mut last_published_snapshot,
+                                            Some(&command_rx),
+                                            Some(&mut deferred_commands),
+                                            Some(&running),
                                         );
                                     }
                                 }
@@ -1654,13 +1935,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 monotonic_timestamp: 0,
                                 media_position_pts: 0,
                                 media_duration_pts: dur_ms * 1_000_000,
-                                playback_state: 1 | SNAPSHOT_FLAG_LOCAL_READY,
+                                playback_state: PLAYBACK_STATE_PLAYING | SNAPSHOT_FLAG_LOCAL_READY,
                                 pll_speed_ratio_q16: (speed * 65536.0) as u32,
                                 peer_count: 1,
                                 peers_ready: 1,
                                 room_sequence: 1,
                                 ..Default::default()
                             };
+                            last_published_snapshot = snap;
                             exchange.publish(snap);
                         }
                         Err(err) => {
@@ -1681,6 +1963,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_file_name = None;
                             current_file_size = 0;
                             current_media_hash = [0u8; 32];
+                            video_ring_starved_since = None;
+                            is_video_buffering = false;
                             clock.set_state(Instant::now(), PlaybackState::Paused);
                             clock.seek_to(0.0, Instant::now());
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
@@ -1688,9 +1972,10 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 monotonic_timestamp: 0,
                                 media_position_pts: 0,
                                 media_duration_pts: 0,
-                                playback_state: 0,
+                                playback_state: PLAYBACK_STATE_PAUSED,
                                 ..Default::default()
                             };
+                            last_published_snapshot = snap;
                             exchange.publish(snap);
                             let _ = event_tx.send(UiEvent::HudNotification {
                                 text: format!("Error opening {}: {}", fname, err),
@@ -1793,6 +2078,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 );
                             } else {
                                 overflow_frame = None;
@@ -1985,6 +2275,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         worker_start.elapsed().as_millis() as u64,
                     );
                     gate_blocked = false;
+                    video_ring_starved_since = None;
+                    is_video_buffering = false;
                     if let Some(ref mut sess) = session {
                         perform_session_seek(
                             sess,
@@ -1998,6 +2290,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             audio_delay_ms,
                             subtitle_delay_ms,
                             &event_tx,
+                            &exchange,
+                            &mut last_published_snapshot,
+                            Some(&command_rx),
+                            Some(&mut deferred_commands),
+                            Some(&running),
                         );
                     } else {
                         clock.seek_to(0.0, now);
@@ -2023,6 +2320,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 }
                 PlayerCommand::Seek(target_ms) => {
                     let was_playing = clock.is_playing();
+                    video_ring_starved_since = None;
+                    is_video_buffering = false;
                     let landed_pts = if let Some(ref mut sess) = session {
                         perform_session_seek(
                             sess,
@@ -2036,6 +2335,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             audio_delay_ms,
                             subtitle_delay_ms,
                             &event_tx,
+                            &exchange,
+                            &mut last_published_snapshot,
+                            Some(&command_rx),
+                            Some(&mut deferred_commands),
+                            Some(&running),
                         )
                     } else {
                         let now = Instant::now();
@@ -2321,14 +2625,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         .unwrap_or(0);
                     let media_ms = clock.current_pts(now).max(0.0) as u64;
 
-                    let sender_name = match &party_role {
-                        WatchPartyRole::Host { local_username, .. } => local_username.clone(),
-                        WatchPartyRole::Client { local_username, .. } => local_username.clone(),
-                        WatchPartyRole::None => std::env::var("USER").unwrap_or_else(|_| "You".to_string()),
-                    };
+                    let sender_name = get_sender_name(&party_role);
+                    let sender_id = derive_sender_id(&sender_name);
 
-                    let rec = ChatRecord::new_text(wall_ms, media_ms, [0u8; 16], sender_name, &text);
+                    let rec = ChatRecord::new_text(wall_ms, media_ms, sender_id, sender_name, &text);
                     let wire_bytes = rec.to_network_bytes();
+                    let _ = chat_store.append(&rec);
 
                     match &mut party_role {
                         WatchPartyRole::Host { server, .. } => {
@@ -2349,12 +2651,78 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
                     let media_ms = clock.current_pts(now).max(0.0) as u64;
+                    let trimmed_cmd = text.trim();
+
+                    // Local full-text chat search via ChatStore's InvertedIndexFts
+                    if let Some(rest) = trimmed_cmd
+                        .strip_prefix("/search")
+                        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                    {
+                        let query = rest.trim();
+                        let msg = if query.is_empty() {
+                            "Usage: /search <query>".to_string()
+                        } else {
+                            let hits = chat_store.search(query);
+                            format_chat_search_results(query, &hits)
+                        };
+                        let rec = RoomAnnouncement::create_record(wall_ms, media_ms, &msg);
+                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                        continue;
+                    }
+
+                    // Active poll voting via syncverse_chat::commands::parse_vote_command
+                    if parse_vote_command(trimmed_cmd).is_some() {
+                        let sender_name = get_sender_name(&party_role);
+                        let sender_id = derive_sender_id(&sender_name);
+                        match chat_store.dispatcher_mut().dispatch_for_sender(
+                            trimmed_cmd,
+                            Some(media_ms),
+                            sender_id,
+                        ) {
+                            Ok(DispatchAction::Poll(updated_poll)) => {
+                                let rec = ChatRecord::new_text(
+                                    wall_ms,
+                                    media_ms,
+                                    sender_id,
+                                    sender_name,
+                                    trimmed_cmd,
+                                );
+                                let wire_bytes = rec.to_network_bytes();
+                                let _ = chat_store.append(&rec);
+                                match &mut party_role {
+                                    WatchPartyRole::Host { server, .. } => {
+                                        let _ = server.broadcast_chat_message(&wire_bytes);
+                                    }
+                                    WatchPartyRole::Client { client, .. } => {
+                                        let _ = client
+                                            .send_chat_message_with_pts(&wire_bytes, media_ms);
+                                    }
+                                    WatchPartyRole::None => {}
+                                }
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                let tally = format_poll_tally(&updated_poll);
+                                let tally_rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &tally);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {}", err);
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
 
                     match SlashCommandParser::parse(&text, Some(media_ms)) {
                         Ok(ParsedSlashCommand::Seek { target_pts_ms }) => {
                             let duration = session.as_ref().map(|s| s.duration_ms).unwrap_or(u64::MAX);
                             let bounded_target = target_pts_ms.min(duration);
                             let was_playing = clock.is_playing();
+                            video_ring_starved_since = None;
+                            is_video_buffering = false;
                             let landed_pts = if let Some(ref mut sess) = session {
                                 perform_session_seek(
                                     sess,
@@ -2368,6 +2736,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 )
                             } else {
                                 overflow_frame = None;
@@ -2584,16 +2957,24 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let rec = RoomAnnouncement::create_record(wall_ms, media_ms, &report);
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                         }
-                        Ok(ParsedSlashCommand::Bookmark { .. })
-                        | Ok(ParsedSlashCommand::Clip { .. })
-                        | Ok(ParsedSlashCommand::Poll { .. }) => {
-                            let sender_name = match &party_role {
-                                WatchPartyRole::Host { local_username, .. } => local_username.clone(),
-                                WatchPartyRole::Client { local_username, .. } => local_username.clone(),
-                                WatchPartyRole::None => std::env::var("USER").unwrap_or_else(|_| "You".to_string()),
-                            };
-                            let rec = ChatRecord::new_text(wall_ms, media_ms, [0u8; 16], sender_name, &text);
+                        Ok(parsed @ ParsedSlashCommand::Bookmark { .. })
+                        | Ok(parsed @ ParsedSlashCommand::Clip { .. })
+                        | Ok(parsed @ ParsedSlashCommand::Poll { .. }) => {
+                            let dispatched = chat_store
+                                .dispatcher_mut()
+                                .dispatch_parsed(&parsed, Some(media_ms))
+                                .ok();
+                            let sender_name = get_sender_name(&party_role);
+                            let sender_id = derive_sender_id(&sender_name);
+                            let rec = ChatRecord::new_text(
+                                wall_ms,
+                                media_ms,
+                                sender_id,
+                                sender_name,
+                                &text,
+                            );
                             let wire_bytes = rec.to_network_bytes();
+                            let _ = chat_store.append(&rec);
                             match &mut party_role {
                                 WatchPartyRole::Host { server, .. } => {
                                     let _ = server.broadcast_chat_message(&wire_bytes);
@@ -2604,6 +2985,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 WatchPartyRole::None => {}
                             }
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            if let Some(DispatchAction::Poll(poll)) = dispatched {
+                                let tally = format_poll_tally(&poll);
+                                let tally_rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &tally);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                            }
                         }
                         Err(err) => {
                             let err_msg = format!("❌ Command Error: {}", err);
@@ -2897,7 +3284,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![RoomMember::with_media(
                         local_name,
                         true,
-                        true,
+                        false,
                         0.0,
                         current_file_name.clone(),
                         dur_ms,
@@ -2925,6 +3312,10 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             WatchPartyRole::Client { .. } => StepRole::Client,
                             WatchPartyRole::None => StepRole::Solo,
                         };
+                        let current_clock_pts = clock.current_pts(now).max(0.0) as u64;
+                        if pts_hist.as_slice().is_empty() {
+                            pts_hist.push(current_clock_pts);
+                        }
                         let fps = sess.video_fps.unwrap_or(0.0);
                         match plan_step_for_role(
                             role,
@@ -2940,10 +3331,113 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 });
                             }
                             Ok(StepPlan::NoOp) => {}
-                            Ok(StepPlan::PresentNextDecoded {
-                                fallback_target_ms: target_ms,
-                            })
-                            | Ok(StepPlan::SeekExact { target_ms }) => {
+                            Ok(StepPlan::PresentNextDecoded { fallback_target_ms }) => {
+                                video_ring_starved_since = None;
+                                is_video_buffering = false;
+                                if clock.is_playing() {
+                                    clock.set_state(now, PlaybackState::Paused);
+                                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                }
+                                let current_pts = pts_hist
+                                    .as_slice()
+                                    .last()
+                                    .copied()
+                                    .unwrap_or(current_clock_pts);
+                                let frame_dur = estimate_frame_ms(pts_hist.as_slice(), fps);
+                                let max_fast_jump = frame_dur.saturating_mul(3).max(120);
+
+                                // Fast-path (<5ms): check already-decoded overflow frame or decode
+                                // the next single frame directly without flushing or keyframe re-seek.
+                                let fast_frame = match overflow_frame.take() {
+                                    Some(f)
+                                        if f.pts_ms > current_pts
+                                            && f.pts_ms <= current_pts.saturating_add(max_fast_jump) =>
+                                    {
+                                        Some(f)
+                                    }
+                                    _ => {
+                                        let mut candidate = None;
+                                        // Advance past any already-displayed frame without flushing.
+                                        for _ in 0..4 {
+                                            let Some(f) = sess.decode_next_video_frame(
+                                                subtitle_delay_ms,
+                                                Some(&event_tx),
+                                            ) else {
+                                                break;
+                                            };
+                                            if f.pts_ms > current_pts {
+                                                if f.pts_ms
+                                                    <= current_pts.saturating_add(max_fast_jump)
+                                                {
+                                                    candidate = Some(f);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        candidate
+                                    }
+                                };
+
+                                let landed = if let Some(frame) = fast_frame {
+                                    let landed_pts = frame.pts_ms;
+                                    let step_now = Instant::now();
+                                    clock.seek_to(landed_pts as f64, step_now);
+                                    clock.set_state(step_now, PlaybackState::Paused);
+                                    let step_gen = clock.seek_generation();
+                                    current_audio_generation =
+                                        current_audio_generation.wrapping_add(1);
+                                    let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                    let _ = push_video_frame_stamped(
+                                        frame,
+                                        step_gen,
+                                        &video_ring,
+                                        &mut overflow_frame,
+                                    );
+                                    let mut step_snap = last_published_snapshot;
+                                    step_snap.media_position_pts =
+                                        landed_pts.saturating_mul(1_000_000);
+                                    step_snap.media_duration_pts =
+                                        sess.duration_ms.saturating_mul(1_000_000);
+                                    step_snap.playback_state =
+                                        (step_snap.playback_state & !0xFF) | PLAYBACK_STATE_PAUSED;
+                                    last_published_snapshot = step_snap;
+                                    exchange.publish(step_snap);
+                                    landed_pts
+                                } else {
+                                    perform_session_seek(
+                                        sess,
+                                        fallback_target_ms,
+                                        false,
+                                        &clock,
+                                        &video_ring,
+                                        &mut overflow_frame,
+                                        &audio_tx,
+                                        &mut current_audio_generation,
+                                        audio_delay_ms,
+                                        subtitle_delay_ms,
+                                        &event_tx,
+                                        &exchange,
+                                        &mut last_published_snapshot,
+                                        Some(&command_rx),
+                                        Some(&mut deferred_commands),
+                                        Some(&running),
+                                    )
+                                };
+
+                                pts_hist.push(landed);
+                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                    server.set_media_state(landed, speed, true);
+                                    let _ = server.broadcast_room_state();
+                                }
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: format!("Frame @ {} ms", landed),
+                                    timestamp: Instant::now(),
+                                });
+                            }
+                            Ok(StepPlan::SeekExact { target_ms }) => {
+                                video_ring_starved_since = None;
+                                is_video_buffering = false;
                                 let landed = perform_session_seek(
                                     sess,
                                     target_ms,
@@ -2956,6 +3450,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 );
                                 pts_hist.push(landed);
                                 if let WatchPartyRole::Host { server, .. } = &mut party_role {
@@ -3014,6 +3513,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     if let Some(target_ms) = pending_resume_pos_ms.take() {
                         if matches!(party_role, WatchPartyRole::None) {
                             if let Some(ref mut sess) = session {
+                                video_ring_starved_since = None;
+                                is_video_buffering = false;
                                 perform_session_seek(
                                     sess,
                                     target_ms,
@@ -3026,6 +3527,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 );
                             }
                         }
@@ -3260,9 +3766,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     } else {
                                         sess.pending_video_packets.push_back(packet);
                                     }
-                                } else if sess.audio_demuxer.is_none()
-                                    && Some(packet.track_id) == sess.audio_track_id
-                                {
+                                } else if Some(packet.track_id) == sess.audio_track_id {
                                     sess.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
                                     if let Some(ref mut adec) = sess.audio_decoder {
                                         if let Ok(pcm_frames) =
@@ -3352,53 +3856,6 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                     }
                 }
-
-                // Feed independent audio demuxer (bounded read-ahead <= 500ms ahead of master clock)
-                if let (Some(ref mut ad), Some(audio_id), Some(ref mut adec)) = (
-                    sess.audio_demuxer.as_mut(),
-                    sess.audio_track_id,
-                    sess.audio_decoder.as_mut(),
-                ) {
-                    if !sess.audio_eof_reached {
-                        let target_audio_pts =
-                            clock.current_pts(Instant::now()).max(0.0) as u64 + 500;
-                        let mut audio_pkts = 0usize;
-                        while audio_pkts < 32
-                            && sess.last_demuxed_audio_pts_ms.unwrap_or(0) < target_audio_pts
-                        {
-                            match ad.read_packet() {
-                                Ok(Some(packet)) => {
-                                    if packet.track_id != audio_id {
-                                        continue;
-                                    }
-                                    audio_pkts += 1;
-                                    did_work = true;
-                                    sess.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
-                                    if let Ok(pcm_frames) =
-                                        adec.decode_packet_us(&packet.data, packet.pts_us)
-                                    {
-                                        for pcm in pcm_frames {
-                                            if !pcm.samples.is_empty() {
-                                                let _ = audio_tx.send(
-                                                    AudioWorkerCommand::TimestampedSamples {
-                                                        pts_ms: pcm.pts_ms,
-                                                        samples: pcm.samples,
-                                                        generation: current_audio_generation,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(None) => {
-                                    sess.audio_eof_reached = true;
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -3446,6 +3903,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     match ctrl.action {
                         PeerControlAction::Seek => {
                             let was_playing = clock.is_playing();
+                            video_ring_starved_since = None;
+                            is_video_buffering = false;
                             let landed_pts = if let Some(ref mut sess) = session {
                                 perform_session_seek(
                                     sess,
@@ -3459,6 +3918,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 )
                             } else {
                                 clock.seek_to(ctrl.media_pts_ms as f64, ctrl_now);
@@ -3562,6 +4026,28 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 let chat_msgs = server.poll_chat_messages();
                 for msg in chat_msgs {
                     let rec = ChatRecord::from_chat_message(&msg);
+                    let _ = chat_store.append(&rec);
+                    let body = String::from_utf8_lossy(&rec.payload);
+                    let trimmed = body.trim();
+                    let poll_tally = if trimmed.starts_with("/poll")
+                        || parse_vote_command(trimmed).is_some()
+                    {
+                        let sender_id = if rec.sender_id == [0u8; 16] {
+                            derive_sender_id(&rec.sender_name)
+                        } else {
+                            rec.sender_id
+                        };
+                        chat_store
+                            .dispatcher_mut()
+                            .dispatch_for_sender(trimmed, Some(rec.media_timestamp_ms), sender_id)
+                            .ok()
+                            .and_then(|action| match action {
+                                DispatchAction::Poll(poll) => Some(format_poll_tally(&poll)),
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
                     for addr in server.clients().keys() {
                         if !client_names.contains_key(addr)
                             || client_names.get(addr).map(|s| s.starts_with("Peer-")).unwrap_or(false)
@@ -3569,7 +4055,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             client_names.insert(*addr, rec.sender_name.clone());
                         }
                     }
+                    let tally_wall = rec.wall_timestamp_utc_ms;
+                    let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                    if let Some(tally) = poll_tally {
+                        let tally_rec =
+                            RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
+                        let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                    }
                 }
 
                 // Process pending reactions
@@ -3864,6 +4357,22 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     nat_mux = None;
                     resume_tracker.set_in_party(false);
                     gate_blocked = false;
+                    let local_name = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
+                    let dur_ms = session.as_ref().map(|s| s.duration_ms);
+                    let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![RoomMember::with_media(
+                        local_name,
+                        true,
+                        false,
+                        0.0,
+                        current_file_name.clone(),
+                        dur_ms,
+                        if session.is_some() {
+                            Some(current_file_size)
+                        } else {
+                            None
+                        },
+                        local_ready,
+                    )]));
                     continue;
                 }
 
@@ -3871,10 +4380,39 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 let chat_msgs = client.poll_chat_messages();
                 for msg in chat_msgs {
                     let rec = ChatRecord::from_chat_message(&msg);
+                    let _ = chat_store.append(&rec);
+                    let body = String::from_utf8_lossy(&rec.payload);
+                    let trimmed = body.trim();
+                    let poll_tally = if trimmed.starts_with("/poll")
+                        || parse_vote_command(trimmed).is_some()
+                    {
+                        let sender_id = if rec.sender_id == [0u8; 16] {
+                            derive_sender_id(&rec.sender_name)
+                        } else {
+                            rec.sender_id
+                        };
+                        chat_store
+                            .dispatcher_mut()
+                            .dispatch_for_sender(trimmed, Some(rec.media_timestamp_ms), sender_id)
+                            .ok()
+                            .and_then(|action| match action {
+                                DispatchAction::Poll(poll) => Some(format_poll_tally(&poll)),
+                                _ => None,
+                            })
+                    } else {
+                        None
+                    };
                     if *host_username == "Host" && rec.sender_name != *local_username {
                         *host_username = rec.sender_name.clone();
                     }
+                    let tally_wall = rec.wall_timestamp_utc_ms;
+                    let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                    if let Some(tally) = poll_tally {
+                        let tally_rec =
+                            RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
+                        let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                    }
                 }
 
                 // Process pending reactions
@@ -3912,6 +4450,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             (room_state.tau_ref_media_ms as i64 - local_pts_ms as i64).unsigned_abs();
                         if drift_ms > 25 {
                             if let Some(ref mut sess) = session {
+                                video_ring_starved_since = None;
+                                is_video_buffering = false;
                                 perform_session_seek(
                                     sess,
                                     room_state.tau_ref_media_ms,
@@ -3924,6 +4464,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     audio_delay_ms,
                                     subtitle_delay_ms,
                                     &event_tx,
+                                    &exchange,
+                                    &mut last_published_snapshot,
+                                    Some(&command_rx),
+                                    Some(&mut deferred_commands),
+                                    Some(&running),
                                 );
                             } else {
                                 clock.seek_to(room_state.tau_ref_media_ms as f64, now);
@@ -3957,6 +4502,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             ) {
                                 let was_playing = clock.is_playing();
                                 if let Some(ref mut sess) = session {
+                                    video_ring_starved_since = None;
+                                    is_video_buffering = false;
                                     perform_session_seek(
                                         sess,
                                         target_pts_ms,
@@ -3969,6 +4516,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         audio_delay_ms,
                                         subtitle_delay_ms,
                                         &event_tx,
+                                        &exchange,
+                                        &mut last_published_snapshot,
+                                        Some(&command_rx),
+                                        Some(&mut deferred_commands),
+                                        Some(&running),
                                     );
                                 } else {
                                     clock.seek_to(target_pts_ms as f64, now);
@@ -4105,6 +4657,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
             if dur_ms > 0 && current_pts_ms >= dur_ms as f64 {
                 if is_loop_enabled {
                     if let Some(ref mut sess) = session {
+                        video_ring_starved_since = None;
+                        is_video_buffering = false;
                         perform_session_seek(
                             sess,
                             0,
@@ -4117,6 +4671,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             audio_delay_ms,
                             subtitle_delay_ms,
                             &event_tx,
+                            &exchange,
+                            &mut last_published_snapshot,
+                            Some(&command_rx),
+                            Some(&mut deferred_commands),
+                            Some(&running),
                         );
                     } else {
                         clock.seek_to(0.0, now);
@@ -4265,7 +4824,32 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 ),
             };
 
-            let mut playback_state_flags = if is_playing { 1 } else { 0 };
+            // Detect video ring starvation during active playback to surface PLAYBACK_STATE_BUFFERING (3)
+            // and automatically restore PLAYING (1) or PAUSED (0) once frames refill or playback pauses.
+            let ring_starved = is_playing
+                && session
+                    .as_ref()
+                    .is_some_and(|s| s.video_track_id.is_some() && !s.eof_reached)
+                && video_ring.is_empty()
+                && overflow_frame.is_none();
+            if ring_starved {
+                let since = *video_ring_starved_since.get_or_insert(now);
+                if now.duration_since(since) >= Duration::from_millis(VIDEO_BUFFERING_STARVATION_MS)
+                {
+                    is_video_buffering = true;
+                }
+            } else {
+                video_ring_starved_since = None;
+                is_video_buffering = false;
+            }
+
+            let clock_state = if is_playing {
+                clock.state()
+            } else {
+                PlaybackState::Paused
+            };
+            let mut playback_state_flags =
+                resolve_snapshot_playback_state(clock_state, is_video_buffering);
             if gate_blocked {
                 playback_state_flags |= SNAPSHOT_FLAG_GATE_BLOCKED;
             }
@@ -4298,6 +4882,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 peers_ready,
                 room_sequence: 1,
             };
+            last_published_snapshot = snap;
             exchange.publish(snap);
 
             if session.is_some() {
@@ -4382,7 +4967,7 @@ pub fn launch_desktop_player_app_with_hwdec(
     hwdec: Option<HwdecConfig>,
 ) -> Result<(), CoreError> {
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, VIDEO_RING_CAPACITY>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
@@ -4664,5 +5249,177 @@ mod tests {
         }
         assert!(target_reset_to_zero);
         assert_eq!(current_pts_ms, 0.0);
+    }
+
+    #[test]
+    fn test_wsola_activation_threshold_and_pll_separation() {
+        // Unity and subtle +/-4% watch-party PLL steering stay on linear resampler
+        assert!(!should_use_wsola(1.0));
+        assert!(!should_use_wsola(0.96));
+        assert!(!should_use_wsola(1.04));
+        assert!(!should_use_wsola(1.05));
+        assert!(!should_use_wsola(0.95));
+
+        // User playback speeds engage pitch-preserving WSOLA
+        assert!(should_use_wsola(0.25));
+        assert!(should_use_wsola(0.5));
+        assert!(should_use_wsola(0.75));
+        assert!(should_use_wsola(1.25));
+        assert!(should_use_wsola(1.5));
+        assert!(should_use_wsola(2.0));
+        assert!(should_use_wsola(4.0));
+
+        // Edge / invalid inputs never engage WSOLA
+        assert!(!should_use_wsola(0.2));
+        assert!(!should_use_wsola(f64::NAN));
+        assert!(!should_use_wsola(f64::INFINITY));
+    }
+
+    #[test]
+    fn test_resolve_snapshot_playback_state_transitions() {
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Paused, false),
+            PLAYBACK_STATE_PAUSED
+        );
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Paused, true),
+            PLAYBACK_STATE_PAUSED
+        );
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Playing, false),
+            PLAYBACK_STATE_PLAYING
+        );
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Playing, true),
+            PLAYBACK_STATE_BUFFERING
+        );
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Seeking, false),
+            PLAYBACK_STATE_SEEKING
+        );
+        assert_eq!(
+            resolve_snapshot_playback_state(PlaybackState::Buffering, false),
+            PLAYBACK_STATE_BUFFERING
+        );
+    }
+
+    #[test]
+    fn test_poll_seek_interrupt_coalesces_seeks_and_preserves_other_commands() {
+        let (tx, rx) = channel::<PlayerCommand>();
+        let mut deferred = VecDeque::new();
+        let running = AtomicBool::new(true);
+
+        // No pending commands -> None
+        assert!(poll_seek_interrupt(Some(&rx), Some(&mut deferred), Some(&running)).is_none());
+
+        // Interleaved seeks and non-seek commands -> returns latest seek and preserves non-seeks
+        tx.send(PlayerCommand::SetVolume(0.7)).unwrap();
+        tx.send(PlayerCommand::Seek(10_000)).unwrap();
+        tx.send(PlayerCommand::ToggleMute).unwrap();
+        tx.send(PlayerCommand::Seek(25_000)).unwrap();
+        tx.send(PlayerCommand::Seek(42_000)).unwrap();
+
+        match poll_seek_interrupt(Some(&rx), Some(&mut deferred), Some(&running)) {
+            Some(SeekPrerollOutcome::SupersededBySeek(ts)) => assert_eq!(ts, 42_000),
+            _ => panic!("expected SupersededBySeek(42_000)"),
+        }
+        assert_eq!(deferred.len(), 2);
+        assert!(matches!(deferred.pop_front(), Some(PlayerCommand::SetVolume(_))));
+        assert!(matches!(deferred.pop_front(), Some(PlayerCommand::ToggleMute)));
+
+        // Stop aborts in-flight seek and queues Stop
+        tx.send(PlayerCommand::Seek(50_000)).unwrap();
+        tx.send(PlayerCommand::Stop).unwrap();
+        assert!(matches!(
+            poll_seek_interrupt(Some(&rx), Some(&mut deferred), Some(&running)),
+            Some(SeekPrerollOutcome::Aborted)
+        ));
+        assert!(matches!(deferred.pop_front(), Some(PlayerCommand::Stop)));
+
+        // Shutdown flag aborts immediately
+        running.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            poll_seek_interrupt(Some(&rx), Some(&mut deferred), Some(&running)),
+            Some(SeekPrerollOutcome::Aborted)
+        ));
+    }
+
+    #[test]
+    fn test_handle_audio_worker_command_switches_wsola_and_resampler() {
+        let mut sink: Box<dyn AudioSink> =
+            Box::new(crate::audio_sink::NullAudioSink::default_48k_stereo());
+        let mut local_gen = 0u64;
+        let mut pending = VecDeque::new();
+        let mut needs_fade_in = false;
+        let mut eq = syncverse_codecs::audio::AudioEqualizer10Band::default();
+        let mut comp = None;
+        let mut pan = 0.0f32;
+        let mut vol = 1.0f32;
+        let mut muted = false;
+        let mut speed = 1.0f64;
+        let mut delay_ms = 0i64;
+        let resampler = LinearResampler::new(48_000, 48_000, 2).unwrap();
+        let mut wsola = WsolaTimeStretcher::new(48_000, 2);
+        let clock = MasterClock::new(0.0, 1.0, PlaybackState::Playing);
+
+        assert!(handle_audio_worker_command(
+            AudioWorkerCommand::SetSpeed(1.5),
+            &mut sink,
+            &mut local_gen,
+            &mut pending,
+            &mut needs_fade_in,
+            &mut eq,
+            &mut comp,
+            &mut pan,
+            &mut vol,
+            &mut muted,
+            &mut speed,
+            &mut delay_ms,
+            &resampler,
+            &mut wsola,
+            &clock,
+        ));
+        assert!((speed - 1.5).abs() < 1e-6);
+        assert!((wsola.speed() - 1.5).abs() < 1e-6);
+        assert!(should_use_wsola(speed));
+
+        assert!(handle_audio_worker_command(
+            AudioWorkerCommand::SetSpeed(1.03),
+            &mut sink,
+            &mut local_gen,
+            &mut pending,
+            &mut needs_fade_in,
+            &mut eq,
+            &mut comp,
+            &mut pan,
+            &mut vol,
+            &mut muted,
+            &mut speed,
+            &mut delay_ms,
+            &resampler,
+            &mut wsola,
+            &clock,
+        ));
+        assert!(!should_use_wsola(speed));
+
+        assert!(handle_audio_worker_command(
+            AudioWorkerCommand::Reset,
+            &mut sink,
+            &mut local_gen,
+            &mut pending,
+            &mut needs_fade_in,
+            &mut eq,
+            &mut comp,
+            &mut pan,
+            &mut vol,
+            &mut muted,
+            &mut speed,
+            &mut delay_ms,
+            &resampler,
+            &mut wsola,
+            &clock,
+        ));
+        assert_eq!(local_gen, 1);
+        assert!(needs_fade_in);
     }
 }

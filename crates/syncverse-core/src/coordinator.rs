@@ -412,7 +412,7 @@ impl PlayerCoordinator {
         let normalized = normalize_target_path(target);
         let path = Path::new(&normalized);
 
-        let video_ring = SpscRingBuffer::<VideoFrameRGBA, 32>::new();
+        let video_ring = SpscRingBuffer::<VideoFrameRGBA, 8>::new();
         let audio_ring = SpscRingBuffer::<AudioFramePCM, 64>::new();
         let audio_pacer = AudioPacer::default_48k_stereo().map_err(CoreError::Clock)?;
         let mut audio_sink = AutoAudioSink::new();
@@ -625,7 +625,7 @@ impl PlayerCoordinator {
         };
 
 
-        let video_ring = SpscRingBuffer::<VideoFrameRGBA, 32>::new();
+        let video_ring = SpscRingBuffer::<VideoFrameRGBA, 8>::new();
         let audio_ring = SpscRingBuffer::<AudioFramePCM, 64>::new();
         let audio_pacer = AudioPacer::default_48k_stereo().map_err(CoreError::Clock)?;
         let mut audio_sink = AutoAudioSink::new();

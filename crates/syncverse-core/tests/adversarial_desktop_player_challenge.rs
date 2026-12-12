@@ -371,7 +371,7 @@ fn test_end_to_end_media_playback_with_subtitles() {
 
     // 4. Spawn background playback coordinator worker thread
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
@@ -678,7 +678,7 @@ fn test_media_without_subtitles_graceful_handling() {
 
     // 3. Test background worker OpenFile on media with no subtitles
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
@@ -853,7 +853,7 @@ fn test_e2e_audio_playback_after_seek_and_track_switch() {
     }
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
@@ -1017,7 +1017,7 @@ fn test_real_user_video_seek_10_minutes() {
     }
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
@@ -1139,7 +1139,7 @@ fn test_real_user_video_paused_seek_and_unpause() {
     }
 
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
@@ -1275,7 +1275,7 @@ fn test_high_bitrate_seek_av_alignment() {
 
     // 2. Verify end-to-end playback worker audio streaming resumption post-seek
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();

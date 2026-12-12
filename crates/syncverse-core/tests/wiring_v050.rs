@@ -98,7 +98,7 @@ fn wp4_settings_resume_and_per_file_restore_via_worker() {
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
@@ -238,7 +238,7 @@ fn wp4_in_party_suppresses_resume_offer() {
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
@@ -328,7 +328,7 @@ fn wp5_step_frame_uses_stream_fps_and_blocks_party_client() {
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
@@ -415,7 +415,7 @@ fn wp1_hwdec_policy_reaches_session_open_and_fallback_toast() {
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
@@ -471,7 +471,7 @@ fn wp3_connect_unreachable_never_emits_connected() {
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
@@ -536,7 +536,7 @@ fn wp2_punch_peer_validates_address_and_party_state() {
     let (audio_tx, _audio_rx) = channel::<AudioWorkerCommand>();
     let (event_tx, event_rx) = channel::<UiEvent>();
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 8>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let running = Arc::new(AtomicBool::new(true));
 
