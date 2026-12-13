@@ -113,9 +113,9 @@ impl MasterClock {
     /// Non-finite or negative `initial_pts_ms` is clamped to `0.0`; non-finite or out-of-range
     /// `initial_speed` is clamped to `[MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED]` (fallback `1.0`).
     pub fn new(initial_pts_ms: f64, initial_speed: f64, initial_state: PlaybackState) -> Self {
-        let epoch = Instant::now();
         let safe_pts = sanitize_pts(initial_pts_ms, 0.0);
         let safe_speed = sanitize_speed(initial_speed, 1.0);
+        let epoch = Instant::now();
         Self {
             epoch,
             seq: AtomicUsize::new(0),
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn test_master_clock_c0_continuity() {
         let clock = MasterClock::new(10000.0, 1.0, PlaybackState::Playing);
-        let t0 = Instant::now();
+        let t0 = clock.epoch;
 
         let pts_before = clock.current_pts(t0);
         assert!((pts_before - 10000.0).abs() < 1e-3);
