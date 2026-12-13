@@ -598,6 +598,7 @@ fn test_empty_viewport_click_is_instant_and_welcome_hub_renders_compactly() {
             let hub = WelcomeHubContext {
                 recent_files: &recents,
                 loading_filename: None,
+                ..Default::default()
             };
             let _ = vp.show_with_hub_and_context_menu(ui, hub, |_| {});
         },
@@ -637,6 +638,7 @@ fn test_empty_viewport_click_is_instant_and_welcome_hub_renders_compactly() {
                 WelcomeHubContext {
                     recent_files: &recents,
                     loading_filename: None,
+                    ..Default::default()
                 },
                 |_| {},
             );

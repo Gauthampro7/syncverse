@@ -766,6 +766,21 @@ impl PlaybackControlsBar {
             state.hovered_seek_pts_ms = None;
         }
 
+        // Focus-loss seekbar drag guard: if the window loses OS focus (e.g. Alt-Tab)
+        // mid-scrub, commit and release the active drag cleanly so it never gets stuck.
+        if !ui.ctx().input(|i| i.focused) {
+            if let Some(drag_pts) = state.drag_pts_ms.take() {
+                if has_seekable_media {
+                    let final_pts = state.debouncer.on_release_instant(drag_pts, now);
+                    state.pending_seek_ms = Some((final_pts, now));
+                    actions.push(ControlsBarAction::Seek(final_pts));
+                }
+            }
+            state.hover_pts_ms = None;
+            state.hovered_seek_pts_ms = None;
+            return actions;
+        }
+
         // Drag scrubbing (10 Hz debounced)
         if response.dragged() && has_seekable_media {
             state.on_user_activity(now);

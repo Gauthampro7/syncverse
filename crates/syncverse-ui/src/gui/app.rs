@@ -19,15 +19,17 @@ use crate::gui::dialogs::{AboutDialog, ConnectPartyDialog, HostPartyDialog, Shor
 use crate::gui::drag_drop::{DragDropHandler, DroppedFileAction};
 use crate::gui::file_dialog::FileDialogManager;
 use crate::gui::recent_files::RecentFilesManager;
-use crate::gui::sidebar::SidebarState;
+use crate::gui::sidebar::{format_duration_hms, SidebarState};
 use crate::gui::subtitle_overlay::{
     find_active_cues, SubtitleBitmapView, SubtitleCue, SubtitleOverlay, SubtitleTrack,
 };
 use crate::gui::theme::{apply_syncverse_theme, OptimisticToggle};
-use crate::gui::viewport::{VideoFrameSource, VideoViewport, WelcomeHubContext};
+use crate::gui::viewport::{
+    AudioNowPlayingContext, VideoFrameSource, VideoViewport, WelcomeHubContext,
+};
 use crate::osd::OsdOverlay;
 use crate::overlay::{ShutterFlash, TransportGlyph, TransportGlyphKind};
-use crate::snapshot::TripleBufferSnapshotExchange;
+use crate::snapshot::{PlayerUiSnapshot, TripleBufferSnapshotExchange};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedSubtitleLookup {
@@ -36,6 +38,32 @@ struct CachedSubtitleLookup {
     valid_start_ms: i64,
     valid_end_ms: i64,
     text: Option<String>,
+}
+
+/// Cache key for the top media mismatch banner so the formatted banner string
+/// is only allocated when the host/local file pair or durations actually change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MismatchBannerKey {
+    host_file: Option<String>,
+    host_duration_ms: Option<u64>,
+    local_file: Option<String>,
+    local_duration_ms: Option<u64>,
+}
+
+impl MismatchBannerKey {
+    #[inline]
+    fn matches(
+        &self,
+        host_file: Option<&str>,
+        host_duration_ms: Option<u64>,
+        local_file: Option<&str>,
+        local_duration_ms: Option<u64>,
+    ) -> bool {
+        self.host_file.as_deref() == host_file
+            && self.host_duration_ms == host_duration_ms
+            && self.local_file.as_deref() == local_file
+            && self.local_duration_ms == local_duration_ms
+    }
 }
 
 /// Preset aspect ratio modes for sequential cycling.
@@ -161,6 +189,13 @@ pub struct SyncverseApp {
     last_requested_thumbnail_bucket: Option<u64>,
     bookmarks: Vec<syncverse_chat::BookmarkEntry>,
     ipc_server: Option<crate::gui::SingleInstanceServer>,
+    cached_host_watching_key: Option<(String, Option<u64>)>,
+    cached_host_watching_label: String,
+    cached_mismatch_key: Option<MismatchBannerKey>,
+    cached_mismatch_label: String,
+    mismatch_banner_dismissed_key: Option<MismatchBannerKey>,
+    cached_audio_spec_key: Option<(String, Option<u32>, Option<u64>)>,
+    cached_audio_spec_label: String,
 }
 
 /// Backwards-compatible type alias for [`SyncverseApp`].
@@ -255,6 +290,13 @@ impl Default for SyncverseApp {
             last_requested_thumbnail_bucket: None,
             bookmarks: Vec::new(),
             ipc_server: None,
+            cached_host_watching_key: None,
+            cached_host_watching_label: String::new(),
+            cached_mismatch_key: None,
+            cached_mismatch_label: String::new(),
+            mismatch_banner_dismissed_key: None,
+            cached_audio_spec_key: None,
+            cached_audio_spec_label: String::new(),
         };
         app.controls_state
             .subtitle_dialog
@@ -462,6 +504,13 @@ impl SyncverseApp {
             last_requested_thumbnail_bucket: None,
             bookmarks: Vec::new(),
             ipc_server: crate::gui::SingleInstanceServer::bind().ok(),
+            cached_host_watching_key: None,
+            cached_host_watching_label: String::new(),
+            cached_mismatch_key: None,
+            cached_mismatch_label: String::new(),
+            mismatch_banner_dismissed_key: None,
+            cached_audio_spec_key: None,
+            cached_audio_spec_label: String::new(),
         };
         app.controls_state
             .subtitle_dialog
@@ -572,6 +621,13 @@ impl SyncverseApp {
             last_requested_thumbnail_bucket: None,
             bookmarks: Vec::new(),
             ipc_server: None,
+            cached_host_watching_key: None,
+            cached_host_watching_label: String::new(),
+            cached_mismatch_key: None,
+            cached_mismatch_label: String::new(),
+            mismatch_banner_dismissed_key: None,
+            cached_audio_spec_key: None,
+            cached_audio_spec_label: String::new(),
         };
         app.controls_state
             .subtitle_dialog
@@ -786,6 +842,175 @@ impl SyncverseApp {
     /// Clears the in-progress file loading state (e.g. on first uploaded frame or load failure).
     pub fn clear_loading_file(&mut self) {
         self.is_loading_file = None;
+    }
+
+    /// Updates the cached late-joiner host-watching prompt string only when the host's
+    /// loaded filename or duration changes, avoiding per-frame allocations.
+    fn refresh_host_watching_prompt(&mut self) -> bool {
+        let host = self
+            .sidebar_state
+            .members
+            .iter()
+            .find(|m| m.is_host && m.file_name.is_some());
+        let Some(host) = host else {
+            return false;
+        };
+        let Some(file_name) = host.file_name.as_deref() else {
+            return false;
+        };
+        let dur_ms = host.duration_ms.filter(|&d| d > 0);
+        let unchanged = self
+            .cached_host_watching_key
+            .as_ref()
+            .map(|(f, d)| f.as_str() == file_name && *d == dur_ms)
+            .unwrap_or(false);
+        if !unchanged {
+            self.cached_host_watching_label.clear();
+            if let Some(dur) = dur_ms {
+                use std::fmt::Write;
+                let _ = write!(
+                    self.cached_host_watching_label,
+                    "🎬 Host is watching: {} ({})",
+                    file_name,
+                    format_duration_hms(dur)
+                );
+            } else {
+                use std::fmt::Write;
+                let _ = write!(
+                    self.cached_host_watching_label,
+                    "🎬 Host is watching: {}",
+                    file_name
+                );
+            }
+            self.cached_host_watching_key = Some((file_name.to_string(), dur_ms));
+        }
+        true
+    }
+
+    /// Updates the cached media mismatch top banner string only when the host/local file
+    /// pair or durations change. Returns `true` when the banner should be rendered.
+    fn refresh_mismatch_banner(&mut self, snapshot: &PlayerUiSnapshot) -> bool {
+        if !snapshot.has_media_mismatch() {
+            self.mismatch_banner_dismissed_key = None;
+            return false;
+        }
+
+        let host_member = self
+            .sidebar_state
+            .members
+            .iter()
+            .find(|m| m.is_host && !m.is_local)
+            .or_else(|| self.sidebar_state.members.iter().find(|m| m.is_host));
+        let local_member = self.sidebar_state.members.iter().find(|m| m.is_local);
+
+        let host_file = host_member.and_then(|m| m.file_name.as_deref());
+        let host_dur = host_member.and_then(|m| m.duration_ms).filter(|&d| d > 0);
+        let local_file = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .or_else(|| local_member.and_then(|m| m.file_name.as_deref()));
+        let snap_dur = snapshot.media_duration_pts / 1_000_000;
+        let local_dur = if snap_dur > 0 {
+            Some(snap_dur)
+        } else {
+            local_member.and_then(|m| m.duration_ms).filter(|&d| d > 0)
+        };
+
+        if self
+            .mismatch_banner_dismissed_key
+            .as_ref()
+            .map(|k| k.matches(host_file, host_dur, local_file, local_dur))
+            .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let unchanged = self
+            .cached_mismatch_key
+            .as_ref()
+            .map(|k| k.matches(host_file, host_dur, local_file, local_dur))
+            .unwrap_or(false);
+        if !unchanged {
+            use std::fmt::Write;
+            self.cached_mismatch_label.clear();
+            let host_name = host_file.unwrap_or("None");
+            let local_name = local_file.unwrap_or("None");
+            let _ = write!(self.cached_mismatch_label, "⚠ File mismatch — Host: {}", host_name);
+            if let Some(d) = host_dur {
+                let _ = write!(self.cached_mismatch_label, " ({})", format_duration_hms(d));
+            }
+            let _ = write!(self.cached_mismatch_label, " | Yours: {}", local_name);
+            if let Some(d) = local_dur {
+                let _ = write!(self.cached_mismatch_label, " ({})", format_duration_hms(d));
+            }
+            self.cached_mismatch_key = Some(MismatchBannerKey {
+                host_file: host_file.map(str::to_string),
+                host_duration_ms: host_dur,
+                local_file: local_file.map(str::to_string),
+                local_duration_ms: local_dur,
+            });
+        }
+        true
+    }
+
+    /// Updates the cached audio stream specification label (codec · channels · sample rate)
+    /// for the Audio-Only Now-Playing viewport card only when track metadata changes.
+    fn refresh_audio_now_playing_spec(&mut self) -> bool {
+        let track = self
+            .controls_state
+            .audio_dialog
+            .tracks
+            .get(self.audio_track_index)
+            .or_else(|| self.controls_state.audio_dialog.tracks.first());
+        let Some(track) = track else {
+            return false;
+        };
+        let sr_hz = track
+            .sample_rate
+            .filter(|&sr| sr.is_finite() && sr > 0.0)
+            .map(|sr| sr.round() as u64);
+        let unchanged = self
+            .cached_audio_spec_key
+            .as_ref()
+            .map(|(codec, ch, sr)| {
+                codec.as_str() == track.codec.as_str() && *ch == track.channels && *sr == sr_hz
+            })
+            .unwrap_or(false);
+        if !unchanged {
+            use std::fmt::Write;
+            self.cached_audio_spec_label.clear();
+            if !track.codec.is_empty() {
+                let _ = write!(
+                    self.cached_audio_spec_label,
+                    "{}",
+                    track.codec.to_ascii_uppercase()
+                );
+            }
+            if let Some(ch) = track.channels {
+                if !self.cached_audio_spec_label.is_empty() {
+                    self.cached_audio_spec_label.push_str(" · ");
+                }
+                match ch {
+                    1 => self.cached_audio_spec_label.push_str("Mono"),
+                    2 => self.cached_audio_spec_label.push_str("Stereo"),
+                    6 => self.cached_audio_spec_label.push_str("5.1"),
+                    8 => self.cached_audio_spec_label.push_str("7.1"),
+                    n => {
+                        let _ = write!(self.cached_audio_spec_label, "{}ch", n);
+                    }
+                }
+            }
+            if let Some(hz) = sr_hz {
+                if !self.cached_audio_spec_label.is_empty() {
+                    self.cached_audio_spec_label.push_str(" · ");
+                }
+                let _ = write!(self.cached_audio_spec_label, "{:.1} kHz", hz as f64 / 1000.0);
+            }
+            self.cached_audio_spec_key = Some((track.codec.clone(), track.channels, sr_hz));
+        }
+        !self.cached_audio_spec_label.is_empty()
     }
 
     /// Returns `true` when the live Stats-for-Nerds overlay (`Ctrl+I`) is visible.
@@ -2162,6 +2387,21 @@ impl SyncverseApp {
             }
         }
 
+        // 2b. Focus-loss seekbar drag guard: if the window loses OS focus mid-scrub (e.g. Alt-Tab),
+        // release the drag cleanly so the seekbar never remains stuck in dragging state.
+        if !ctx.input(|i| i.focused) {
+            if let Some(drag_pts) = self.controls_state.drag_pts_ms.take() {
+                let duration_ms = snapshot.media_duration_pts / 1_000_000;
+                if duration_ms > 0 {
+                    let final_pts = self.controls_state.debouncer.on_release_instant(drag_pts, now);
+                    self.controls_state.pending_seek_ms = Some((final_pts, now));
+                    self.seek_to(final_pts, now, None);
+                }
+            }
+            self.controls_state.hover_pts_ms = None;
+            self.controls_state.hovered_seek_pts_ms = None;
+        }
+
         // 3. User activity tracking for fullscreen auto-hide & cursor visibility
         let any_modal = self.is_any_modal_open();
         let is_dragging = self.controls_state.drag_pts_ms.is_some()
@@ -2174,7 +2414,7 @@ impl SyncverseApp {
         } else {
             false
         };
-        let has_focus = ctx.memory(|m| m.focused().is_some());
+        let has_focus = ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused().is_some());
 
         if any_modal
             || is_dragging
@@ -2224,6 +2464,8 @@ impl SyncverseApp {
                 self.host_dialog.is_open = false;
             } else if self.preferences_dialog.is_open {
                 self.preferences_dialog.is_open = false;
+            } else if self.is_loading_file.is_some() {
+                self.is_loading_file = None;
             } else if self.controls_state.is_fullscreen {
                 self.controls_state.is_fullscreen = false;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -2232,13 +2474,14 @@ impl SyncverseApp {
 
         // Ctrl+Q cleanly stops playback and closes application
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+            self.is_loading_file = None;
             self.clear_thumbnail_preview();
             let _ = self.command_tx.send(PlayerCommand::Stop);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        // 4. Global keyboard shortcuts (suppressed if typing in text edit or any modal dialog is open)
-        let has_text_focus = ctx.memory(|m| m.focused().is_some());
+        // 4. Global keyboard shortcuts (suppressed if typing in any TextEdit or any modal dialog is open)
+        let has_text_focus = ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused().is_some());
         if !has_text_focus && !self.is_any_modal_open() {
             if ctx.input(|i| {
                 (!i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::F))
@@ -2466,6 +2709,7 @@ impl SyncverseApp {
                 self.toggle_mute_optimistic(now);
             }
             if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S)) {
+                self.is_loading_file = None;
                 self.clear_thumbnail_preview();
                 let _ = self.command_tx.send(PlayerCommand::Stop);
                 self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
@@ -3035,6 +3279,62 @@ impl SyncverseApp {
             }
         }
 
+        // 8c. Media Mismatch Top Banner (visible whenever mismatch is active and not dismissed
+        // for the current host/local file pair — especially helpful when sidebar is collapsed)
+        if self.controls_state.is_visible(now) && self.refresh_mismatch_banner(&snapshot) {
+            let mut open_file_clicked = false;
+            let mut dismiss_clicked = false;
+            egui::Panel::top("media_mismatch_banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(56, 32, 8))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(217, 119, 6))),
+                )
+                .show(ui, |ui| {
+                    ui.set_max_width(banner_max_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(self.cached_mismatch_label.as_str())
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(254, 240, 138)),
+                        );
+                        let open_btn = egui::Button::new(
+                            egui::RichText::new("📂 Open File")
+                                .small()
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(180, 83, 9));
+                        if ui
+                            .add(open_btn)
+                            .on_hover_text("Open the matching local media file (Ctrl+O)")
+                            .clicked()
+                        {
+                            open_file_clicked = true;
+                        }
+                        if ui
+                            .button(
+                                egui::RichText::new("✕")
+                                    .small()
+                                    .color(Color32::from_rgb(253, 224, 71)),
+                            )
+                            .on_hover_text("Dismiss warning for this file pair")
+                            .clicked()
+                        {
+                            dismiss_clicked = true;
+                        }
+                    });
+                });
+            if open_file_clicked {
+                self.file_dialog.open_file_dialog();
+            }
+            if dismiss_clicked {
+                self.mismatch_banner_dismissed_key = self.cached_mismatch_key.clone();
+            }
+        }
+
         // 8. Top Menu Bar (hidden in fullscreen if controls auto-hidden)
         if self.controls_state.is_visible(now) {
             egui::Panel::top("top_menu_bar").show(ui, |ui| {
@@ -3209,6 +3509,7 @@ impl SyncverseApp {
                         }
                         if ui.button("Stop (S)").clicked() {
                             ui.close();
+                            self.is_loading_file = None;
                             self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                             self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
@@ -3847,6 +4148,7 @@ impl SyncverseApp {
                             self.trigger_transport_glyph(glyph_kind, now);
                         }
                         ControlsBarAction::Stop => {
+                            self.is_loading_file = None;
                             self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                             self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
@@ -4004,9 +4306,48 @@ impl SyncverseApp {
                 let mut request_ctx_set_speed: Option<f64> = None;
                 let mut request_ctx_toggle_mute = false;
 
+                let duration_ms = snapshot.media_duration_pts / 1_000_000;
+                let has_video_frame = self.viewport.has_texture();
+                let is_loading = self.is_loading_file.is_some();
+                let has_host_prompt = if duration_ms == 0 && !has_video_frame && !is_loading {
+                    self.refresh_host_watching_prompt()
+                } else {
+                    false
+                };
+                let has_audio_spec = if duration_ms > 0 && !has_video_frame && !is_loading {
+                    self.refresh_audio_now_playing_spec()
+                } else {
+                    false
+                };
+                let audio_now_playing = if duration_ms > 0 && !has_video_frame && !is_loading {
+                    let audio_filename = self
+                        .current_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Audio Track");
+                    Some(AudioNowPlayingContext {
+                        filename: audio_filename,
+                        is_playing: snapshot.is_playing(),
+                        stream_spec: if has_audio_spec {
+                            Some(self.cached_audio_spec_label.as_str())
+                        } else {
+                            None
+                        },
+                    })
+                } else {
+                    None
+                };
+
                 let hub_ctx = WelcomeHubContext {
                     recent_files: &self.recent_files.recent_paths,
                     loading_filename: self.is_loading_file.as_ref().map(|(n, _)| n.as_str()),
+                    host_watching_prompt: if has_host_prompt {
+                        Some(self.cached_host_watching_label.as_str())
+                    } else {
+                        None
+                    },
+                    audio_now_playing,
                 };
 
                 let action = self.viewport.show_with_hub_and_context_menu(ui, hub_ctx, |ui| {
@@ -4206,6 +4547,7 @@ impl SyncverseApp {
                     self.osd_overlay.show_notification(toast.to_string(), now);
                 }
                 if request_ctx_stop {
+                    self.is_loading_file = None;
                     self.clear_thumbnail_preview();
                     let _ = self.command_tx.send(PlayerCommand::Stop);
                     self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
