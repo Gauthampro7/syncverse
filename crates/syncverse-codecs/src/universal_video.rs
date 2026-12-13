@@ -118,6 +118,12 @@ pub struct UniversalVideoDecoder {
     raw_packet_mode: bool,
     /// Tracked presentation timestamp of last processed packet or frame in milliseconds.
     last_pts_ms: u64,
+    /// Whether at least one decoded video frame has been emitted since initialization or flush.
+    has_emitted_frame: bool,
+    /// Presentation timestamp of the most recently emitted decoded video frame in milliseconds.
+    last_emitted_pts_ms: u64,
+    /// Fallback per-frame duration in milliseconds used to synthesize monotonic PTS when frames lack timestamps.
+    fallback_frame_duration_ms: u64,
     /// Recipe to rebuild the decoder (software fallback).
     source: DecoderSource,
     /// Active hardware state; `None` for software decode.
@@ -147,6 +153,7 @@ impl UniversalVideoDecoder {
             start_time_us: stream_start_time_us,
         } = opened;
         let standard = Self::infer_color_standard(&decoder);
+        let fallback_frame_duration_ms = Self::infer_frame_duration_ms(&decoder);
         decoder.set_packet_time_base(stream_time_base);
         let backend = match &hw {
             Some(h) => DecoderBackend::Vaapi {
@@ -170,6 +177,9 @@ impl UniversalVideoDecoder {
             stream_start_time_us,
             raw_packet_mode: false,
             last_pts_ms: 0,
+            has_emitted_frame: false,
+            last_emitted_pts_ms: 0,
+            fallback_frame_duration_ms,
             source,
             hw,
             backend,
@@ -387,7 +397,7 @@ impl UniversalVideoDecoder {
             && tb.denominator() > 0
         {
             ((raw_start as i128 * tb.numerator() as i128 * 1_000_000) / tb.denominator() as i128)
-                as i64
+                .clamp(i64::MIN as i128, i64::MAX as i128) as i64
         } else {
             0
         };
@@ -540,6 +550,8 @@ impl UniversalVideoDecoder {
         self.scaler = None;
         self.last_scaler_format = None;
         self.last_scaler_dst_format = None;
+        self.last_scaler_width = 0;
+        self.last_scaler_height = 0;
         self.rgba_scaler = None;
         self.intermediate_frame = ffmpeg::util::frame::Video::empty();
         self.hw = None;
@@ -740,8 +752,10 @@ impl UniversalVideoDecoder {
         is_keyframe: bool,
     ) -> ffmpeg::Packet {
         let mut packet = ffmpeg::Packet::copy(data);
-        packet.set_pts(Some(pts_us));
-        if let Some(dts) = dts_us {
+        if pts_us != ffmpeg::ffi::AV_NOPTS_VALUE {
+            packet.set_pts(Some(pts_us));
+        }
+        if let Some(dts) = dts_us.filter(|&d| d != ffmpeg::ffi::AV_NOPTS_VALUE) {
             packet.set_dts(Some(dts));
         }
         if is_keyframe {
@@ -753,6 +767,7 @@ impl UniversalVideoDecoder {
     /// Sends a compressed packet payload to the video decoder (PTS/DTS in milliseconds).
     ///
     /// Returns `Err(CodecError::Decoder(...))` if FFmpeg returns `EAGAIN` or a decode error.
+    /// Empty (`0`-byte) payloads are safely ignored as a no-op so FFmpeg never enters spurious EOF.
     /// For non-dropping `EAGAIN` backpressure handling, prefer [`Self::try_send_packet`] or
     /// [`Self::send_packet_us`].
     pub fn send_packet(
@@ -762,6 +777,9 @@ impl UniversalVideoDecoder {
         dts_ms: Option<u64>,
         is_keyframe: bool,
     ) -> Result<(), CodecError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let pts_us = (pts_ms as i64).saturating_mul(1000);
         let dts_us = dts_ms.map(|d| (d as i64).saturating_mul(1000));
         let packet = Self::build_us_packet(data, pts_us, dts_us, is_keyframe);
@@ -774,7 +792,7 @@ impl UniversalVideoDecoder {
     /// Attempts to send a compressed packet (PTS in milliseconds) without dropping on `EAGAIN`.
     ///
     /// Returns:
-    /// - `Ok(true)` if FFmpeg accepted the packet.
+    /// - `Ok(true)` if FFmpeg accepted the packet (or if `data` is empty).
     /// - `Ok(false)` if FFmpeg returned `EAGAIN` (caller should drain decoded frames and retry the same packet).
     /// - `Err(...)` on fatal codec/stream error.
     pub fn try_send_packet(&mut self, data: &[u8], pts_ms: u64) -> Result<bool, CodecError> {
@@ -789,6 +807,9 @@ impl UniversalVideoDecoder {
         dts_ms: Option<u64>,
         is_keyframe: bool,
     ) -> Result<bool, CodecError> {
+        if data.is_empty() {
+            return Ok(true);
+        }
         let pts_us = (pts_ms as i64).saturating_mul(1000);
         let dts_us = dts_ms.map(|d| (d as i64).saturating_mul(1000));
         let packet = Self::build_us_packet(data, pts_us, dts_us, is_keyframe);
@@ -806,14 +827,19 @@ impl UniversalVideoDecoder {
 
     /// Attempts to send a compressed packet with microsecond-precision PTS without dropping on `EAGAIN`.
     ///
-    /// Returns `Ok(true)` if accepted by FFmpeg, `Ok(false)` if FFmpeg returned `EAGAIN`.
+    /// Returns `Ok(true)` if accepted by FFmpeg (or if `data` is empty), `Ok(false)` if FFmpeg returned `EAGAIN`.
     pub fn send_packet_us(&mut self, data: &[u8], pts_us: i64) -> Result<bool, CodecError> {
+        if data.is_empty() {
+            return Ok(true);
+        }
         let packet = Self::build_us_packet(data, pts_us, None, false);
         self.select_pts_time_base(ffmpeg::Rational(1, 1_000_000), false);
 
         match self.submit(&packet) {
             Ok(()) => {
-                self.last_pts_ms = (pts_us.max(0) / 1000) as u64;
+                if pts_us != ffmpeg::ffi::AV_NOPTS_VALUE {
+                    self.last_pts_ms = (pts_us.max(0) / 1000) as u64;
+                }
                 Ok(true)
             }
             Err(ref e) if Self::is_eagain(e) => Ok(false),
@@ -822,10 +848,14 @@ impl UniversalVideoDecoder {
     }
 
     /// Sends raw FFmpeg packet to the video decoder using the configured `stream_time_base`.
+    /// Empty (`0`-byte) packets are skipped as a no-op so FFmpeg never enters spurious EOF.
     pub fn send_raw_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), CodecError> {
+        if packet.size() == 0 || packet.data().is_none_or(|d| d.is_empty()) {
+            return Ok(());
+        }
         let tb = self.stream_time_base;
         self.select_pts_time_base(tb, true);
-        if let Some(pts) = packet.pts() {
+        if let Some(pts) = packet.pts().filter(|&p| p != ffmpeg::ffi::AV_NOPTS_VALUE) {
             self.last_pts_ms = self.raw_pts_to_ms(pts);
         }
         self.submit(packet)
@@ -833,12 +863,16 @@ impl UniversalVideoDecoder {
     }
 
     /// Attempts to send a raw FFmpeg packet without dropping on `EAGAIN`.
+    /// Empty (`0`-byte) packets are skipped as a no-op returning `Ok(true)`.
     pub fn try_send_raw_packet(&mut self, packet: &ffmpeg::Packet) -> Result<bool, CodecError> {
+        if packet.size() == 0 || packet.data().is_none_or(|d| d.is_empty()) {
+            return Ok(true);
+        }
         let tb = self.stream_time_base;
         self.select_pts_time_base(tb, true);
         match self.submit(packet) {
             Ok(()) => {
-                if let Some(pts) = packet.pts() {
+                if let Some(pts) = packet.pts().filter(|&p| p != ffmpeg::ffi::AV_NOPTS_VALUE) {
                     self.last_pts_ms = self.raw_pts_to_ms(pts);
                 }
                 Ok(true)
@@ -859,6 +893,9 @@ impl UniversalVideoDecoder {
     /// Converts a raw PTS value in `active_pts_time_base` to normalized milliseconds.
     #[inline]
     fn raw_pts_to_ms(&self, raw_pts: i64) -> u64 {
+        if raw_pts == ffmpeg::ffi::AV_NOPTS_VALUE {
+            return self.last_emitted_pts_ms;
+        }
         let tb = self.active_pts_time_base;
         let num = tb.numerator() as i128;
         let den = tb.denominator() as i128;
@@ -870,17 +907,66 @@ impl UniversalVideoDecoder {
         if self.raw_packet_mode {
             pts_us -= self.stream_start_time_us as i128;
         }
-        (pts_us.max(0) / 1000) as u64
+        (pts_us.max(0) / 1000).min(u64::MAX as i128) as u64
     }
 
     /// Extracts presentation timestamp in milliseconds from a decoded frame using
     /// `best_effort_timestamp` (`decoded.timestamp()`) first to avoid B-frame PTS oscillation.
+    ///
+    /// When a decoded frame lacks both `best_effort_timestamp` and `pts` (`AV_NOPTS_VALUE`),
+    /// synthesizes a monotonic fallback PTS from frame duration / inferred FPS without allocating.
     #[inline]
-    fn extract_frame_pts_ms(&self, decoded: &ffmpeg::util::frame::Video) -> u64 {
-        match decoded.timestamp().or_else(|| decoded.pts()) {
-            Some(raw_pts) => self.raw_pts_to_ms(raw_pts),
-            None => self.last_pts_ms,
+    fn extract_frame_pts_ms(&mut self, decoded: &ffmpeg::util::frame::Video) -> u64 {
+        // SAFETY: `decoded.as_ptr()` points to a valid `AVFrame` owned by `decoded`.
+        let raw_dur = unsafe {
+            let ptr = decoded.as_ptr();
+            if !ptr.is_null() { (*ptr).duration } else { 0 }
+        };
+        let mut had_explicit_dur = false;
+        if raw_dur > 0 {
+            let tb = self.active_pts_time_base;
+            let num = tb.numerator() as i128;
+            let den = tb.denominator() as i128;
+            let dur_ms = if num > 0 && den > 0 {
+                ((raw_dur as i128 * num * 1000) / den).clamp(1, 10_000) as u64
+            } else {
+                (raw_dur as u64).clamp(1, 10_000)
+            };
+            self.fallback_frame_duration_ms = dur_ms;
+            had_explicit_dur = true;
         }
+
+        let valid_raw = decoded
+            .timestamp()
+            .filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE)
+            .or_else(|| decoded.pts().filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE));
+
+        let pts_ms = match valid_raw {
+            Some(raw_pts) => {
+                let resolved = self.raw_pts_to_ms(raw_pts);
+                if !had_explicit_dur && self.has_emitted_frame && resolved > self.last_emitted_pts_ms
+                {
+                    let delta = resolved - self.last_emitted_pts_ms;
+                    if delta <= 1000 {
+                        self.fallback_frame_duration_ms = delta;
+                    }
+                }
+                resolved
+            }
+            None => {
+                if !self.has_emitted_frame {
+                    self.last_pts_ms
+                } else {
+                    let step = self.fallback_frame_duration_ms.max(1);
+                    self.last_emitted_pts_ms.saturating_add(step)
+                }
+            }
+        };
+
+        self.last_emitted_pts_ms = pts_ms;
+        self.has_emitted_frame = true;
+        self.last_pts_ms = pts_ms;
+        pts_ms
     }
 
     /// Receives the next decoded video frame mapped into memory-aligned `VideoFrameYUV420p`.
@@ -983,6 +1069,33 @@ impl UniversalVideoDecoder {
         }
 
         let src_fmt = decoded.format();
+        if src_fmt == ffmpeg::format::Pixel::None {
+            return Err(CodecError::Decoder(
+                "decoded video frame has Pixel::None format".into(),
+            ));
+        }
+        if rgba.stride > std::os::raw::c_int::MAX as usize
+            || height as usize > std::os::raw::c_int::MAX as usize
+            || rgba.data.len() < rgba.stride.saturating_mul(height as usize)
+        {
+            return Err(CodecError::Decoder(format!(
+                "invalid RGBA destination geometry {width}x{height} (stride {})",
+                rgba.stride
+            )));
+        }
+
+        // SAFETY: `decoded.as_ptr()` points to the active `AVFrame`; we verify the primary plane
+        // pointer and linesize are non-null/non-zero before handing it to `sws_scale`.
+        let src_valid = unsafe {
+            let src_av = decoded.as_ptr();
+            !src_av.is_null() && !(*src_av).data[0].is_null() && (*src_av).linesize[0] != 0
+        };
+        if !src_valid {
+            return Err(CodecError::Decoder(
+                "decoded video frame has unallocated plane buffer or zero stride".into(),
+            ));
+        }
+
         let src_space = decoded.color_space();
         let src_range_enum = decoded.color_range();
         let key = RgbaScalerKey {
@@ -1066,8 +1179,8 @@ impl UniversalVideoDecoder {
 
         // SAFETY:
         // - `scaler_ctx.as_mut_ptr()` is a valid SwsContext configured for `(src_fmt, width, height) -> (RGBA, width, height)`.
-        // - `decoded.as_ptr()` is a valid decoded AVFrame whose plane pointers and linesizes cover `width x height`.
-        // - `dst_slices[0]` points to `rgba.data` which has `rgba.stride * height` writable bytes and `dst_strides[0] == rgba.stride`.
+        // - `decoded.as_ptr()` was validated non-null with allocated plane data covering `width x height`.
+        // - `dst_slices[0]` points to `rgba.data` which was verified to have at least `rgba.stride * height` writable bytes.
         let scaled_h = unsafe {
             let src_av = decoded.as_ptr();
             ffmpeg::ffi::sws_scale(
@@ -1132,6 +1245,8 @@ impl UniversalVideoDecoder {
         }
         self.decoder.flush();
         self.last_pts_ms = 0;
+        self.has_emitted_frame = false;
+        self.last_emitted_pts_ms = 0;
     }
 
     /// Visible width in pixels.
@@ -1152,6 +1267,86 @@ impl UniversalVideoDecoder {
     /// Sets explicit color standard.
     pub fn set_color_standard(&mut self, standard: ColorStandard) {
         self.color_standard = standard;
+    }
+
+    /// Infers fallback per-frame duration in milliseconds from decoder frame rate (default 33 ms).
+    fn infer_frame_duration_ms(decoder: &ffmpeg::decoder::Video) -> u64 {
+        if let Some(r) = decoder.frame_rate() {
+            if r.numerator() > 0 && r.denominator() > 0 {
+                return ((r.denominator() as i128 * 1000) / r.numerator() as i128)
+                    .clamp(1, 10_000) as u64;
+            }
+        }
+        33
+    }
+
+    /// Returns `true` if `required_planes` of `frame` all have non-null data pointers and strictly
+    /// positive `linesize` values suitable for direct row-by-row slice copies.
+    #[inline]
+    fn frame_has_valid_positive_strides(
+        frame: &ffmpeg::util::frame::Video,
+        required_planes: usize,
+    ) -> bool {
+        // SAFETY: `frame.as_ptr()` points to an `AVFrame` owned by `frame`; we only inspect the
+        // fixed 4-plane metadata arrays `data` and `linesize` with `p < 4`.
+        unsafe {
+            let raw = frame.as_ptr();
+            if raw.is_null() {
+                return false;
+            }
+            for p in 0..required_planes.min(4) {
+                if (*raw).data[p].is_null() || (*raw).linesize[p] <= 0 {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    /// Bounds-checked, zero-allocation row-by-row plane copy that zeros any destination stride
+    /// padding and guards against corrupt or mismatched mid-stream strides.
+    #[inline]
+    fn copy_plane_checked(
+        src_plane: &[u8],
+        src_stride: usize,
+        dst_plane: &mut [u8],
+        dst_stride: usize,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<(), CodecError> {
+        if rows == 0 || row_bytes == 0 {
+            return Ok(());
+        }
+        if src_stride < row_bytes || dst_stride < row_bytes {
+            return Err(CodecError::Decoder(format!(
+                "plane stride mismatch: src_stride={src_stride}, dst_stride={dst_stride}, row_bytes={row_bytes}"
+            )));
+        }
+        let needed_src = (rows - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| CodecError::Decoder("source plane size overflow".into()))?;
+        let needed_dst = rows
+            .checked_mul(dst_stride)
+            .ok_or_else(|| CodecError::Decoder("destination plane size overflow".into()))?;
+        if src_plane.len() < needed_src || dst_plane.len() < needed_dst {
+            return Err(CodecError::Decoder(format!(
+                "plane buffer underflow: src={} (need {needed_src}), dst={} (need {needed_dst})",
+                src_plane.len(),
+                dst_plane.len()
+            )));
+        }
+
+        for r in 0..rows {
+            let s_start = r * src_stride;
+            let d_start = r * dst_stride;
+            dst_plane[d_start..d_start + row_bytes]
+                .copy_from_slice(&src_plane[s_start..s_start + row_bytes]);
+            if dst_stride > row_bytes {
+                dst_plane[d_start + row_bytes..d_start + dst_stride].fill(0);
+            }
+        }
+        Ok(())
     }
 
     /// Infers color standard from decoder context color space, falling back to ITU-R 709 for HD.
@@ -1183,34 +1378,51 @@ impl UniversalVideoDecoder {
     ) -> Result<VideoFrameYUV420p, CodecError> {
         let width = src.width();
         let height = src.height();
+        if width == 0 || height == 0 {
+            return Ok(VideoFrameYUV420p::new(width, height, pts_ms));
+        }
+        let src_fmt = src.format();
+        if src_fmt == ffmpeg::format::Pixel::None {
+            return Err(CodecError::Decoder(
+                "cannot map Pixel::None video frame to YUV420p".into(),
+            ));
+        }
 
-        let yuv_src = if src.format() == ffmpeg::format::Pixel::YUV420P
-            || src.format() == ffmpeg::format::Pixel::YUVJ420P
-        {
+        let direct_yuv420p = (src_fmt == ffmpeg::format::Pixel::YUV420P
+            || src_fmt == ffmpeg::format::Pixel::YUVJ420P)
+            && Self::frame_has_valid_positive_strides(src, 3);
+
+        let yuv_src = if direct_yuv420p {
             src
         } else {
-            // Lazy format conversion via swscale if source is NV12, P010, RGB, etc.
+            // Lazy format conversion via swscale if source is NV12, P010, RGB, negative-stride, etc.
+            let dst_pix = ffmpeg::format::Pixel::YUV420P;
             let needs_new_scaler = self.scaler.is_none()
-                || self.last_scaler_format != Some(src.format())
-                || self.last_scaler_dst_format != Some(ffmpeg::format::Pixel::YUV420P)
+                || self.last_scaler_format != Some(src_fmt)
+                || self.last_scaler_dst_format != Some(dst_pix)
                 || self.last_scaler_width != width
                 || self.last_scaler_height != height;
 
             if needs_new_scaler {
                 let s = ScalerContext::get(
-                    src.format(),
+                    src_fmt,
                     width,
                     height,
-                    ffmpeg::format::Pixel::YUV420P,
+                    dst_pix,
                     width,
                     height,
                     Flags::BILINEAR,
                 ).map_err(|e| CodecError::Decoder(format!("swscale context initialization failed: {e}")))?;
                 self.scaler = Some(s);
-                self.last_scaler_format = Some(src.format());
-                self.last_scaler_dst_format = Some(ffmpeg::format::Pixel::YUV420P);
+                self.last_scaler_format = Some(src_fmt);
+                self.last_scaler_dst_format = Some(dst_pix);
                 self.last_scaler_width = width;
                 self.last_scaler_height = height;
+                self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+            } else if self.intermediate_frame.width() != width
+                || self.intermediate_frame.height() != height
+                || self.intermediate_frame.format() != dst_pix
+            {
                 self.intermediate_frame = ffmpeg::util::frame::Video::empty();
             }
             let s = self.scaler.as_mut().unwrap();
@@ -1221,59 +1433,49 @@ impl UniversalVideoDecoder {
 
         let mut out = VideoFrameYUV420p::new(width, height, pts_ms);
 
-        // Copy Y luminance plane row-by-row
-        let src_y = yuv_src.data(0);
-        let src_stride_y = yuv_src.stride(0);
-        let dst_y = out.y_plane.as_mut_slice();
-        let dst_stride_y = out.stride_y;
         let w_usize = width as usize;
+        let h_usize = height as usize;
+        let chroma_w = w_usize.div_ceil(2);
+        let chroma_h = h_usize.div_ceil(2);
 
-        for r in 0..(height as usize) {
-            let s_start = r * src_stride_y;
-            let d_start = r * dst_stride_y;
-            dst_y[d_start..d_start + w_usize].copy_from_slice(&src_y[s_start..s_start + w_usize]);
-            if dst_stride_y > w_usize {
-                dst_y[d_start + w_usize..d_start + dst_stride_y].fill(0);
-            }
+        Self::copy_plane_checked(
+            yuv_src.data(0),
+            yuv_src.stride(0),
+            out.y_plane.as_mut_slice(),
+            out.stride_y,
+            w_usize,
+            h_usize,
+        )?;
+        let y_cap = out.y_plane.len();
+        if y_cap >= 16 {
+            out.y_plane.as_mut_slice()[y_cap - 16..y_cap].fill(0);
         }
-        let y_cap = dst_y.len();
-        dst_y[y_cap - 16..y_cap].fill(0);
 
-        // Copy U and V chroma planes row-by-row
-        let chroma_w = (width as usize).div_ceil(2);
-        let chroma_h = (height as usize).div_ceil(2);
-
-        let src_u = yuv_src.data(1);
-        let src_stride_u = yuv_src.stride(1);
-        let dst_u = out.u_plane.as_mut_slice();
-        let dst_stride_u = out.stride_u;
-
-        for r in 0..chroma_h {
-            let s_start = r * src_stride_u;
-            let d_start = r * dst_stride_u;
-            dst_u[d_start..d_start + chroma_w].copy_from_slice(&src_u[s_start..s_start + chroma_w]);
-            if dst_stride_u > chroma_w {
-                dst_u[d_start + chroma_w..d_start + dst_stride_u].fill(0);
-            }
+        Self::copy_plane_checked(
+            yuv_src.data(1),
+            yuv_src.stride(1),
+            out.u_plane.as_mut_slice(),
+            out.stride_u,
+            chroma_w,
+            chroma_h,
+        )?;
+        let u_cap = out.u_plane.len();
+        if u_cap >= 16 {
+            out.u_plane.as_mut_slice()[u_cap - 16..u_cap].fill(0);
         }
-        let u_cap = dst_u.len();
-        dst_u[u_cap - 16..u_cap].fill(0);
 
-        let src_v = yuv_src.data(2);
-        let src_stride_v = yuv_src.stride(2);
-        let dst_v = out.v_plane.as_mut_slice();
-        let dst_stride_v = out.stride_v;
-
-        for r in 0..chroma_h {
-            let s_start = r * src_stride_v;
-            let d_start = r * dst_stride_v;
-            dst_v[d_start..d_start + chroma_w].copy_from_slice(&src_v[s_start..s_start + chroma_w]);
-            if dst_stride_v > chroma_w {
-                dst_v[d_start + chroma_w..d_start + dst_stride_v].fill(0);
-            }
+        Self::copy_plane_checked(
+            yuv_src.data(2),
+            yuv_src.stride(2),
+            out.v_plane.as_mut_slice(),
+            out.stride_v,
+            chroma_w,
+            chroma_h,
+        )?;
+        let v_cap = out.v_plane.len();
+        if v_cap >= 16 {
+            out.v_plane.as_mut_slice()[v_cap - 16..v_cap].fill(0);
         }
-        let v_cap = dst_v.len();
-        dst_v[v_cap - 16..v_cap].fill(0);
 
         Ok(out)
     }
@@ -1380,12 +1582,41 @@ impl UniversalVideoDecoder {
         let height = src.height();
         let colorimetry = self.extract_colorimetry(src);
 
-        let (target_layout, converted_src): (PlanarPixelFormat, bool) = match src.format() {
-            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
+        if width == 0 || height == 0 {
+            let fallback_layout = if colorimetry.bit_depth > 8 {
+                PlanarPixelFormat::P010Le
+            } else {
+                PlanarPixelFormat::Yuv420p8
+            };
+            return Ok(VideoFramePlanar::new(
+                width,
+                height,
+                pts_ms,
+                generation,
+                fallback_layout,
+                colorimetry,
+            ));
+        }
+
+        let src_fmt = src.format();
+        if src_fmt == ffmpeg::format::Pixel::None {
+            return Err(CodecError::Decoder(
+                "cannot map Pixel::None video frame to planar".into(),
+            ));
+        }
+
+        let (target_layout, converted_src): (PlanarPixelFormat, bool) = match src_fmt {
+            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P
+                if Self::frame_has_valid_positive_strides(src, 3) =>
+            {
                 (PlanarPixelFormat::Yuv420p8, false)
             }
-            ffmpeg::format::Pixel::NV12 => (PlanarPixelFormat::Nv12, false),
-            ffmpeg::format::Pixel::P010LE => (PlanarPixelFormat::P010Le, false),
+            ffmpeg::format::Pixel::NV12 if Self::frame_has_valid_positive_strides(src, 2) => {
+                (PlanarPixelFormat::Nv12, false)
+            }
+            ffmpeg::format::Pixel::P010LE if Self::frame_has_valid_positive_strides(src, 2) => {
+                (PlanarPixelFormat::P010Le, false)
+            }
             other => {
                 let (dst_pix, layout) = if colorimetry.bit_depth > 8 {
                     (ffmpeg::format::Pixel::P010LE, PlanarPixelFormat::P010Le)
@@ -1416,6 +1647,11 @@ impl UniversalVideoDecoder {
                     self.last_scaler_width = width;
                     self.last_scaler_height = height;
                     self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                } else if self.intermediate_frame.width() != width
+                    || self.intermediate_frame.height() != height
+                    || self.intermediate_frame.format() != dst_pix
+                {
+                    self.intermediate_frame = ffmpeg::util::frame::Video::empty();
                 }
                 let s = self.scaler.as_mut().expect("planar scaler initialized");
                 s.run(src, &mut self.intermediate_frame)
@@ -1444,88 +1680,70 @@ impl UniversalVideoDecoder {
         let chroma_w = w.div_ceil(2);
         let chroma_h = h.div_ceil(2);
 
-        if w == 0 || h == 0 {
-            return Ok(out);
-        }
-
-        let copy_plane = |src_plane: &[u8],
-                          src_stride: usize,
-                          dst_plane: &mut [u8],
-                          dst_stride: usize,
-                          row_bytes: usize,
-                          rows: usize| {
-            for r in 0..rows {
-                let s_start = r * src_stride;
-                let d_start = r * dst_stride;
-                dst_plane[d_start..d_start + row_bytes]
-                    .copy_from_slice(&src_plane[s_start..s_start + row_bytes]);
-            }
-        };
-
         match target_layout {
             PlanarPixelFormat::Yuv420p8 => {
-                copy_plane(
+                Self::copy_plane_checked(
                     frame_src.data(0),
                     frame_src.stride(0),
                     out.y_plane.as_mut_slice(),
                     out.stride_y,
                     w,
                     h,
-                );
-                copy_plane(
+                )?;
+                Self::copy_plane_checked(
                     frame_src.data(1),
                     frame_src.stride(1),
                     out.uv_plane.as_mut_slice(),
                     out.stride_uv,
                     chroma_w,
                     chroma_h,
-                );
+                )?;
                 if let Some(ref mut v_buf) = out.v_plane {
-                    copy_plane(
+                    Self::copy_plane_checked(
                         frame_src.data(2),
                         frame_src.stride(2),
                         v_buf.as_mut_slice(),
                         out.stride_v,
                         chroma_w,
                         chroma_h,
-                    );
+                    )?;
                 }
             }
             PlanarPixelFormat::Nv12 => {
-                copy_plane(
+                Self::copy_plane_checked(
                     frame_src.data(0),
                     frame_src.stride(0),
                     out.y_plane.as_mut_slice(),
                     out.stride_y,
                     w,
                     h,
-                );
-                copy_plane(
+                )?;
+                Self::copy_plane_checked(
                     frame_src.data(1),
                     frame_src.stride(1),
                     out.uv_plane.as_mut_slice(),
                     out.stride_uv,
                     chroma_w * 2,
                     chroma_h,
-                );
+                )?;
             }
             PlanarPixelFormat::P010Le => {
-                copy_plane(
+                Self::copy_plane_checked(
                     frame_src.data(0),
                     frame_src.stride(0),
                     out.y_plane.as_mut_slice(),
                     out.stride_y,
                     w * 2,
                     h,
-                );
-                copy_plane(
+                )?;
+                Self::copy_plane_checked(
                     frame_src.data(1),
                     frame_src.stride(1),
                     out.uv_plane.as_mut_slice(),
                     out.stride_uv,
                     chroma_w * 4,
                     chroma_h,
-                );
+                )?;
             }
         }
 
@@ -1892,5 +2110,97 @@ mod tests {
         assert_eq!(planar_i420.colorimetry.color_space, VideoColorSpace::Bt601);
         assert!(planar_i420.colorimetry.is_full_range());
         assert!(planar_i420.v_plane.is_some());
+    }
+
+    #[test]
+    fn test_mid_stream_resolution_and_pixel_format_changes_across_all_paths() {
+        ffmpeg::init().expect("ffmpeg init");
+        let mut dec =
+            UniversalVideoDecoder::from_codec_id(ffmpeg::codec::Id::H264, Some(64), Some(48), None)
+                .expect("init decoder");
+        let pool = RgbaFramePool::new(4);
+
+        let configs = [
+            (64u32, 48u32, ffmpeg::format::Pixel::YUV420P, ffmpeg::color::Space::SMPTE170M),
+            (128, 96, ffmpeg::format::Pixel::NV12, ffmpeg::color::Space::BT709),
+            (137, 99, ffmpeg::format::Pixel::YUV420P10LE, ffmpeg::color::Space::BT2020NCL),
+            (80, 60, ffmpeg::format::Pixel::RGB24, ffmpeg::color::Space::BT709),
+            (320, 180, ffmpeg::format::Pixel::YUV420P, ffmpeg::color::Space::BT709),
+            (48, 32, ffmpeg::format::Pixel::P010LE, ffmpeg::color::Space::BT2020NCL),
+        ];
+
+        for (idx, &(w, h, pix, cs)) in configs.iter().enumerate() {
+            let mut f = ffmpeg::util::frame::Video::new(pix, w, h);
+            f.set_color_space(cs);
+            let pts = (idx as u64) * 33;
+
+            let rgba = dec
+                .scale_frame_to_rgba(&f, pts, Some(&pool), idx as u64)
+                .unwrap_or_else(|e| panic!("scale_frame_to_rgba failed for {w}x{h} {pix:?}: {e}"));
+            assert_eq!(rgba.width, w);
+            assert_eq!(rgba.height, h);
+            assert_eq!(rgba.stride % 64, 0);
+            assert!(rgba.data.len() >= rgba.stride * h as usize);
+            drop(rgba);
+
+            let yuv = dec
+                .map_frame_to_yuv420p(&f, pts)
+                .unwrap_or_else(|e| panic!("map_frame_to_yuv420p failed for {w}x{h} {pix:?}: {e}"));
+            assert_eq!(yuv.width, w);
+            assert_eq!(yuv.height, h);
+            assert_eq!(yuv.stride_y % 16, 0);
+            assert!(yuv.y_plane.is_64_aligned());
+
+            let planar = dec
+                .map_frame_to_planar(&f, pts, idx as u64)
+                .unwrap_or_else(|e| panic!("map_frame_to_planar failed for {w}x{h} {pix:?}: {e}"));
+            assert_eq!(planar.width, w);
+            assert_eq!(planar.height, h);
+            assert_eq!(planar.stride_y % 16, 0);
+            assert!(planar.y_plane.is_64_aligned());
+        }
+
+        // Zero-dimension frame must return safely without swscale error or panic
+        let empty = ffmpeg::util::frame::Video::empty();
+        assert_eq!(dec.scale_frame_to_rgba(&empty, 0, Some(&pool), 9).unwrap().width, 0);
+        assert_eq!(dec.map_frame_to_yuv420p(&empty, 0).unwrap().width, 0);
+        assert_eq!(dec.map_frame_to_planar(&empty, 0, 9).unwrap().width, 0);
+    }
+
+    #[test]
+    fn test_video_zero_byte_packets_and_nopts_monotonic_synthesis() {
+        ffmpeg::init().expect("ffmpeg init");
+        let mut dec =
+            UniversalVideoDecoder::from_codec_id(ffmpeg::codec::Id::H264, Some(64), Some(64), None)
+                .expect("init decoder");
+
+        // 0-byte packets must be O(1) no-ops that never enter FFmpeg EOF or return errors
+        dec.send_packet(&[], 0, None, false).expect("send_packet empty");
+        assert!(dec.try_send_packet(&[], 0).expect("try_send_packet empty"));
+        assert!(dec.send_packet_us(&[], 0).expect("send_packet_us empty"));
+        let empty_raw = ffmpeg::Packet::empty();
+        dec.send_raw_packet(&empty_raw).expect("send_raw_packet empty");
+        assert!(dec
+            .try_send_raw_packet(&empty_raw)
+            .expect("try_send_raw_packet empty"));
+
+        // Consecutive decoded frames without PTS/timestamp must synthesize strictly monotonic PTS
+        dec.fallback_frame_duration_ms = 40;
+        let mut f = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        f.set_pts(None);
+        let p0 = dec.extract_frame_pts_ms(&f);
+        let p1 = dec.extract_frame_pts_ms(&f);
+        let p2 = dec.extract_frame_pts_ms(&f);
+        assert_eq!((p0, p1, p2), (0, 40, 80));
+
+        // Explicit AV_NOPTS_VALUE must also synthesize monotonically
+        f.set_pts(Some(ffmpeg::ffi::AV_NOPTS_VALUE));
+        let p3 = dec.extract_frame_pts_ms(&f);
+        assert_eq!(p3, 120);
+
+        // Flush resets emitted-frame PTS synthesis cleanly
+        dec.flush();
+        let after_flush = dec.extract_frame_pts_ms(&f);
+        assert_eq!(after_flush, 0);
     }
 }

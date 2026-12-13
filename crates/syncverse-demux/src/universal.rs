@@ -24,6 +24,13 @@ use crate::traits::{
 /// [`DemuxError::CorruptedBlock`] (prevents infinite 100% CPU loops on truncated/corrupt streams).
 const MAX_CONSECUTIVE_INVALID_DATA_RETRIES: usize = 128;
 
+/// Maximum consecutive 0-byte packets skipped before aborting with [`DemuxError::CorruptedBlock`]
+/// (prevents infinite loops on malformed containers emitting unbounded empty packets).
+const MAX_CONSECUTIVE_EMPTY_PACKETS: usize = 1024;
+
+/// Maximum embedded cover-art payload size (`AVStream::attached_pic`) retained in memory (16 MiB).
+const MAX_ATTACHED_PIC_BYTES: usize = 16 * 1024 * 1024;
+
 /// Parses a ReplayGain dB tag value such as `"-6.42 dB"` or `"+1.5"`.
 fn parse_rg_db(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
@@ -208,6 +215,16 @@ pub struct UniversalDemuxer {
     time_bases: Vec<ffmpeg::Rational>,
     /// Per-stream detected frame rates indexed by stream index.
     frame_rates: Vec<Option<f64>>,
+    /// Per-stream last normalized PTS in microseconds (used for zero-alloc monotonic NOPTS fallback).
+    last_stream_pts_us: Vec<Option<i64>>,
+    /// Per-stream last observed or FPS-derived packet duration in microseconds.
+    last_stream_dur_us: Vec<i64>,
+    /// Fallback normalized PTS when stream index exceeds `last_stream_pts_us` (unit tests / dynamic streams).
+    fallback_pts_us: Option<i64>,
+    /// Fallback packet duration in microseconds when stream index exceeds `last_stream_dur_us`.
+    fallback_dur_us: i64,
+    /// Optional embedded cover-art bytes captured from `AV_DISPOSITION_ATTACHED_PIC` stream at open.
+    attached_pic_data: Option<Vec<u8>>,
     /// Buffered packet retained after a keyframe seek to determine landed PTS.
     peeked_packet: Option<DemuxPacket>,
     /// Container presentation start time offset in microseconds (AV_TIME_BASE units).
@@ -233,6 +250,11 @@ impl UniversalDemuxer {
             info: None,
             time_bases: Vec::new(),
             frame_rates: Vec::new(),
+            last_stream_pts_us: Vec::new(),
+            last_stream_dur_us: Vec::new(),
+            fallback_pts_us: None,
+            fallback_dur_us: 0,
+            attached_pic_data: None,
             peeked_packet: None,
             start_time_us: 0,
             preferred_seek_stream_index: None,
@@ -259,7 +281,11 @@ impl UniversalDemuxer {
         let mut font_attachments = Vec::new();
         let mut time_bases = Vec::new();
         let mut frame_rates = Vec::new();
+        let mut last_stream_pts_us = Vec::new();
+        let mut last_stream_dur_us = Vec::new();
         let mut discard_indices = Vec::new();
+        let mut has_attached_pic = false;
+        let mut attached_pic_data: Option<Vec<u8>> = None;
         let container_replay_gain = extract_replay_gain_from_dict(ictx.metadata());
 
         for s in ictx.streams() {
@@ -269,20 +295,55 @@ impl UniversalDemuxer {
 
             let r = s.avg_frame_rate();
             let fps = if r.denominator() > 0 && r.numerator() > 0 {
-                Some(r.numerator() as f64 / r.denominator() as f64)
+                let f = r.numerator() as f64 / r.denominator() as f64;
+                if f.is_finite() && f > 0.0 {
+                    Some(f)
+                } else {
+                    None
+                }
             } else {
                 let r2 = s.rate();
                 if r2.denominator() > 0 && r2.numerator() > 0 {
-                    Some(r2.numerator() as f64 / r2.denominator() as f64)
+                    let f = r2.numerator() as f64 / r2.denominator() as f64;
+                    if f.is_finite() && f > 0.0 {
+                        Some(f)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             };
             frame_rates.push(fps);
+            last_stream_pts_us.push(None);
+            let default_dur_us = fps
+                .filter(|&f| f.is_finite() && f > 0.0)
+                .map(|f| (1_000_000.0 / f).round().clamp(1.0, 10_000_000.0) as i64)
+                .unwrap_or(0);
+            last_stream_dur_us.push(default_dur_us);
 
             let disp = s.disposition();
             let is_attached_pic = disp.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC);
             if is_attached_pic {
+                has_attached_pic = true;
+                if attached_pic_data.is_none() {
+                    // SAFETY: `s.as_ptr()` points to a valid `AVStream` owned by `ictx` for the
+                    // duration of this loop. We check `attached_pic.data` for non-null and bound
+                    // `attached_pic.size` to `1..=MAX_ATTACHED_PIC_BYTES` before slicing.
+                    unsafe {
+                        let raw_stream = s.as_ptr();
+                        if !raw_stream.is_null() {
+                            let pkt = &(*raw_stream).attached_pic;
+                            if !pkt.data.is_null()
+                                && pkt.size > 0
+                                && (pkt.size as usize) <= MAX_ATTACHED_PIC_BYTES
+                            {
+                                let slice = std::slice::from_raw_parts(pkt.data, pkt.size as usize);
+                                attached_pic_data = Some(slice.to_vec());
+                            }
+                        }
+                    }
+                }
                 discard_indices.push(s_idx);
                 continue;
             }
@@ -560,13 +621,21 @@ impl UniversalDemuxer {
             } else {
                 let mut min_st = i64::MAX;
                 for s in ictx.streams() {
+                    if s.disposition()
+                        .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+                    {
+                        continue;
+                    }
                     let s_st = s.start_time();
                     if s_st != ffmpeg::ffi::AV_NOPTS_VALUE && s_st > 0 {
                         let tb = s.time_base();
-                        let den = if tb.denominator() != 0 { tb.denominator() as i128 } else { 1 };
-                        let us = (s_st as i128 * tb.numerator() as i128 * 1_000_000) / den;
-                        if us > 0 && (us as i64) < min_st {
-                            min_st = us as i64;
+                        if tb.numerator() > 0 && tb.denominator() > 0 {
+                            let us = ((s_st as i128 * tb.numerator() as i128 * 1_000_000)
+                                / tb.denominator() as i128)
+                                .clamp(0, i64::MAX as i128) as i64;
+                            if us > 0 && us < min_st {
+                                min_st = us;
+                            }
                         }
                     }
                 }
@@ -582,14 +651,23 @@ impl UniversalDemuxer {
         for ch in ictx.chapters() {
             let id = ch.id();
             let tb = ch.time_base();
-            let num = tb.numerator() as i128;
-            let den = if tb.denominator() != 0 {
-                tb.denominator() as i128
+            let (num, den) = if tb.numerator() > 0 && tb.denominator() > 0 {
+                (tb.numerator() as i128, tb.denominator() as i128)
             } else {
-                1
+                (1i128, 1_000_000i128)
             };
-            let start_us = (ch.start() as i128 * num * 1_000_000) / den;
-            let end_us = (ch.end() as i128 * num * 1_000_000) / den;
+            let raw_start = ch.start();
+            let raw_end = ch.end();
+            let start_us = if raw_start != ffmpeg::ffi::AV_NOPTS_VALUE {
+                (raw_start as i128 * num * 1_000_000) / den
+            } else {
+                start_time_us as i128
+            };
+            let end_us = if raw_end != ffmpeg::ffi::AV_NOPTS_VALUE {
+                (raw_end as i128 * num * 1_000_000) / den
+            } else {
+                start_us
+            };
             let norm_start_us = (start_us - start_time_us as i128).max(0);
             let norm_end_us = (end_us - start_time_us as i128).max(norm_start_us);
             let start_ms = (norm_start_us / 1000).clamp(0, u64::MAX as i128) as u64;
@@ -608,6 +686,8 @@ impl UniversalDemuxer {
         }
         chapters.sort_by_key(|c| (c.start_ms, c.end_ms, c.id));
 
+        let has_video_stream = tracks.iter().any(|t| t.track_type == TrackType::Video);
+
         let preferred_seek_stream_index = tracks
             .iter()
             .find(|t| t.track_type == TrackType::Video)
@@ -621,10 +701,17 @@ impl UniversalDemuxer {
             chapters,
             replay_gain: container_replay_gain,
             font_attachments,
+            has_video_stream,
+            has_attached_pic,
         };
 
         self.time_bases = time_bases;
         self.frame_rates = frame_rates;
+        self.last_stream_pts_us = last_stream_pts_us;
+        self.last_stream_dur_us = last_stream_dur_us;
+        self.fallback_pts_us = None;
+        self.fallback_dur_us = 0;
+        self.attached_pic_data = attached_pic_data;
         self.info = Some(info.clone());
         self.ictx = Some(ictx);
         self.peeked_packet = None;
@@ -798,7 +885,11 @@ impl UniversalDemuxer {
     }
 
     /// Normalizes raw packet timestamps against container start time to yield 0-based timestamps.
-    fn normalize_packet(&self, packet: &ffmpeg::Packet) -> DemuxPacket {
+    ///
+    /// When both `PTS` and `DTS` are absent (`AV_NOPTS_VALUE`), synthesizes a monotonic fallback
+    /// timestamp from the stream's last emitted PTS plus packet/FPS duration with zero heap
+    /// allocations.
+    fn normalize_packet(&mut self, packet: &ffmpeg::Packet) -> DemuxPacket {
         let s_idx = packet.stream();
         let tb = if s_idx < self.time_bases.len() {
             self.time_bases[s_idx]
@@ -806,33 +897,99 @@ impl UniversalDemuxer {
             ffmpeg::Rational(1, 1000)
         };
 
-        let num = tb.numerator() as i128;
-        let den = if tb.denominator() != 0 {
-            tb.denominator() as i128
+        let (num, den) = if tb.numerator() > 0 && tb.denominator() > 0 {
+            (tb.numerator() as i128, tb.denominator() as i128)
         } else {
-            1
+            (1i128, 1000i128)
         };
 
-        let raw_pts = packet.pts().or_else(|| packet.dts()).unwrap_or(0);
-        let raw_pts_us = (raw_pts as i128 * num * 1_000_000) / den;
-        // Preserve signed negative edit-list/priming PTS offsets in `pts_us` while clamping
-        // unsigned `pts_ms` cleanly to `0`.
-        let norm_pts_us = raw_pts_us - self.start_time_us as i128;
-        let pts_us = norm_pts_us.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        let pts_ms = (norm_pts_us.max(0) as u64) / 1000;
-
-        let dts_ms = packet.dts().map(|dts| {
-            let dts_us = (dts as i128 * num * 1_000_000) / den;
-            let norm_dts_us = (dts_us - self.start_time_us as i128).max(0);
-            (norm_dts_us / 1000) as u64
-        });
-
-        let duration_ms = if packet.duration() > 0 {
-            let dur_us = (packet.duration() as i128 * num * 1_000_000) / den;
-            Some((dur_us / 1000) as u64)
+        let dur_us = if packet.duration() > 0 {
+            let d = ((packet.duration() as i128 * num * 1_000_000) / den)
+                .clamp(0, i64::MAX as i128) as i64;
+            if d > 0 {
+                if let Some(slot) = self.last_stream_dur_us.get_mut(s_idx) {
+                    *slot = d;
+                } else {
+                    self.fallback_dur_us = d;
+                }
+                Some(d)
+            } else {
+                None
+            }
         } else {
             None
         };
+
+        let valid_raw_pts = packet
+            .pts()
+            .filter(|&v| v != ffmpeg::ffi::AV_NOPTS_VALUE)
+            .or_else(|| {
+                packet
+                    .dts()
+                    .filter(|&v| v != ffmpeg::ffi::AV_NOPTS_VALUE)
+            });
+
+        let pts_us = if let Some(raw_pts) = valid_raw_pts {
+            let raw_pts_us = (raw_pts as i128 * num * 1_000_000) / den;
+            // Preserve signed negative edit-list/priming PTS offsets in `pts_us` while clamping
+            // unsigned `pts_ms` cleanly to `0`.
+            let norm_pts_us = raw_pts_us - self.start_time_us as i128;
+            let clamped = norm_pts_us.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+            if let Some(slot) = self.last_stream_pts_us.get_mut(s_idx) {
+                *slot = Some(clamped);
+            } else {
+                self.fallback_pts_us = Some(clamped);
+            }
+            clamped
+        } else {
+            // Missing / AV_NOPTS_VALUE timestamp: synthesize monotonic fallback PTS without allocating.
+            let prev = self
+                .last_stream_pts_us
+                .get(s_idx)
+                .copied()
+                .flatten()
+                .or(if s_idx >= self.last_stream_pts_us.len() {
+                    self.fallback_pts_us
+                } else {
+                    None
+                });
+            let step = dur_us
+                .or_else(|| {
+                    self.last_stream_dur_us
+                        .get(s_idx)
+                        .copied()
+                        .filter(|&d| d > 0)
+                })
+                .or(if s_idx >= self.last_stream_dur_us.len() && self.fallback_dur_us > 0 {
+                    Some(self.fallback_dur_us)
+                } else {
+                    None
+                })
+                .unwrap_or(0);
+            let synth = match prev {
+                Some(prev_us) => prev_us.saturating_add(step),
+                None => 0,
+            };
+            if let Some(slot) = self.last_stream_pts_us.get_mut(s_idx) {
+                *slot = Some(synth);
+            } else {
+                self.fallback_pts_us = Some(synth);
+            }
+            synth
+        };
+
+        let pts_ms = (pts_us.max(0) as u64) / 1000;
+
+        let dts_ms = packet
+            .dts()
+            .filter(|&dts| dts != ffmpeg::ffi::AV_NOPTS_VALUE)
+            .map(|dts| {
+                let dts_us = (dts as i128 * num * 1_000_000) / den;
+                let norm_dts_us = (dts_us - self.start_time_us as i128).max(0);
+                (norm_dts_us / 1000).min(u64::MAX as i128) as u64
+            });
+
+        let duration_ms = dur_us.map(|d| (d as u64) / 1000);
 
         let is_keyframe = packet.is_key();
         let data = packet.data().unwrap_or(&[]).to_vec();
@@ -851,6 +1008,12 @@ impl UniversalDemuxer {
     /// Returns a reference to the active container metadata, if initialized.
     pub fn container_info(&self) -> Option<&ContainerInfo> {
         self.info.as_ref()
+    }
+
+    /// Returns embedded album cover-art packet bytes (`AV_DISPOSITION_ATTACHED_PIC`), if present.
+    #[inline]
+    pub fn attached_pic(&self) -> Option<&[u8]> {
+        self.attached_pic_data.as_deref()
     }
 
     /// Returns the slice of chapters declared in this media container.
@@ -1004,6 +1167,7 @@ impl Demuxer for UniversalDemuxer {
 
         let mut packet = ffmpeg::Packet::empty();
         let mut consecutive_invalid_data = 0usize;
+        let mut consecutive_empty_packets = 0usize;
         loop {
             let read_res = {
                 let ictx = self.ictx.as_mut().expect("ictx checked above");
@@ -1013,6 +1177,15 @@ impl Demuxer for UniversalDemuxer {
                 Ok(()) => {
                     consecutive_invalid_data = 0;
                     if self.is_stream_discarded(packet.stream()) {
+                        continue;
+                    }
+                    if packet.size() == 0 || packet.data().is_none_or(|d| d.is_empty()) {
+                        consecutive_empty_packets += 1;
+                        if consecutive_empty_packets > MAX_CONSECUTIVE_EMPTY_PACKETS {
+                            return Err(DemuxError::CorruptedBlock(format!(
+                                "exceeded {MAX_CONSECUTIVE_EMPTY_PACKETS} consecutive 0-byte packets while demuxing"
+                            )));
+                        }
                         continue;
                     }
                     return Ok(Some(self.normalize_packet(&packet)));
@@ -1037,10 +1210,18 @@ impl Demuxer for UniversalDemuxer {
 
     fn seek_to(&mut self, target_pts_ms: u64) -> Result<u64, DemuxError> {
         self.peeked_packet = None;
+        self.last_stream_pts_us.fill(None);
+        self.fallback_pts_us = None;
 
+        let is_zero_duration = self
+            .info
+            .as_ref()
+            .is_some_and(|i| i.duration_ms == Some(0));
+        let effective_target_ms = if is_zero_duration { 0 } else { target_pts_ms };
+        let clamped_target_ms = effective_target_ms.min((i64::MAX / 1000) as u64) as i64;
         let target_us = self
             .start_time_us
-            .saturating_add((target_pts_ms as i64).saturating_mul(1000));
+            .saturating_add(clamped_target_ms.saturating_mul(1000));
 
         let preferred_stream = self
             .preferred_seek_stream_index
@@ -1141,6 +1322,9 @@ impl Demuxer for UniversalDemuxer {
             };
 
             if seek_ret < 0 {
+                if is_zero_duration {
+                    return Ok(0);
+                }
                 return Err(DemuxError::Io(format!(
                     "FFmpeg seek failure: {}",
                     ffmpeg::Error::from(seek_ret)
@@ -1152,6 +1336,7 @@ impl Demuxer for UniversalDemuxer {
         // in `self.peeked_packet` so the post-seek keyframe is never dropped.
         let mut packet = ffmpeg::Packet::empty();
         let mut consecutive_invalid_data = 0usize;
+        let mut consecutive_empty_packets = 0usize;
         loop {
             let read_res = {
                 let ictx = self.ictx.as_mut().expect("ictx checked above");
@@ -1161,6 +1346,15 @@ impl Demuxer for UniversalDemuxer {
                 Ok(()) => {
                     consecutive_invalid_data = 0;
                     if self.is_stream_discarded(packet.stream()) {
+                        continue;
+                    }
+                    if packet.size() == 0 || packet.data().is_none_or(|d| d.is_empty()) {
+                        consecutive_empty_packets += 1;
+                        if consecutive_empty_packets > MAX_CONSECUTIVE_EMPTY_PACKETS {
+                            return Err(DemuxError::CorruptedBlock(format!(
+                                "exceeded {MAX_CONSECUTIVE_EMPTY_PACKETS} consecutive 0-byte packets after seek"
+                            )));
+                        }
                         continue;
                     }
                     let demux_packet = self.normalize_packet(&packet);
@@ -1177,7 +1371,7 @@ impl Demuxer for UniversalDemuxer {
                     }
                     continue;
                 }
-                Err(ffmpeg::Error::Eof) => return Ok(target_pts_ms),
+                Err(ffmpeg::Error::Eof) => return Ok(effective_target_ms),
                 Err(e) => return Err(DemuxError::Io(format!("FFmpeg read post-seek error: {e}"))),
             }
         }
@@ -1421,6 +1615,206 @@ mod tests {
 
         // Attachment streams must not leak into media tracks
         assert!(info.tracks.iter().all(|t| t.track_type == TrackType::Video));
+        assert!(info.has_video_stream);
+        assert!(!info.has_attached_pic);
+        assert!(demuxer.attached_pic().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audio_only_with_attached_pic_cover_art_ignored_as_video() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_attached_pic_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cover_path = dir.join("cover.jpg");
+        let mp3_path = dir.join("audio_with_cover.mp3");
+
+        // 1. Generate a small valid JPEG image for cover art
+        let cover_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:d=0.1",
+                "-frames:v",
+                "1",
+                cover_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(cover_status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // 2. Mux audio-only MP3 with attached JPEG cover art (ID3v2 APIC -> AV_DISPOSITION_ATTACHED_PIC)
+        let mp3_status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0:sample_rate=44100",
+                "-i",
+                cover_path.to_str().unwrap(),
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:a",
+                "libmp3lame",
+                "-c:v",
+                "mjpeg",
+                "-disposition:v:0",
+                "attached_pic",
+                "-id3v2_version",
+                "3",
+                mp3_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(mp3_status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut demuxer = UniversalDemuxer::open_file(&mp3_path).expect("open mp3 with cover");
+        let info = demuxer.container_info().expect("container info").clone();
+
+        // Must cleanly distinguish cover art from real video tracks
+        assert!(
+            !info.has_video_stream,
+            "audio-only MP3 with ATTACHED_PIC must report has_video_stream == false"
+        );
+        assert!(info.is_audio_only(), "must report is_audio_only() == true");
+        assert!(
+            info.has_attached_pic,
+            "must report has_attached_pic == true"
+        );
+        assert!(
+            info.tracks.iter().all(|t| t.track_type == TrackType::Audio),
+            "ATTACHED_PIC must not appear as a TrackType::Video track: {:?}",
+            info.tracks
+        );
+        assert!(!info.tracks.is_empty(), "audio track must be present");
+
+        // Cover-art packet bytes should be captured (JPEG starts with 0xFF 0xD8)
+        if let Some(pic) = demuxer.attached_pic() {
+            assert!(pic.len() >= 2, "cover art bytes should be non-empty");
+            assert_eq!(&pic[..2], &[0xFF, 0xD8], "expected JPEG magic header in cover art");
+        }
+
+        // Demuxing packets must yield only audio packets (no 1-frame JPEG stalling video pacing)
+        let audio_track_id = info.tracks[0].track_id;
+        let mut count = 0usize;
+        while let Some(pkt) = demuxer.read_packet().expect("read audio packet") {
+            assert_eq!(pkt.track_id, audio_track_id);
+            assert!(!pkt.data.is_empty());
+            count += 1;
+        }
+        assert!(count >= 10, "expected >= 10 MP3 audio packets, got {count}");
+
+        // Seeking on audio-only container with cover art must succeed cleanly
+        let landed = demuxer.seek_to(500).expect("seek audio-only mp3");
+        assert!(landed <= 1200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_packet_synthesizes_monotonic_pts_on_nopts_and_zero_den() {
+        let mut demuxer = UniversalDemuxer::new();
+        demuxer.time_bases = vec![ffmpeg::Rational(1, 1000), ffmpeg::Rational(1, 0)];
+        demuxer.last_stream_pts_us = vec![None, None];
+        demuxer.last_stream_dur_us = vec![40_000, 33_333];
+        demuxer.start_time_us = 0;
+
+        // 1. Stream 0 packets with missing PTS & DTS (AV_NOPTS_VALUE) and explicit duration=40ms
+        for expected_ms in [0u64, 40, 80, 120] {
+            let mut pkt = ffmpeg::Packet::copy(&[0xAA, 0xBB, 0xCC]);
+            pkt.set_stream(0);
+            pkt.set_pts(None);
+            pkt.set_dts(None);
+            pkt.set_duration(40);
+            let norm = demuxer.normalize_packet(&pkt);
+            assert_eq!(norm.pts_ms, expected_ms);
+            assert_eq!(norm.pts_us, (expected_ms as i64) * 1000);
+            assert_eq!(norm.duration_ms, Some(40));
+        }
+
+        // 2. Packet with explicit AV_NOPTS_VALUE and duration=0 still advances using cached duration
+        let mut nopts_pkt = ffmpeg::Packet::copy(&[0x11, 0x22]);
+        nopts_pkt.set_stream(0);
+        nopts_pkt.set_pts(Some(ffmpeg::ffi::AV_NOPTS_VALUE));
+        nopts_pkt.set_dts(Some(ffmpeg::ffi::AV_NOPTS_VALUE));
+        nopts_pkt.set_duration(0);
+        let norm_next = demuxer.normalize_packet(&nopts_pkt);
+        assert_eq!(norm_next.pts_ms, 160);
+
+        // 3. Zero-denominator timebase must never divide-by-zero or panic
+        let mut zero_den_pkt = ffmpeg::Packet::copy(&[0xDE, 0xAD]);
+        zero_den_pkt.set_stream(1);
+        zero_den_pkt.set_pts(Some(500));
+        let norm_zero_den = demuxer.normalize_packet(&zero_den_pkt);
+        assert_eq!(norm_zero_den.pts_ms, 500);
+
+        // 4. Empty packet normalized directly does not panic
+        let empty_pkt = ffmpeg::Packet::empty();
+        let norm_empty = demuxer.normalize_packet(&empty_pkt);
+        assert!(norm_empty.data.is_empty());
+    }
+
+    #[test]
+    fn test_zero_duration_container_seek_safety() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_zero_dur_seek_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mkv_path = dir.join("single_frame.mkv");
+
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=0.04:r=25",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                mkv_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let mut demuxer = UniversalDemuxer::open_file(&mkv_path).expect("open single-frame mkv");
+        // Explicitly simulate a zero-duration container metadata header
+        if let Some(ref mut info) = demuxer.info {
+            info.duration_ms = Some(0);
+        }
+
+        // Seeking to 0, non-zero, and u64::MAX must never divide by zero, wrap negative, or error
+        assert_eq!(demuxer.seek_to(0).expect("seek(0)"), 0);
+        assert_eq!(demuxer.seek_to(5_000).expect("seek(5000)"), 0);
+        assert_eq!(demuxer.seek_to(u64::MAX).expect("seek(u64::MAX)"), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

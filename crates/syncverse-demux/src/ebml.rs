@@ -889,6 +889,7 @@ impl Demuxer for EbmlDemuxer {
             .seek(SeekFrom::Start(initial_play_pos))
             .map_err(|e| DemuxError::Io(e.to_string()))?;
 
+        let has_video_stream = self.tracks.iter().any(|t| t.track_type == TrackType::Video);
         let info = ContainerInfo {
             duration_ms: self.duration_ms,
             timescale: self.timestamp_scale_ns,
@@ -896,6 +897,8 @@ impl Demuxer for EbmlDemuxer {
             chapters: Vec::new(),
             replay_gain: None,
             font_attachments: Vec::new(),
+            has_video_stream,
+            has_attached_pic: false,
         };
 
         self.info = Some(info.clone());

@@ -292,13 +292,17 @@ impl AudioEqualizerConfig {
 }
 
 /// 10-band IIR biquad graphic equalizer processing interleaved 32-bit float stereo audio.
+///
+/// Entirely stack-allocated (fixed `[usize; 10]` active band table) with zero heap allocations
+/// during construction, configuration updates, cloning, or steady-state sample processing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioEqualizer10Band {
     sample_rate: u32,
     config: AudioEqualizerConfig,
     filters: [BiquadFilter; 10],
     pre_amp_linear: f32,
-    active_band_indices: Vec<usize>,
+    active_band_indices: [usize; 10],
+    active_band_count: usize,
 }
 
 impl Default for AudioEqualizer10Band {
@@ -315,7 +319,8 @@ impl AudioEqualizer10Band {
             config,
             filters: [BiquadFilter::identity(); 10],
             pre_amp_linear: 1.0,
-            active_band_indices: Vec::with_capacity(10),
+            active_band_indices: [0; 10],
+            active_band_count: 0,
         };
         eq.recalculate();
         eq
@@ -328,7 +333,8 @@ impl AudioEqualizer10Band {
 
     /// Returns `true` if the equalizer is enabled and actively modifying audio.
     pub fn is_active(&self) -> bool {
-        self.config.enabled && (!self.active_band_indices.is_empty() || (self.pre_amp_linear - 1.0).abs() >= 0.005)
+        self.config.enabled
+            && (self.active_band_count > 0 || (self.pre_amp_linear - 1.0).abs() >= 0.005)
     }
 
     /// Updates the equalizer configuration and recalculates filter coefficients.
@@ -348,14 +354,16 @@ impl AudioEqualizer10Band {
     /// preserving biquad delay states (`s1`, `s2`) to prevent audible clicks when moving EQ sliders.
     fn recalculate(&mut self) {
         self.pre_amp_linear = db_to_linear(self.config.pre_amp_db.clamp(-20.0, 20.0));
-        self.active_band_indices.clear();
+        self.active_band_count = 0;
+        self.active_band_indices = [0; 10];
 
         let sr = self.sample_rate as f32;
         for (i, &freq) in BAND_FREQUENCIES.iter().enumerate() {
             let gain = self.config.bands[i].clamp(-20.0, 20.0);
             if gain.abs() >= 0.05 {
                 self.filters[i].set_peaking_eq(sr, freq, 1.414, gain);
-                self.active_band_indices.push(i);
+                self.active_band_indices[self.active_band_count] = i;
+                self.active_band_count += 1;
             } else {
                 self.filters[i].set_identity();
             }
@@ -372,13 +380,15 @@ impl AudioEqualizer10Band {
         }
 
         let pre_amp = self.pre_amp_linear;
+        let active_count = self.active_band_count;
         let (chunks, remainder) = samples.as_chunks_mut::<2>();
 
         for [left, right] in chunks {
             *left *= pre_amp;
             *right *= pre_amp;
 
-            for &idx in &self.active_band_indices {
+            for slot in 0..active_count {
+                let idx = self.active_band_indices[slot];
                 self.filters[idx].process_stereo(left, right);
             }
 

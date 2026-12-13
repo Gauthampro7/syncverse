@@ -83,7 +83,8 @@ impl WsolaTimeStretcher {
             hop_s,
             delta_max,
             window,
-            input_buf: VecDeque::with_capacity(window_frames * ch * 4),
+            // Preallocate 6x window frames so even 4.0x speed + full chunk ingestion never reallocates.
+            input_buf: VecDeque::with_capacity(window_frames * ch * 6),
             discarded_frames: 0,
             prev_tail: vec![0.0; hop_s * ch],
             prev_template_mono: vec![0.0; hop_s],
@@ -158,12 +159,16 @@ impl WsolaTimeStretcher {
             return;
         }
 
-        self.input_buf.reserve(complete_samples);
-        for &s in &input[..complete_samples] {
-            self.input_buf.push_back(if s.is_finite() { s } else { 0.0 });
+        // Ingest in bounded window-sized chunks and synthesize immediately so `input_buf` stays
+        // strictly within its preallocated capacity (zero steady-state heap allocations even for
+        // arbitrarily large input slices or 4.0x speed).
+        let chunk_samples = self.window_frames * ch;
+        for chunk in input[..complete_samples].chunks(chunk_samples) {
+            for &s in chunk {
+                self.input_buf.push_back(if s.is_finite() { s } else { 0.0 });
+            }
+            self.synthesize_available(output);
         }
-
-        self.synthesize_available(output);
     }
 
     /// Drains any remaining buffered audio tail at end-of-stream into `output` and resets state.

@@ -47,15 +47,33 @@ impl From<UniversalAudioError> for CodecError {
     }
 }
 
-/// Helper extracting or computing the effective channel layout from a frame.
+/// Helper extracting or computing a valid non-empty channel layout from a decoded audio frame,
+/// falling back to the decoder context layout or stereo when frame metadata is incomplete.
 #[inline]
-fn effective_layout(frame: &AudioFrame) -> ChannelLayout {
+fn effective_layout(frame: &AudioFrame, decoder: &ffmpeg_next::decoder::Audio) -> ChannelLayout {
     let layout = frame.channel_layout();
-    if layout.is_empty() || layout.channels() == 0 {
-        ChannelLayout::default(frame.channels() as i32)
-    } else {
-        layout
+    if !layout.is_empty() && layout.channels() > 0 {
+        return layout;
     }
+    let frame_ch = frame.channels();
+    if frame_ch > 0 {
+        let def = ChannelLayout::default(frame_ch as i32);
+        if !def.is_empty() && def.channels() > 0 {
+            return def;
+        }
+    }
+    let dec_layout = decoder.channel_layout();
+    if !dec_layout.is_empty() && dec_layout.channels() > 0 {
+        return dec_layout;
+    }
+    let dec_ch = decoder.channels();
+    if dec_ch > 0 {
+        let def = ChannelLayout::default(dec_ch as i32);
+        if !def.is_empty() && def.channels() > 0 {
+            return def;
+        }
+    }
+    ChannelLayout::STEREO
 }
 
 /// Universal audio decoder supporting AAC, MP3, Opus, Vorbis, FLAC, AC3, E-AC3, DTS, and uncompressed PCM.
@@ -68,6 +86,7 @@ pub struct UniversalAudioDecoder {
     samples_since_anchor: u64,
     last_in_format: Option<Sample>,
     last_in_layout: Option<ChannelLayout>,
+    last_in_channels: Option<u16>,
     last_in_rate: Option<u32>,
 }
 
@@ -97,6 +116,7 @@ impl UniversalAudioDecoder {
             samples_since_anchor: 0,
             last_in_format: None,
             last_in_layout: None,
+            last_in_channels: None,
             last_in_rate: None,
         })
     }
@@ -150,6 +170,7 @@ impl UniversalAudioDecoder {
             samples_since_anchor: 0,
             last_in_format: None,
             last_in_layout: None,
+            last_in_channels: None,
             last_in_rate: None,
         })
     }
@@ -212,18 +233,28 @@ impl UniversalAudioDecoder {
         self.base_pts_us.saturating_add(delta_us)
     }
 
-    /// Decodes raw compressed audio packet bytes with explicit presentation timestamp in microseconds.
+    /// Decodes raw compressed audio packet bytes with an optional presentation timestamp in
+    /// microseconds.
     ///
-    /// Tracks continuous sample progression in exact integer samples (`base_pts_us + samples * 1_000_000 / 48_000`)
-    /// and only re-anchors `base_pts_us` when the decoded frame PTS diverges from the expected
-    /// continuous sample clock by more than `2_000 us` (2 ms).
-    pub fn decode_packet_us(
+    /// - `0`-byte payloads are safely ignored as a zero-allocation no-op so FFmpeg never enters
+    ///   spurious EOF draining mode.
+    /// - When `pts_us` is `None` or `AV_NOPTS_VALUE`, the continuous sample clock
+    ///   (`base_pts_us + samples * 1_000_000 / 48_000`) synthesizes monotonic sample-accurate
+    ///   timestamps without re-anchoring to invalid sentinel values.
+    pub fn decode_packet_optional_pts_us(
         &mut self,
         data: &[u8],
-        pts_us: i64,
+        pts_us: Option<i64>,
     ) -> Result<Vec<AudioFramePCM>, UniversalAudioError> {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let valid_pts_us = pts_us.filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE);
         let mut pkt = Packet::copy(data);
-        pkt.set_pts(Some(pts_us));
+        if let Some(ts) = valid_pts_us {
+            pkt.set_pts(Some(ts));
+        }
 
         let mut output_frames = Vec::new();
         let mut raw_frame = AudioFrame::empty();
@@ -235,8 +266,10 @@ impl UniversalAudioDecoder {
                     if errno == ffmpeg_next::ffi::EAGAIN || errno == ffmpeg_next::ffi::EWOULDBLOCK
             ) {
                 while self.decoder.receive_frame(&mut raw_frame).is_ok() {
-                    let pcm_frame = self.process_and_resample(&mut raw_frame, pts_us)?;
-                    output_frames.push(pcm_frame);
+                    if let Some(pcm_frame) = self.process_and_resample(&mut raw_frame, valid_pts_us)?
+                    {
+                        output_frames.push(pcm_frame);
+                    }
                 }
                 self.decoder.send_packet(&pkt)?;
             } else {
@@ -245,11 +278,26 @@ impl UniversalAudioDecoder {
         }
 
         while self.decoder.receive_frame(&mut raw_frame).is_ok() {
-            let pcm_frame = self.process_and_resample(&mut raw_frame, pts_us)?;
-            output_frames.push(pcm_frame);
+            if let Some(pcm_frame) = self.process_and_resample(&mut raw_frame, valid_pts_us)? {
+                output_frames.push(pcm_frame);
+            }
         }
 
         Ok(output_frames)
+    }
+
+    /// Decodes raw compressed audio packet bytes with explicit presentation timestamp in microseconds.
+    ///
+    /// Tracks continuous sample progression in exact integer samples (`base_pts_us + samples * 1_000_000 / 48_000`)
+    /// and only re-anchors `base_pts_us` when the decoded frame PTS diverges from the expected
+    /// continuous sample clock by more than `2_000 us` (2 ms).
+    pub fn decode_packet_us(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+    ) -> Result<Vec<AudioFramePCM>, UniversalAudioError> {
+        let opt_pts = (pts_us != ffmpeg_next::ffi::AV_NOPTS_VALUE).then_some(pts_us);
+        self.decode_packet_optional_pts_us(data, opt_pts)
     }
 
     /// Decodes raw compressed audio packet bytes with explicit presentation timestamp in milliseconds.
@@ -258,6 +306,9 @@ impl UniversalAudioDecoder {
         packet_data: &[u8],
         pts_ms: u64,
     ) -> Result<Vec<AudioFramePCM>, UniversalAudioError> {
+        if packet_data.is_empty() {
+            return Ok(Vec::new());
+        }
         let pts_us = (pts_ms as i64).saturating_mul(1000);
         self.decode_packet_us(packet_data, pts_us)
     }
@@ -268,6 +319,7 @@ impl UniversalAudioDecoder {
         self.resampler = None;
         self.last_in_format = None;
         self.last_in_layout = None;
+        self.last_in_channels = None;
         self.last_in_rate = None;
         self.anchored = false;
         self.base_pts_us = 0;
@@ -284,8 +336,8 @@ impl UniversalAudioDecoder {
         let mut raw_frame = AudioFrame::empty();
 
         while self.decoder.receive_frame(&mut raw_frame).is_ok() {
-            let fallback_us = self.expected_pts_us();
-            if let Ok(pcm_frame) = self.process_and_resample(&mut raw_frame, fallback_us) {
+            let fallback_us = Some(self.expected_pts_us());
+            if let Ok(Some(pcm_frame)) = self.process_and_resample(&mut raw_frame, fallback_us) {
                 output_frames.push(pcm_frame);
             }
         }
@@ -293,8 +345,8 @@ impl UniversalAudioDecoder {
         // Flush resampler internal delay buffer if active
         if let Some(ref mut resampler) = self.resampler {
             if let Some(delay) = resampler.delay() {
-                let delay_samples = delay.output as usize;
-                if delay_samples > 0 {
+                if delay.output > 0 {
+                    let delay_samples = delay.output as usize;
                     let dst_format = Sample::F32(Type::Packed);
                     let dst_layout = ChannelLayout::STEREO;
                     let mut flush_frame = AudioFrame::new(dst_format, delay_samples, dst_layout);
@@ -334,49 +386,103 @@ impl UniversalAudioDecoder {
     }
 
     /// Resamples a decoded raw frame into standardized 48kHz stereo f32 and packages into `AudioFramePCM`.
+    ///
+    /// Automatically re-initializes the `libswresample` context whenever `frame.format()`,
+    /// `frame.rate()`, `frame.channel_layout()`, or `frame.channels()` changes mid-stream.
+    /// Returns `Ok(None)` when the input frame has zero samples or the resampler buffers a small
+    /// priming frame without emitting output samples yet.
     fn process_and_resample(
         &mut self,
         raw_frame: &mut AudioFrame,
-        fallback_pts_us: i64,
-    ) -> Result<AudioFramePCM, UniversalAudioError> {
-        let frame_in_pts_us = raw_frame
-            .timestamp()
-            .or_else(|| raw_frame.pts())
-            .unwrap_or(fallback_pts_us);
-
-        let expected_us = self.expected_pts_us();
-        if !self.anchored
-            || frame_in_pts_us.abs_diff(expected_us) > Self::CONTINUITY_REANCHOR_THRESHOLD_US as u64
-        {
-            self.base_pts_us = frame_in_pts_us;
-            self.samples_since_anchor = 0;
-            self.anchored = true;
+        fallback_pts_us: Option<i64>,
+    ) -> Result<Option<AudioFramePCM>, UniversalAudioError> {
+        if raw_frame.samples() == 0 {
+            return Ok(None);
         }
 
-        let in_format = raw_frame.format();
-        let in_layout = effective_layout(raw_frame);
-        let in_rate = raw_frame.rate();
+        let frame_in_pts_us = raw_frame
+            .timestamp()
+            .filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE)
+            .or_else(|| {
+                raw_frame
+                    .pts()
+                    .filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE)
+            })
+            .or_else(|| fallback_pts_us.filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE));
 
-        if raw_frame.channel_layout().is_empty() {
+        match frame_in_pts_us {
+            Some(in_pts) => {
+                let expected_us = self.expected_pts_us();
+                if !self.anchored
+                    || in_pts.abs_diff(expected_us) > Self::CONTINUITY_REANCHOR_THRESHOLD_US as u64
+                {
+                    self.base_pts_us = in_pts;
+                    self.samples_since_anchor = 0;
+                    self.anchored = true;
+                }
+            }
+            None => {
+                // Missing / AV_NOPTS_VALUE timestamp: keep continuous sample clock monotonic.
+                if !self.anchored {
+                    self.base_pts_us = 0;
+                    self.samples_since_anchor = 0;
+                    self.anchored = true;
+                }
+            }
+        }
+
+        let in_format = match raw_frame.format() {
+            Sample::None => match self.decoder.format() {
+                Sample::None => {
+                    return Err(UniversalAudioError::InvalidConfig(
+                        "decoded audio frame has Sample::None format".into(),
+                    ));
+                }
+                dec_fmt => {
+                    raw_frame.set_format(dec_fmt);
+                    dec_fmt
+                }
+            },
+            fmt => fmt,
+        };
+
+        let in_layout = effective_layout(raw_frame, &self.decoder);
+        if raw_frame.channel_layout() != in_layout {
             raw_frame.set_channel_layout(in_layout);
+        }
+        let in_channels = (in_layout.channels().max(1)) as u16;
+
+        let in_rate = if raw_frame.rate() > 0 {
+            raw_frame.rate()
+        } else if self.decoder.rate() > 0 {
+            self.decoder.rate()
+        } else {
+            self.last_in_rate.unwrap_or(TARGET_AUDIO_SAMPLE_RATE)
+        };
+        if raw_frame.rate() != in_rate {
+            raw_frame.set_rate(in_rate);
         }
 
         let dst_format = Sample::F32(Type::Packed);
         let dst_layout = ChannelLayout::STEREO;
         let dst_rate = TARGET_AUDIO_SAMPLE_RATE;
 
-        // Reconfigure resampler if input format, channel layout, or sampling rate changed
+        // Reconfigure resampler if input format, channel layout, channel count, or sampling rate changed
         let needs_new_resampler = match (
             &self.resampler,
             self.last_in_format,
             self.last_in_layout,
+            self.last_in_channels,
             self.last_in_rate,
         ) {
-            (Some(_), Some(f), Some(l), Some(r)) => f != in_format || l != in_layout || r != in_rate,
+            (Some(_), Some(f), Some(l), Some(c), Some(r)) => {
+                f != in_format || l != in_layout || c != in_channels || r != in_rate
+            }
             _ => true,
         };
 
         if needs_new_resampler {
+            self.resampler = None;
             self.resampler = Some(ResamplerContext::get(
                 in_format,
                 in_layout,
@@ -387,6 +493,7 @@ impl UniversalAudioDecoder {
             )?);
             self.last_in_format = Some(in_format);
             self.last_in_layout = Some(in_layout);
+            self.last_in_channels = Some(in_channels);
             self.last_in_rate = Some(in_rate);
         }
 
@@ -395,6 +502,10 @@ impl UniversalAudioDecoder {
         let _ = resampler.run(raw_frame, &mut out_frame)?;
 
         let out_samples_count = out_frame.samples();
+        if out_samples_count == 0 {
+            return Ok(None);
+        }
+
         let plane = out_frame.plane::<f32>(0);
         let expected_floats = out_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
         let active_plane = &plane[..expected_floats.min(plane.len())];
@@ -413,6 +524,7 @@ impl UniversalAudioDecoder {
             frame_pts_ms,
             samples,
         )
+        .map(Some)
         .map_err(UniversalAudioError::Frame)
     }
 }
@@ -577,5 +689,116 @@ mod tests {
             .expect("post-flush decode");
         assert!(!resumed.is_empty(), "post-seek packet must decode cleanly");
         assert_eq!(resumed[0].pts_ms, 120_000);
+    }
+
+    #[test]
+    fn test_mid_stream_audio_resampler_parameter_changes() {
+        let _ = ffmpeg_next::init();
+        let mut dec =
+            UniversalAudioDecoder::from_codec_id(Id::PCM_S16LE, Some((1, 48_000)), None)
+                .expect("pcm decoder");
+
+        // Switch across sample formats, sample rates, and channel layouts mid-stream
+        let transitions = [
+            (Sample::I16(Type::Packed), ChannelLayout::MONO, 44_100u32, 1024usize),
+            (Sample::F32(Type::Planar), ChannelLayout::_5POINT1, 48_000u32, 1024usize),
+            (Sample::I32(Type::Packed), ChannelLayout::STEREO, 96_000u32, 2048usize),
+            (Sample::F32(Type::Packed), ChannelLayout::MONO, 22_050u32, 1024usize),
+            (Sample::I16(Type::Planar), ChannelLayout::STEREO, 48_000u32, 1024usize),
+        ];
+
+        let mut prev_pts_ms = 0u64;
+        for (idx, &(fmt, layout, rate, samples)) in transitions.iter().enumerate() {
+            let mut frame = AudioFrame::new(fmt, samples, layout);
+            frame.set_rate(rate);
+            frame.set_pts(None);
+            let out = dec
+                .process_and_resample(&mut frame, None)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "mid-stream resampler switch #{idx} ({fmt:?}, {layout:?}, {rate}Hz) failed: {e}"
+                    )
+                })
+                .expect("non-empty resampled frame expected");
+
+            assert_eq!(out.sample_rate, TARGET_AUDIO_SAMPLE_RATE);
+            assert_eq!(out.channels, TARGET_AUDIO_CHANNELS);
+            assert!(!out.samples.is_empty());
+            assert!(out.samples.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+            if idx > 0 {
+                assert!(
+                    out.pts_ms > prev_pts_ms,
+                    "monotonic PTS expected across resampler switches: prev={prev_pts_ms}, cur={}",
+                    out.pts_ms
+                );
+            }
+            prev_pts_ms = out.pts_ms;
+            assert_eq!(dec.last_in_format, Some(fmt));
+            assert_eq!(dec.last_in_layout, Some(layout));
+            assert_eq!(dec.last_in_rate, Some(rate));
+        }
+
+        // Empty 0-sample frame must return Ok(None) cleanly without panicking
+        let mut empty_frame = AudioFrame::empty();
+        assert!(dec.process_and_resample(&mut empty_frame, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_audio_zero_byte_packets_and_nopts_monotonic_pts() {
+        let _ = ffmpeg_next::init();
+        let path = ensure_48k_aac_fixture();
+        let mut ictx = ffmpeg_next::format::input(&path).expect("open aac");
+        let stream = ictx
+            .streams()
+            .best(ffmpeg_next::media::Type::Audio)
+            .expect("audio stream");
+        let stream_index = stream.index();
+
+        let mut dec = UniversalAudioDecoder::from_parameters(
+            stream.parameters(),
+            Some((stream.time_base().0, stream.time_base().1)),
+        )
+        .expect("aac decoder");
+
+        let packets: Vec<Vec<u8>> = ictx
+            .packets()
+            .filter(|(s, _)| s.index() == stream_index)
+            .map(|(_, p)| p.data().unwrap_or(&[]).to_vec())
+            .collect();
+        assert!(packets.len() >= 6);
+
+        // 0-byte packets before and between valid packets must never trigger FFmpeg EOF or errors
+        assert!(dec.decode_packet(&[], 0).expect("empty decode_packet").is_empty());
+        assert!(dec.decode_packet_us(&[], 0).expect("empty decode_packet_us").is_empty());
+        assert!(dec
+            .decode_packet_optional_pts_us(&[], None)
+            .expect("empty optional")
+            .is_empty());
+
+        // Feed real AAC packets with AV_NOPTS_VALUE / None and verify monotonic sample-clock PTS
+        let mut emitted = Vec::new();
+        for (i, pkt) in packets.iter().take(5).enumerate() {
+            // Interleave 0-byte packets to prove decoder does not enter EOF
+            assert!(dec.decode_packet(&[], 0).unwrap().is_empty());
+            let frames = if i % 2 == 0 {
+                dec.decode_packet_us(pkt, ffmpeg_next::ffi::AV_NOPTS_VALUE)
+                    .expect("decode with AV_NOPTS_VALUE")
+            } else {
+                dec.decode_packet_optional_pts_us(pkt, None)
+                    .expect("decode with None PTS")
+            };
+            emitted.extend(frames);
+        }
+
+        assert!(emitted.len() >= 4, "expected >= 4 decoded frames, got {}", emitted.len());
+        assert_eq!(emitted[0].pts_ms, 0);
+        for w in emitted.windows(2) {
+            assert!(
+                w[1].pts_ms > w[0].pts_ms,
+                "NOPTS audio PTS must advance monotonically from sample count: {} -> {}",
+                w[0].pts_ms,
+                w[1].pts_ms
+            );
+        }
     }
 }

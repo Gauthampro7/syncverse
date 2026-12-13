@@ -157,7 +157,7 @@ pub struct ContainerInfo {
     pub duration_ms: Option<u64>,
     /// Container base timescale (ticks per second or nanoseconds per tick).
     pub timescale: u64,
-    /// Declared media tracks.
+    /// Declared media tracks (excluding `AV_DISPOSITION_ATTACHED_PIC` cover art and attachments).
     pub tracks: Vec<TrackInfo>,
     /// Declared media chapters.
     pub chapters: Vec<MediaChapter>,
@@ -165,6 +165,20 @@ pub struct ContainerInfo {
     pub replay_gain: Option<ReplayGainTags>,
     /// Embedded font attachments extracted from container attachment streams (e.g., MKV ASS fonts).
     pub font_attachments: Vec<FontAttachment>,
+    /// `true` if the container contains at least one playable video track (strictly excluding
+    /// `AV_DISPOSITION_ATTACHED_PIC` album cover art so audio-only files never stall video pacing).
+    pub has_video_stream: bool,
+    /// `true` if the container carries embedded album cover art (`AV_DISPOSITION_ATTACHED_PIC`,
+    /// e.g., MP3 APIC, FLAC PICTURE, or M4A `covr`).
+    pub has_attached_pic: bool,
+}
+
+impl ContainerInfo {
+    /// Returns `true` when the container has at least one audio track and no playable video stream.
+    #[inline]
+    pub fn is_audio_only(&self) -> bool {
+        !self.has_video_stream && self.tracks.iter().any(|t| t.track_type == TrackType::Audio)
+    }
 }
 
 /// A demuxed raw media packet extracted from a container.
