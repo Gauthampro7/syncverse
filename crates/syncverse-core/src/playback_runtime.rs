@@ -31,11 +31,15 @@ use syncverse_common::subtitles::{SubtitleSource, SubtitleTrack as CommonSubtitl
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
 use syncverse_demux::{DemuxPacket, Demuxer, TrackInfo, TrackType, UniversalDemuxer};
 use syncverse_sync::client::{ClientConnectionState, ConnectFailReason, ConnectionEvent};
+use syncverse_sync::migration::{
+    elect_next_host, HostCandidate, HostMigrationPlan, HostMigrationReason,
+    MigrationTimelineSnapshot,
+};
 use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::{
     probe_failure, spawn_upnp_mapping, ClientNode, HostServer, MediaFingerprint, NatMapping,
     NatMux, PeerControlAction, PeerStatusPayload, ProbeFailure, PunchConfig, PunchOutcome,
-    RoomCryptoSession, StunConfig, DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
+    RoomCryptoSession, RoomState, StunConfig, DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
 use syncverse_ui::{
@@ -102,6 +106,131 @@ pub fn resolve_snapshot_playback_state(clock_state: PlaybackState, is_video_buff
         PlaybackState::Playing if is_video_buffering => PLAYBACK_STATE_BUFFERING,
         PlaybackState::Playing => PLAYBACK_STATE_PLAYING,
         PlaybackState::Paused => PLAYBACK_STATE_PAUSED,
+    }
+}
+
+/// Clamps a remote `Seek` or `RoomState` hard-seek target timestamp to
+/// `duration_ms.saturating_sub(1)` when `duration_ms > 0`.
+///
+/// Prevents a watch-party client holding a slightly shorter media cut from entering an
+/// infinite EOF seek loop when the Host's timeline advances past the client's container duration.
+#[inline]
+pub fn clamp_remote_seek_target(target_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms > 0 {
+        target_ms.min(duration_ms.saturating_sub(1))
+    } else {
+        target_ms
+    }
+}
+
+/// Computes the Host's live media presentation timestamp when a late-joining client opens
+/// media after receiving a [`RoomState`].
+///
+/// When playback is active and at least one NTP clock-offset sample has been accepted,
+/// extrapolates forward using [`RoomState::compute_target_media_pts`]; otherwise returns
+/// `room_state.tau_ref_media_ms` directly to avoid subtracting an uncalibrated epoch delta.
+#[inline]
+pub fn compute_client_open_target_ms(client: &ClientNode, room_state: &RoomState) -> u64 {
+    if !room_state.is_paused && client.ntp_accepted_count() >= 1 {
+        let theta_hat = client.filtered_offset_nanos().unwrap_or(0.0);
+        room_state.compute_target_media_pts(client.current_local_nanos(), theta_hat)
+    } else {
+        room_state.tau_ref_media_ms
+    }
+}
+
+/// Result of evaluating deterministic host succession after [`ConnectFailReason::HostLost`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostLostDecision {
+    /// Local peer was elected as the next host and at least one other surviving peer exists.
+    PromoteToHost {
+        /// Deterministic ordered succession plan built for this failover.
+        plan: HostMigrationPlan,
+        /// Authoritative timeline snapshot to seed [`HostServer::seed_from_migration`].
+        timeline: MigrationTimelineSnapshot,
+    },
+    /// Local peer should fall back cleanly to standalone solo playback.
+    FallbackToSolo {
+        /// Concise user-facing status message explaining the fallback.
+        reason_message: String,
+    },
+}
+
+/// Evaluates deterministic watch-party host migration on [`ConnectFailReason::HostLost`]
+/// using [`elect_next_host`] and [`HostMigrationPlan`].
+///
+/// Builds the candidate set from remote `peer_statuses` (excluding outgoing host `client_id == 0`)
+/// plus the local peer. Returns [`HostLostDecision::PromoteToHost`] only when at least one other
+/// surviving peer exists and the local peer wins the deterministic election; otherwise returns
+/// [`HostLostDecision::FallbackToSolo`].
+pub fn evaluate_host_lost_migration(
+    local_client_id: u32,
+    local_username: &str,
+    local_addr: Option<SocketAddr>,
+    local_has_media: bool,
+    peer_statuses: &HashMap<u32, PeerStatusPayload>,
+    previous_host_epoch: Option<u32>,
+    timeline: MigrationTimelineSnapshot,
+) -> HostLostDecision {
+    let mut candidates: Vec<HostCandidate> = Vec::with_capacity(peer_statuses.len().saturating_add(1));
+    let mut other_peers = 0usize;
+
+    for status in peer_statuses.values() {
+        if status.client_id != 0 && status.client_id != local_client_id {
+            other_peers += 1;
+            candidates.push(HostCandidate::new(
+                status.client_id,
+                status.username.clone(),
+                None,
+                0,
+                NatMapping::Unknown,
+                status.has_media,
+            ));
+        }
+    }
+
+    if other_peers == 0 {
+        return HostLostDecision::FallbackToSolo {
+            reason_message: "Host lost — no other peers remaining; returned to solo playback."
+                .to_string(),
+        };
+    }
+
+    candidates.push(HostCandidate::new(
+        local_client_id,
+        local_username.to_string(),
+        local_addr,
+        0,
+        NatMapping::Unknown,
+        local_has_media,
+    ));
+
+    let elected_id = elect_next_host(&candidates);
+    let plan = HostMigrationPlan::new(
+        previous_host_epoch,
+        HostMigrationReason::HostDropped,
+        &candidates,
+        timeline,
+    );
+
+    if elected_id == Some(local_client_id) && plan.is_local_elected(local_client_id) {
+        HostLostDecision::PromoteToHost { plan, timeline }
+    } else {
+        let successor_label = plan
+            .current_nominee()
+            .map(|c| {
+                if c.username.is_empty() {
+                    format!("Peer #{}", c.client_id)
+                } else {
+                    c.username.clone()
+                }
+            })
+            .unwrap_or_else(|| "another peer".to_string());
+        HostLostDecision::FallbackToSolo {
+            reason_message: format!(
+                "Host lost — {successor_label} elected as next host; returned to solo playback."
+            ),
+        }
     }
 }
 
@@ -1748,6 +1877,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
     let mut local_ready: bool = false;
     let mut force_play: bool = false;
     let mut gate_blocked: bool = false;
+    let mut auto_paused_for_buffering: bool = false;
     let mut volume: f32 = if remember_settings {
         settings
             .get_f32(keys::VOLUME)
@@ -1812,6 +1942,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let in_party = !matches!(party_role, WatchPartyRole::None);
                             current_aspect = "auto".to_string();
                             pending_resume_pos_ms = None;
+                            is_loop_enabled = false;
+                            auto_paused_for_buffering = false;
                             pts_hist.clear();
 
                             let open_decision = if let Ok(key) = FileKey::from_path(&path) {
@@ -1844,7 +1976,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         ));
                                     }
                                 }
-                                outcome.decision
+                                // Watch-party timeline (especially Host timeline for Clients) is
+                                // authoritative — never apply solo resume offers/auto-resume in a party.
+                                if in_party {
+                                    ResumeDecision::None
+                                } else {
+                                    outcome.decision
+                                }
                             } else {
                                 current_file_key = None;
                                 ResumeDecision::None
@@ -1928,47 +2066,130 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             is_video_buffering = false;
 
                             let now = Instant::now();
-                            clock.seek_to(0.0, now);
-                            clock.set_state(now, PlaybackState::Playing);
-                            let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                            let (initial_pos_ms, initial_is_playing): (u64, bool) = match &mut party_role {
+                                WatchPartyRole::Client {
+                                    client,
+                                    initial_sync_locked,
+                                    ..
+                                } => {
+                                    // Late-joiner / client OpenFile: Host's timeline is authoritative.
+                                    // Snap directly to the Host's live position & pause state BEFORE
+                                    // presenting frame 1 (zero 00:00 audio/video flash).
+                                    if let Some(rs) = client.latest_room_state().cloned() {
+                                        let synced_speed = rs.r_target.clamp(0.2, 4.0);
+                                        speed = synced_speed;
+                                        clock.reanchor(now, speed);
+                                        let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
 
-                            match open_decision {
-                                ResumeDecision::Offer { pos_ms } => {
-                                    pending_resume_pos_ms = Some(pos_ms);
-                                    let _ = event_tx.send(UiEvent::ResumeAvailable {
-                                        pos_ms,
-                                        duration_ms: dur_ms,
-                                    });
-                                }
-                                ResumeDecision::AutoResume { pos_ms } => {
-                                    if let Some(ref mut sess) = session {
-                                        perform_session_seek(
-                                            sess,
-                                            pos_ms,
-                                            true,
-                                            &clock,
-                                            &video_ring,
-                                            &mut overflow_frame,
-                                            &audio_tx,
-                                            &mut current_audio_generation,
-                                            audio_delay_ms,
-                                            subtitle_delay_ms,
-                                            &event_tx,
-                                            &exchange,
-                                            &mut last_published_snapshot,
-                                            Some(&command_rx),
-                                            Some(&mut deferred_commands),
-                                            Some(&running),
-                                        );
+                                        let raw_target_ms =
+                                            compute_client_open_target_ms(client, &rs);
+                                        let clamped_target_ms =
+                                            clamp_remote_seek_target(raw_target_ms, dur_ms);
+                                        let should_play =
+                                            !rs.is_paused && (dur_ms == 0 || raw_target_ms < dur_ms);
+
+                                        let landed = if let Some(ref mut sess) = session {
+                                            perform_session_seek(
+                                                sess,
+                                                clamped_target_ms,
+                                                should_play,
+                                                &clock,
+                                                &video_ring,
+                                                &mut overflow_frame,
+                                                &audio_tx,
+                                                &mut current_audio_generation,
+                                                audio_delay_ms,
+                                                subtitle_delay_ms,
+                                                &event_tx,
+                                                &exchange,
+                                                &mut last_published_snapshot,
+                                                Some(&command_rx),
+                                                Some(&mut deferred_commands),
+                                                Some(&running),
+                                            )
+                                        } else {
+                                            clamped_target_ms
+                                        };
+                                        client.set_local_pts_ms(landed);
+                                        *initial_sync_locked =
+                                            rs.is_paused || client.ntp_accepted_count() >= 1;
+                                        (landed, should_play)
+                                    } else {
+                                        clock.seek_to(0.0, now);
+                                        clock.set_state(now, PlaybackState::Paused);
+                                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                        *initial_sync_locked = false;
+                                        (0, false)
                                     }
                                 }
-                                ResumeDecision::None => {}
-                            }
+                                WatchPartyRole::Host {
+                                    server,
+                                    pending_commit_unpause_ms,
+                                    barrier_committed,
+                                    ..
+                                } => {
+                                    server.reset_barrier();
+                                    *pending_commit_unpause_ms = None;
+                                    *barrier_committed = false;
+                                    if !server.clients().is_empty() && !force_play {
+                                        // Mid-party new file: start paused at 0 and wait for peers
+                                        // to load the new media and ready up.
+                                        clock.seek_to(0.0, now);
+                                        clock.set_state(now, PlaybackState::Paused);
+                                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                        server.set_media_state(0, speed, true);
+                                        let _ = server.broadcast_room_state();
+                                        (0, false)
+                                    } else {
+                                        clock.seek_to(0.0, now);
+                                        clock.set_state(now, PlaybackState::Playing);
+                                        let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                                        server.set_media_state(0, speed, false);
+                                        let _ = server.broadcast_room_state();
+                                        (0, true)
+                                    }
+                                }
+                                WatchPartyRole::None => {
+                                    clock.seek_to(0.0, now);
+                                    clock.set_state(now, PlaybackState::Playing);
+                                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                                    let mut pos_ms = 0u64;
 
-                            if let WatchPartyRole::Host { server, .. } = &mut party_role {
-                                server.set_media_state(0, speed, false);
-                                let _ = server.broadcast_room_state();
-                            }
+                                    match open_decision {
+                                        ResumeDecision::Offer { pos_ms: offer_pos } => {
+                                            pending_resume_pos_ms = Some(offer_pos);
+                                            let _ = event_tx.send(UiEvent::ResumeAvailable {
+                                                pos_ms: offer_pos,
+                                                duration_ms: dur_ms,
+                                            });
+                                        }
+                                        ResumeDecision::AutoResume { pos_ms: resume_pos } => {
+                                            if let Some(ref mut sess) = session {
+                                                pos_ms = perform_session_seek(
+                                                    sess,
+                                                    resume_pos,
+                                                    true,
+                                                    &clock,
+                                                    &video_ring,
+                                                    &mut overflow_frame,
+                                                    &audio_tx,
+                                                    &mut current_audio_generation,
+                                                    audio_delay_ms,
+                                                    subtitle_delay_ms,
+                                                    &event_tx,
+                                                    &exchange,
+                                                    &mut last_published_snapshot,
+                                                    Some(&command_rx),
+                                                    Some(&mut deferred_commands),
+                                                    Some(&running),
+                                                );
+                                            }
+                                        }
+                                        ResumeDecision::None => {}
+                                    }
+                                    (pos_ms, true)
+                                }
+                            };
 
                             // Broadcast peer status with loaded media and readiness
                             broadcast_local_peer_status(
@@ -1994,11 +2215,22 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             );
 
                             // Initial snapshot publication
+                            let mut initial_flags = if initial_is_playing {
+                                PLAYBACK_STATE_PLAYING
+                            } else {
+                                PLAYBACK_STATE_PAUSED
+                            } | SNAPSHOT_FLAG_LOCAL_READY;
+                            if force_play {
+                                initial_flags |= SNAPSHOT_FLAG_FORCE_PLAY;
+                            }
+                            if is_muted {
+                                initial_flags |= SNAPSHOT_FLAG_MUTED;
+                            }
                             let snap = PlayerUiSnapshot {
                                 monotonic_timestamp: 0,
-                                media_position_pts: 0,
-                                media_duration_pts: dur_ms * 1_000_000,
-                                playback_state: PLAYBACK_STATE_PLAYING | SNAPSHOT_FLAG_LOCAL_READY,
+                                media_position_pts: initial_pos_ms.saturating_mul(1_000_000),
+                                media_duration_pts: dur_ms.saturating_mul(1_000_000),
+                                playback_state: initial_flags,
                                 pll_speed_ratio_q16: (speed * 65536.0) as u32,
                                 peer_count: 1,
                                 peers_ready: 1,
@@ -2026,11 +2258,23 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_file_name = None;
                             current_file_size = 0;
                             current_media_hash = [0u8; 32];
+                            local_ready = false;
+                            is_loop_enabled = false;
+                            auto_paused_for_buffering = false;
                             video_ring_starved_since = None;
                             is_video_buffering = false;
                             clock.set_state(Instant::now(), PlaybackState::Paused);
                             clock.seek_to(0.0, Instant::now());
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                            broadcast_local_peer_status(
+                                false,
+                                false,
+                                0,
+                                0,
+                                "",
+                                [0u8; 32],
+                                &mut party_role,
+                            );
                             let snap = PlayerUiSnapshot {
                                 monotonic_timestamp: 0,
                                 media_position_pts: 0,
@@ -2074,6 +2318,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 PlayerCommand::ForcePlay => {
                     force_play = true;
                     gate_blocked = false;
+                    auto_paused_for_buffering = false;
                     let now = Instant::now();
                     let current_pts = clock.current_pts(now).max(0.0) as u64;
 
@@ -2123,6 +2368,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let now = Instant::now();
                     let will_play = !clock.is_playing();
                     let sender = get_sender_name(&party_role);
+                    auto_paused_for_buffering = false;
 
                     if will_play {
                         let current_pts = clock.current_pts(now);
@@ -2338,8 +2584,15 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         worker_start.elapsed().as_millis() as u64,
                     );
                     gate_blocked = false;
+                    auto_paused_for_buffering = false;
+                    is_loop_enabled = false;
+                    local_ready = false;
+                    current_media_hash = [0u8; 32];
                     video_ring_starved_since = None;
                     is_video_buffering = false;
+                    last_published_snapshot.playback_state &= !(SNAPSHOT_FLAG_LOCAL_READY
+                        | SNAPSHOT_FLAG_LOOP_ENABLED
+                        | SNAPSHOT_FLAG_GATE_BLOCKED);
                     if let Some(ref mut sess) = session {
                         perform_session_seek(
                             sess,
@@ -2366,6 +2619,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         current_audio_generation = current_audio_generation.wrapping_add(1);
                         let _ = audio_tx.send(AudioWorkerCommand::Reset);
                         let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                        let mut snap = last_published_snapshot;
+                        snap.media_position_pts = 0;
+                        snap.playback_state =
+                            (snap.playback_state & !0xFF) | PLAYBACK_STATE_PAUSED;
+                        last_published_snapshot = snap;
+                        exchange.publish(snap);
                     }
                     if let WatchPartyRole::Host {
                         server,
@@ -2380,8 +2639,19 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         server.set_media_state(0, speed, true);
                         let _ = server.broadcast_room_state();
                     }
+                    // Notify Host/peers immediately that media was stopped and peer is no longer ready.
+                    broadcast_local_peer_status(
+                        false,
+                        false,
+                        0,
+                        0,
+                        "",
+                        [0u8; 32],
+                        &mut party_role,
+                    );
                 }
                 PlayerCommand::Seek(target_ms) => {
+                    auto_paused_for_buffering = false;
                     let was_playing = clock.is_playing();
                     video_ring_starved_since = None;
                     is_video_buffering = false;
@@ -2783,6 +3053,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
 
                     match SlashCommandParser::parse(&text, Some(media_ms)) {
                         Ok(ParsedSlashCommand::Seek { target_pts_ms }) => {
+                            auto_paused_for_buffering = false;
                             let duration = session.as_ref().map(|s| s.duration_ms).unwrap_or(u64::MAX);
                             let bounded_target = target_pts_ms.min(duration);
                             let was_playing = clock.is_playing();
@@ -3370,6 +3641,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             );
                             resume_tracker.set_in_party(true);
                             pending_resume_pos_ms = None;
+                            auto_paused_for_buffering = false;
                         }
                         Err(e) => {
                             eprintln!("[ERROR] Failed to bind HostServer on port {}: {}", port, e);
@@ -3455,6 +3727,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 client_connect_addr = addr;
                                 resume_tracker.set_in_party(true);
                                 pending_resume_pos_ms = None;
+                                auto_paused_for_buffering = false;
                             }
                             Err(e) => {
                                 eprintln!("[ERROR] Failed to bind ClientNode to {}: {}", addr, e);
@@ -3550,6 +3823,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     }
                     resume_tracker.set_in_party(false);
                     gate_blocked = false;
+                    auto_paused_for_buffering = false;
                     let local_name = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
                     let dur_ms = session.as_ref().map(|s| s.duration_ms);
                     let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![RoomMember::with_media(
@@ -3576,6 +3850,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                 }
                 PlayerCommand::StepFrame { forward } => {
+                    auto_paused_for_buffering = false;
                     let now = Instant::now();
                     if let Some(ref mut sess) = session {
                         let role = match &party_role {
@@ -4176,13 +4451,16 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let ctrl_now = Instant::now();
                     match ctrl.action {
                         PeerControlAction::Seek => {
+                            auto_paused_for_buffering = false;
                             let was_playing = clock.is_playing();
                             video_ring_starved_since = None;
                             is_video_buffering = false;
                             let landed_pts = if let Some(ref mut sess) = session {
+                                let clamped_target =
+                                    clamp_remote_seek_target(ctrl.media_pts_ms, sess.duration_ms);
                                 perform_session_seek(
                                     sess,
-                                    ctrl.media_pts_ms,
+                                    clamped_target,
                                     was_playing,
                                     &clock,
                                     &video_ring,
@@ -4207,6 +4485,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                         PeerControlAction::Pause => {
                             gate_blocked = false;
+                            auto_paused_for_buffering = false;
                             clock.set_state(ctrl_now, PlaybackState::Paused);
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
                             server.reset_barrier();
@@ -4217,6 +4496,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let _ = server.broadcast_room_state();
                         }
                         PeerControlAction::Play => {
+                            auto_paused_for_buffering = false;
                             let unready_exists = !force_play
                                 && (!local_ready
                                     || session.is_none()
@@ -4375,6 +4655,56 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                 }
 
+                // Auto-pause on peer buffering and barrier auto-resume once buffering clears
+                if clock.is_playing() {
+                    if let Some(buffering_peer) = server.any_peer_buffering() {
+                        let pause_now = Instant::now();
+                        clock.set_state(pause_now, PlaybackState::Paused);
+                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                        server.reset_barrier();
+                        *pending_commit_unpause_ms = None;
+                        *barrier_committed = false;
+                        let cur_pts = clock.current_pts(pause_now).max(0.0) as u64;
+                        server.set_media_state(cur_pts, speed, true);
+                        let _ = server.broadcast_room_state();
+                        auto_paused_for_buffering = true;
+                        let msg = format!("⏳ Paused — waiting for {} to buffer", buffering_peer);
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: msg.clone(),
+                            timestamp: pause_now,
+                        });
+                        let wall_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let rec = RoomAnnouncement::create_record(wall_ms, cur_pts, &msg);
+                        let _ = server.broadcast_chat_message(&rec.to_network_bytes());
+                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                        did_work = true;
+                    }
+                } else if auto_paused_for_buffering
+                    && server.any_peer_buffering().is_none()
+                    && session.is_some()
+                {
+                    auto_paused_for_buffering = false;
+                    let resume_now = Instant::now();
+                    let cur_pts = clock.current_pts(resume_now).max(0.0) as u64;
+                    if server.clients().is_empty() {
+                        clock.set_state(resume_now, PlaybackState::Playing);
+                        let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                        server.set_media_state(cur_pts, speed, false);
+                        let _ = server.broadcast_room_state();
+                    } else if pending_commit_unpause_ms.is_none() {
+                        clock.set_state(resume_now, PlaybackState::Paused);
+                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                        server.set_media_state(cur_pts, speed, true);
+                        *pending_commit_unpause_ms = server.prepare_barrier_unpause(50).ok();
+                        *barrier_committed = false;
+                        let _ = server.broadcast_room_state();
+                    }
+                    did_work = true;
+                }
+
                 let now = Instant::now();
                 // Send NTP probes to clients (~1 Hz) to measure RTT
                 if now.duration_since(*last_probe_sent) >= Duration::from_millis(1000) {
@@ -4516,6 +4846,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 // Process WP3 client connection state machine events
                 let now_conn = Instant::now();
                 let mut reset_party_to_none = false;
+                let mut promoted_host_role: Option<WatchPartyRole> = None;
                 for ev in client.poll_connection_events() {
                     match ev {
                         ConnectionEvent::StateChanged(ClientConnectionState::Connecting) => {
@@ -4625,23 +4956,206 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                         }
                         ConnectionEvent::StateChanged(ClientConnectionState::Failed(r)) => {
-                            let reason = match r {
-                                ConnectFailReason::Timeout => PartyFailReason::HandshakeTimeout,
-                                ConnectFailReason::AuthFailed => PartyFailReason::AuthFailed,
-                                ConnectFailReason::HostFull => PartyFailReason::HostFull,
-                                ConnectFailReason::VersionUnsupported => {
-                                    PartyFailReason::VersionUnsupported
+                            if r == ConnectFailReason::HostLost {
+                                let current_pts = clock.current_pts(now_conn).max(0.0) as u64;
+                                let timeline = MigrationTimelineSnapshot {
+                                    ref_media_pts_ms: current_pts,
+                                    target_speed: speed,
+                                    is_paused: !clock.is_playing(),
+                                    last_room_sequence: client
+                                        .latest_room_state()
+                                        .map(|rs| rs.seq)
+                                        .unwrap_or(0),
+                                };
+                                match evaluate_host_lost_migration(
+                                    client.client_id(),
+                                    local_username,
+                                    client.local_addr().ok(),
+                                    session.is_some(),
+                                    client.peer_statuses(),
+                                    client.host_epoch(),
+                                    timeline,
+                                ) {
+                                    HostLostDecision::PromoteToHost { timeline, .. } => {
+                                        let preferred_port = client.host_addr().port();
+                                        #[cfg(target_os = "linux")]
+                                        let bind_res = HostServer::bind(format!(
+                                            "[::]:{}",
+                                            preferred_port
+                                        ))
+                                        .or_else(|_| {
+                                            HostServer::bind(format!("0.0.0.0:{}", preferred_port))
+                                        })
+                                        .or_else(|_| HostServer::bind("0.0.0.0:0"));
+                                        #[cfg(not(target_os = "linux"))]
+                                        let bind_res =
+                                            HostServer::bind(format!("0.0.0.0:{}", preferred_port))
+                                                .or_else(|_| HostServer::bind("0.0.0.0:0"));
+
+                                        match bind_res {
+                                            Ok(mut server) => {
+                                                let bound_port = server
+                                                    .local_addr()
+                                                    .map(|a| a.port())
+                                                    .unwrap_or(preferred_port);
+                                                server.set_crypto(crypto.clone());
+                                                server.seed_from_migration(&timeline);
+                                                nat_keepalive = None;
+                                                if let Ok(mux) = NatMux::from_socket(server.socket())
+                                                {
+                                                    server.set_datagram_interceptor(Some(
+                                                        Box::new(mux.interceptor()),
+                                                    ));
+                                                    nat_mux = Some(mux);
+                                                } else {
+                                                    nat_mux = None;
+                                                }
+                                                let dur_ms = session.as_ref().map(|s| s.duration_ms);
+                                                server.set_host_peer_status(
+                                                    PeerStatusPayload::with_hash(
+                                                        0,
+                                                        session.is_some(),
+                                                        local_ready,
+                                                        dur_ms.unwrap_or(0),
+                                                        current_file_size,
+                                                        local_username.clone(),
+                                                        current_file_name
+                                                            .clone()
+                                                            .unwrap_or_default(),
+                                                        current_media_hash,
+                                                    ),
+                                                );
+                                                let _ = event_tx.send(UiEvent::RoomMembersUpdated(
+                                                    vec![RoomMember::with_media(
+                                                        local_username.clone(),
+                                                        true,
+                                                        true,
+                                                        0.0,
+                                                        current_file_name.clone(),
+                                                        dur_ms,
+                                                        if session.is_some() {
+                                                            Some(current_file_size)
+                                                        } else {
+                                                            None
+                                                        },
+                                                        local_ready,
+                                                    )],
+                                                ));
+                                                let _ = event_tx.send(
+                                                    UiEvent::PartyConnectionState {
+                                                        state: PartyConnectionState::Connected,
+                                                    },
+                                                );
+                                                let promo_msg = "👑 Promoted to room host";
+                                                let _ = event_tx.send(UiEvent::HudNotification {
+                                                    text: promo_msg.to_string(),
+                                                    timestamp: now_conn,
+                                                });
+                                                let wall_ms = SystemTime::now()
+                                                    .duration_since(UNIX_EPOCH)
+                                                    .map(|d| d.as_millis() as u64)
+                                                    .unwrap_or(0);
+                                                let rec = ChatRecord::new_text(
+                                                    wall_ms,
+                                                    current_pts,
+                                                    [0u8; 16],
+                                                    "System".to_string(),
+                                                    promo_msg,
+                                                );
+                                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+
+                                                promoted_host_role = Some(WatchPartyRole::Host {
+                                                    server,
+                                                    _room: room_name.clone(),
+                                                    local_username: local_username.clone(),
+                                                    client_names: HashMap::new(),
+                                                    last_state_broadcast: now_conn,
+                                                    last_member_update: now_conn,
+                                                    last_peer_count: 0,
+                                                    last_probe_sent: now_conn,
+                                                    upnp_rx: None,
+                                                    _upnp_guard: None,
+                                                    upnp_port: bound_port,
+                                                    _crypto: crypto.clone(),
+                                                    pending_commit_unpause_ms: None,
+                                                    barrier_committed: false,
+                                                });
+                                            }
+                                            Err(bind_err) => {
+                                                let msg = format!(
+                                                    "Host lost — host promotion failed ({bind_err}); returned to solo playback."
+                                                );
+                                                let _ = event_tx.send(UiEvent::HudNotification {
+                                                    text: msg.clone(),
+                                                    timestamp: now_conn,
+                                                });
+                                                let wall_ms = SystemTime::now()
+                                                    .duration_since(UNIX_EPOCH)
+                                                    .map(|d| d.as_millis() as u64)
+                                                    .unwrap_or(0);
+                                                let rec = ChatRecord::new_text(
+                                                    wall_ms,
+                                                    current_pts,
+                                                    [0u8; 16],
+                                                    "System".to_string(),
+                                                    &msg,
+                                                );
+                                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                                let _ = event_tx.send(
+                                                    UiEvent::PartyConnectionState {
+                                                        state: PartyConnectionState::Failed {
+                                                            reason: PartyFailReason::HostLost,
+                                                        },
+                                                    },
+                                                );
+                                                reset_party_to_none = true;
+                                            }
+                                        }
+                                    }
+                                    HostLostDecision::FallbackToSolo { reason_message } => {
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: reason_message.clone(),
+                                            timestamp: now_conn,
+                                        });
+                                        let wall_ms = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0);
+                                        let rec = ChatRecord::new_text(
+                                            wall_ms,
+                                            current_pts,
+                                            [0u8; 16],
+                                            "System".to_string(),
+                                            &reason_message,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                        let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                            state: PartyConnectionState::Failed {
+                                                reason: PartyFailReason::HostLost,
+                                            },
+                                        });
+                                        reset_party_to_none = true;
+                                    }
                                 }
-                                ConnectFailReason::HostLost => PartyFailReason::HostLost,
-                            };
-                            let _ = event_tx.send(UiEvent::HudNotification {
-                                text: format!("Watch party failed: {reason}"),
-                                timestamp: now_conn,
-                            });
-                            let _ = event_tx.send(UiEvent::PartyConnectionState {
-                                state: PartyConnectionState::Failed { reason },
-                            });
-                            reset_party_to_none = true;
+                            } else {
+                                let reason = match r {
+                                    ConnectFailReason::Timeout => PartyFailReason::HandshakeTimeout,
+                                    ConnectFailReason::AuthFailed => PartyFailReason::AuthFailed,
+                                    ConnectFailReason::HostFull => PartyFailReason::HostFull,
+                                    ConnectFailReason::VersionUnsupported => {
+                                        PartyFailReason::VersionUnsupported
+                                    }
+                                    ConnectFailReason::HostLost => PartyFailReason::HostLost,
+                                };
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: format!("Watch party failed: {reason}"),
+                                    timestamp: now_conn,
+                                });
+                                let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                    state: PartyConnectionState::Failed { reason },
+                                });
+                                reset_party_to_none = true;
+                            }
                         }
                         ConnectionEvent::StateChanged(ClientConnectionState::Closed(_)) => {
                             let _ = event_tx.send(UiEvent::HudNotification {
@@ -4655,6 +5169,30 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                         ConnectionEvent::StateChanged(ClientConnectionState::Idle) => {}
                     }
+                }
+                if let Some(new_host) = promoted_host_role {
+                    party_role = new_host;
+                    gate_blocked = false;
+                    auto_paused_for_buffering = false;
+                    if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
+                        last_sent_barrier_active = false;
+                        last_sent_buffering_peers.clear();
+                        let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                            barrier_countdown: None,
+                            buffering_peers: Vec::new(),
+                        });
+                    }
+                    let dur_ms = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
+                    broadcast_local_peer_status(
+                        session.is_some(),
+                        local_ready,
+                        dur_ms,
+                        current_file_size,
+                        current_file_name.as_deref().unwrap_or(""),
+                        current_media_hash,
+                        &mut party_role,
+                    );
+                    continue;
                 }
                 if reset_party_to_none {
                     party_role = WatchPartyRole::None;
@@ -4670,6 +5208,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     }
                     resume_tracker.set_in_party(false);
                     gate_blocked = false;
+                    auto_paused_for_buffering = false;
                     let local_name = std::env::var("USER").unwrap_or_else(|_| "You".to_string());
                     let dur_ms = session.as_ref().map(|s| s.duration_ms);
                     let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![RoomMember::with_media(
@@ -4751,8 +5290,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
 
                 // Check two-phase barrier scheduled unpause instant
                 if client.check_scheduled_unpause() {
-                    clock.set_state(now, PlaybackState::Playing);
-                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                    if session.is_some() || force_play {
+                        clock.set_state(now, PlaybackState::Playing);
+                        let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                    } else {
+                        clock.set_state(now, PlaybackState::Paused);
+                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                    }
                     did_work = true;
                 }
 
@@ -4764,49 +5308,74 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             clock.set_state(now, PlaybackState::Paused);
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
                         }
+                        let clamped_ref_ms = match session.as_ref() {
+                            Some(sess) => {
+                                clamp_remote_seek_target(room_state.tau_ref_media_ms, sess.duration_ms)
+                            }
+                            None => room_state.tau_ref_media_ms,
+                        };
                         let local_pts_ms = clock.current_pts(now).max(0.0) as u64;
                         let drift_ms =
-                            (room_state.tau_ref_media_ms as i64 - local_pts_ms as i64).unsigned_abs();
+                            (clamped_ref_ms as i64 - local_pts_ms as i64).unsigned_abs();
                         if drift_ms > 25 {
                             if let Some(ref mut sess) = session {
-                                video_ring_starved_since = None;
-                                is_video_buffering = false;
-                                perform_session_seek(
-                                    sess,
-                                    room_state.tau_ref_media_ms,
-                                    false,
-                                    &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
-                                    &audio_tx,
-                                    &mut current_audio_generation,
-                                    audio_delay_ms,
-                                    subtitle_delay_ms,
-                                    &event_tx,
-                                    &exchange,
-                                    &mut last_published_snapshot,
-                                    Some(&command_rx),
-                                    Some(&mut deferred_commands),
-                                    Some(&running),
-                                );
+                                let already_at_eof = sess.eof_reached
+                                    && sess.duration_ms > 0
+                                    && room_state.tau_ref_media_ms >= sess.duration_ms
+                                    && clamped_ref_ms >= local_pts_ms;
+                                if !already_at_eof {
+                                    video_ring_starved_since = None;
+                                    is_video_buffering = false;
+                                    perform_session_seek(
+                                        sess,
+                                        clamped_ref_ms,
+                                        false,
+                                        &clock,
+                                        &video_ring,
+                                        &mut overflow_frame,
+                                        &audio_tx,
+                                        &mut current_audio_generation,
+                                        audio_delay_ms,
+                                        subtitle_delay_ms,
+                                        &event_tx,
+                                        &exchange,
+                                        &mut last_published_snapshot,
+                                        Some(&command_rx),
+                                        Some(&mut deferred_commands),
+                                        Some(&running),
+                                    );
+                                }
                             } else {
-                                clock.seek_to(room_state.tau_ref_media_ms as f64, now);
+                                clock.seek_to(clamped_ref_ms as f64, now);
                             }
                         }
                     } else {
+                        let raw_target_pts_ms = compute_client_open_target_ms(client, &room_state);
+                        let (target_pts_ms, past_shorter_cut_eof, sess_at_eof) =
+                            match session.as_ref() {
+                                Some(sess) => (
+                                    clamp_remote_seek_target(raw_target_pts_ms, sess.duration_ms),
+                                    sess.duration_ms > 0 && raw_target_pts_ms >= sess.duration_ms,
+                                    sess.eof_reached,
+                                ),
+                                None => (raw_target_pts_ms, false, false),
+                            };
+
+                        // While session.is_none() (and !force_play), NEVER allow RoomState to set
+                        // clock to Playing or send AudioWorkerCommand::Resume. Also keep a client
+                        // with a shorter cut cleanly paused once Host has passed the client's EOF.
+                        let allow_play =
+                            (session.is_some() || force_play) && !past_shorter_cut_eof;
+
                         // Sync pause/play state without echoing back
-                        if room_state.is_paused && clock.is_playing() {
+                        if (room_state.is_paused || !allow_play) && clock.is_playing() {
                             clock.set_state(now, PlaybackState::Paused);
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                        } else if !room_state.is_paused && !clock.is_playing() {
+                        } else if !room_state.is_paused && allow_play && !clock.is_playing() {
                             clock.set_state(now, PlaybackState::Playing);
                             let _ = audio_tx.send(AudioWorkerCommand::Resume);
                         }
 
-                        let theta_hat = client.filtered_offset_nanos().unwrap_or(0.0);
-                        let now_nanos = client.current_local_nanos();
-                        let target_pts_ms =
-                            room_state.compute_target_media_pts(now_nanos, theta_hat);
                         let local_pts_ms = clock.current_pts(now).max(0.0) as u64;
                         client.set_local_pts_ms(local_pts_ms);
 
@@ -4814,11 +5383,16 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             (target_pts_ms as i64 - local_pts_ms as i64).unsigned_abs();
 
                         if client.ntp_accepted_count() >= 1 {
-                            if client.should_snap_immediately(
-                                drift_ms,
-                                clock.is_playing(),
-                                *initial_sync_locked,
-                            ) {
+                            let already_clamped_at_eof = past_shorter_cut_eof
+                                && sess_at_eof
+                                && target_pts_ms >= local_pts_ms;
+                            if !already_clamped_at_eof
+                                && client.should_snap_immediately(
+                                    drift_ms,
+                                    clock.is_playing(),
+                                    *initial_sync_locked,
+                                )
+                            {
                                 let was_playing = clock.is_playing();
                                 if let Some(ref mut sess) = session {
                                     video_ring_starved_since = None;
@@ -4844,9 +5418,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 } else {
                                     clock.seek_to(target_pts_ms as f64, now);
                                 }
-                                *initial_sync_locked = true;
+                                if session.is_some() || force_play {
+                                    *initial_sync_locked = true;
+                                }
                             } else {
-                                *initial_sync_locked = true;
+                                if session.is_some() || force_play {
+                                    *initial_sync_locked = true;
+                                }
                                 if drift_ms > 15 && clock.is_playing() {
                                     // Zone 2: 5Hz gated micro-speed PLL steering
                                     if now.duration_since(*last_pll_update)
@@ -5033,6 +5611,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 } else {
                     current_pts_ms = dur_ms as f64;
                     if is_playing {
+                        auto_paused_for_buffering = false;
                         clock.seek_to(dur_ms as f64, now);
                         clock.set_state(now, PlaybackState::Paused);
                         let _ = audio_tx.send(AudioWorkerCommand::Pause);
