@@ -39,7 +39,7 @@ pub use nat::*;
 pub use stun::*;
 pub use pll::{PllCorrection, PllSpeedController, PllZone};
 pub use timeline::RoomState;
-pub use transport::{ClientNode, ClientSession, HostServer, UdpSyncTransport};
+pub use transport::{ClientNode, ClientSession, HostMediaInfo, HostServer, UdpSyncTransport};
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
 pub use wire::{
     ChatMessagePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
