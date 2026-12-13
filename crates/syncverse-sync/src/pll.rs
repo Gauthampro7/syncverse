@@ -75,6 +75,18 @@ impl PllSpeedController {
         self.integral = 0.0;
     }
 
+    /// Resets the integral accumulator to zero without altering configured gains or target rate.
+    #[inline]
+    pub fn reset_integrator(&mut self) {
+        self.integral = 0.0;
+    }
+
+    /// Returns the current integral accumulator value in seconds.
+    #[inline]
+    pub fn integral(&self) -> f64 {
+        self.integral
+    }
+
     /// Evaluates current phase drift and calculates the speed correction command relative to target rate `r_target`.
     ///
     /// # Arguments
@@ -97,8 +109,13 @@ impl PllSpeedController {
         } else {
             1.0
         };
-        // Guard against non-positive/non-finite dt_secs and clamp huge stalls to 0.5s
-        let safe_dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+        // Guard against system suspend/resume or huge evaluation time gaps (> 5.0s):
+        // clear accumulated integral windup and suppress integration on the wake-up tick
+        // so waking from sleep never causes a prolonged speed slew.
+        let safe_dt = if dt_secs.is_finite() && dt_secs > 5.0 {
+            self.reset_integrator();
+            0.0
+        } else if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs.min(0.5)
         } else {
             0.0
@@ -258,5 +275,50 @@ mod tests {
         let res1 = ctrl1.update(10_200, 10_000, 0.2);
         let res2 = ctrl2.update_with_target_rate(10_200, 10_000, 0.2, 1.0);
         assert_eq!(res1, res2);
+    }
+
+    #[test]
+    fn test_pll_reset_integrator_and_huge_dt_gap_protection() {
+        let mut controller = PllSpeedController::new();
+
+        // Accumulate substantial integral windup over several Zone 2 ticks
+        for _ in 0..20 {
+            let corr = controller.update_with_target_rate(10_500, 10_000, 0.2, 1.25);
+            assert_eq!(corr.zone, PllZone::MicroSpeed);
+        }
+        assert!(
+            controller.integral() > 1.0,
+            "integral should have accumulated, got {}",
+            controller.integral()
+        );
+        assert!((controller.r_target - 1.25).abs() < 1e-9);
+
+        // Explicit reset_integrator clears integral without disturbing r_target or gains
+        controller.reset_integrator();
+        assert_eq!(controller.integral(), 0.0);
+        assert!((controller.r_target - 1.25).abs() < 1e-9);
+
+        // Re-accumulate integral windup, then simulate a 60-second system suspend gap (dt > 5.0)
+        for _ in 0..20 {
+            let _ = controller.update(10_500, 10_000, 0.2);
+        }
+        assert!(controller.integral() > 1.0);
+
+        // Wake from sleep with dt_secs = 60.0 -> integrator auto-resets to 0.0
+        let wake_corr = controller.update(10_200, 10_000, 60.0);
+        assert_eq!(wake_corr.zone, PllZone::MicroSpeed);
+        assert_eq!(
+            controller.integral(),
+            0.0,
+            "huge dt gap (>5.0s) must reset integrator to zero"
+        );
+        // Output speed must reflect pure proportional term (1.0 + kp * 0.2 = 1.034), not stale integral windup
+        let expected_p_only = 1.0 + controller.kp * 0.2;
+        assert!(
+            (wake_corr.speed_multiplier - expected_p_only).abs() < 1e-9,
+            "expected proportional-only speed {}, got {}",
+            expected_p_only,
+            wake_corr.speed_multiplier
+        );
     }
 }

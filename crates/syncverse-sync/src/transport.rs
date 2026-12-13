@@ -791,6 +791,26 @@ impl HostServer {
             }
             client.client_id
         } else {
+            // NAT port-change / reconnect ghost-peer eviction:
+            // If a peer reconnects from a new SocketAddr with the same non-empty username,
+            // evict the stale ghost session cleanly before enforcing `max_clients`, so the
+            // room neither accumulates duplicate entries nor hits `max_clients` prematurely.
+            if !hello.username.is_empty() {
+                if let Some(old_addr) = self
+                    .clients
+                    .iter()
+                    .find(|(&existing_addr, c)| {
+                        existing_addr != addr && c.username == hello.username
+                    })
+                    .map(|(&existing_addr, _)| existing_addr)
+                {
+                    let _ = self.remove_client(old_addr, ByeReason::Timeout);
+                    if self.tombstones.len() > 256 {
+                        self.tombstones.clear();
+                    }
+                    self.tombstones.insert(old_addr, now);
+                }
+            }
             if self.clients.len() >= self.max_clients {
                 let reject =
                     WirePacket::hello_ack(hello.nonce, HelloStatus::HostFull, 0, self.host_epoch);
@@ -1283,6 +1303,28 @@ impl HostServer {
     }
 }
 
+/// Snapshot of the host's currently loaded media and playback timeline state.
+///
+/// Returned by [`ClientNode::host_media_info`] once the host (`client_id == 0`) has
+/// announced a loaded media file (`has_media == true`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMediaInfo {
+    /// Loaded media filename (basename) announced by the host.
+    pub filename: String,
+    /// Media container duration in milliseconds.
+    pub duration_ms: u64,
+    /// Media file size on disk in bytes.
+    pub file_size_bytes: u64,
+    /// SHA-256 fingerprint hash of the host's loaded media.
+    pub media_hash: [u8; 32],
+    /// Whether the host's playback is currently paused (`true` if paused or no room state yet).
+    pub is_paused: bool,
+    /// Whether the host is currently actively playing (`!is_paused`).
+    pub is_playing: bool,
+    /// Host's latest reference media presentation timestamp in milliseconds.
+    pub tau_ref_media_ms: u64,
+}
+
 /// Client watch-party node communicating with the host server.
 pub struct ClientNode {
     transport: UdpSyncTransport,
@@ -1297,9 +1339,13 @@ pub struct ClientNode {
     pending_probes: HashMap<u32, u64>,
     next_probe_id: u32,
     latest_room_state: Option<RoomState>,
+    last_applied_room_state_server_ms: u64,
+    last_applied_seek_event_id: Option<u32>,
     local_pts_ms: u64,
     scheduled_unpause_local_ms: Option<u64>,
     is_playing: bool,
+    local_has_media: bool,
+    local_media_announced: bool,
     chat_messages: Vec<ChatMessagePayload>,
     next_chat_seq: u32,
     reactions: Vec<ReactionPayload>,
@@ -1365,9 +1411,13 @@ impl ClientNode {
             pending_probes: HashMap::new(),
             next_probe_id: 1,
             latest_room_state: None,
+            last_applied_room_state_server_ms: 0,
+            last_applied_seek_event_id: None,
             local_pts_ms: 0,
             scheduled_unpause_local_ms: None,
             is_playing: false,
+            local_has_media: false,
+            local_media_announced: false,
             chat_messages: Vec::new(),
             next_chat_seq: 1,
             reactions: Vec::new(),
@@ -1405,6 +1455,10 @@ impl ClientNode {
     /// (manual retry after `Failed`).
     pub fn begin_join(&mut self, username: &str) {
         self.join_username = username.to_string();
+        if !self.is_connected() {
+            self.last_applied_room_state_server_ms = 0;
+            self.last_applied_seek_event_id = None;
+        }
         let actions = self.link.begin_join(Instant::now());
         self.run_link_actions(actions);
     }
@@ -1510,6 +1564,8 @@ impl ClientNode {
         // A restarted host restarts its room sequence and clock: stale values must not
         // out-vote the fresh snapshot.
         self.latest_room_state = None;
+        self.last_applied_room_state_server_ms = 0;
+        self.last_applied_seek_event_id = None;
         self.pll.reset();
         self.barrier = BarrierStateMachine::default();
         self.scheduled_unpause_local_ms = None;
@@ -1617,6 +1673,8 @@ impl ClientNode {
     pub fn migrate_host(&mut self, new_host_addr: SocketAddr) {
         self.host_addr = new_host_addr;
         self.latest_room_state = None;
+        self.last_applied_room_state_server_ms = 0;
+        self.last_applied_seek_event_id = None;
         self.filter = Rfc5905Filter::default();
         self.ntp_accepted_count = 0;
         self.probes_sent = 0;
@@ -1743,6 +1801,63 @@ impl ClientNode {
         self.latest_room_state.as_ref()
     }
 
+    /// Returns the highest server wall-clock timestamp (in milliseconds) of any
+    /// applied `RoomStateBroadcast`, used to drop delayed out-of-order UDP packets in O(1).
+    #[inline]
+    pub fn last_applied_room_state_server_ms(&self) -> u64 {
+        self.last_applied_room_state_server_ms
+    }
+
+    /// Returns whether this client has local media loaded (defaults to `false`, updated
+    /// automatically whenever `send_peer_status*` or [`ClientNode::set_local_has_media`] is called).
+    #[inline]
+    pub fn local_has_media(&self) -> bool {
+        self.local_has_media
+    }
+
+    /// Explicitly sets whether this client has local media loaded.
+    ///
+    /// When set to `false`, incoming `BarrierPrepare` packets will be refused (no `BarrierReady`
+    /// sent and no scheduled unpause armed) and any previously armed unpause is disarmed.
+    pub fn set_local_has_media(&mut self, has_media: bool) {
+        self.local_has_media = has_media;
+        self.local_media_announced = true;
+        if !has_media {
+            self.scheduled_unpause_local_ms = None;
+            self.barrier_session_id = None;
+            self.barrier = BarrierStateMachine::default();
+        }
+    }
+
+    /// Returns `true` when this client has explicitly reported having no media loaded and
+    /// therefore must not participate in barrier unpause readiness or scheduling.
+    #[inline]
+    fn is_barrier_blocked_by_no_media(&self) -> bool {
+        self.local_media_announced && !self.local_has_media
+    }
+
+    /// Returns a snapshot of the host's currently loaded media and playback state, if the host
+    /// (`client_id == 0`) has announced a loaded media file (`has_media == true`).
+    pub fn host_media_info(&self) -> Option<HostMediaInfo> {
+        let host_status = self.peer_statuses.get(&0)?;
+        if !host_status.has_media {
+            return None;
+        }
+        let (is_paused, tau_ref_media_ms) = match self.latest_room_state.as_ref() {
+            Some(room) => (room.is_paused, room.tau_ref_media_ms),
+            None => (true, 0),
+        };
+        Some(HostMediaInfo {
+            filename: host_status.filename.clone(),
+            duration_ms: host_status.duration_ms,
+            file_size_bytes: host_status.file_size_bytes,
+            media_hash: host_status.media_hash,
+            is_paused,
+            is_playing: !is_paused,
+            tau_ref_media_ms,
+        })
+    }
+
     /// Polls for incoming datagrams and dispatches them according to protocol logic.
     pub fn poll_and_process(&mut self) -> Result<Option<WirePacket>, SyncError> {
         let res = self.transport.poll_packet()?;
@@ -1759,18 +1874,26 @@ impl ClientNode {
                         let t4 = self.current_local_nanos();
                         let sample =
                             ProbeSample::new(t1, resp.t2_server_recv_ns, resp.t3_server_send_ns, t4);
+                        let prev_step_jumps = self.filter.step_jump_reset_count();
                         if self.filter.process_sample(sample) {
                             self.ntp_accepted_count = self.ntp_accepted_count.saturating_add(1);
+                            if self.filter.step_jump_reset_count() != prev_step_jumps {
+                                // Clock step-jump (suspend/resume or OS NTP step): clear PLL
+                                // integral windup immediately.
+                                self.pll.reset_integrator();
+                            }
                         }
                     }
                     PacketPayload::RoomStateBroadcast(room_payload) => {
                         let target_speed = (room_payload.target_speed_q16 as f64) / 65536.0;
-                        let is_newer = self
+                        let server_time_not_older = room_payload.ref_server_wall_ms
+                            >= self.last_applied_room_state_server_ms;
+                        let is_newer_seq = self
                             .latest_room_state
                             .as_ref()
                             .is_none_or(|curr| room_payload.sequence > curr.seq);
 
-                        if is_newer {
+                        if server_time_not_older && is_newer_seq {
                             let room = RoomState {
                                 t_ref_server_nanos: room_payload.ref_server_wall_ms * 1_000_000,
                                 tau_ref_media_ms: room_payload.ref_media_pts_ms,
@@ -1778,11 +1901,16 @@ impl ClientNode {
                                 is_paused: room_payload.paused != 0,
                                 seq: room_payload.sequence,
                             };
+                            self.last_applied_room_state_server_ms =
+                                room_payload.ref_server_wall_ms;
                             self.latest_room_state = Some(room);
                         }
                     }
                     PacketPayload::BarrierPrepare(prep) => {
-                        if (packet.flags & FLAG_BARRIER_COMMIT) != 0 {
+                        if self.is_barrier_blocked_by_no_media() {
+                            // No-media client barrier guard: refuse to send BarrierReady and
+                            // never arm or commit a scheduled unpause without loaded media.
+                        } else if (packet.flags & FLAG_BARRIER_COMMIT) != 0 {
                             // Phase 3: Server commit confirmation (must match active barrier session if armed)
                             let session_matches = self
                                 .barrier_session_id
@@ -1825,8 +1953,17 @@ impl ClientNode {
                         }
                     }
                     PacketPayload::SeekCommand(seek) => {
-                        self.local_pts_ms = seek.target_pts_ms;
-                        self.pll.reset();
+                        let is_newer_seek = seek.event_id == 0
+                            || self
+                                .last_applied_seek_event_id
+                                .is_none_or(|prev| seek.event_id > prev);
+                        if is_newer_seek {
+                            if seek.event_id != 0 {
+                                self.last_applied_seek_event_id = Some(seek.event_id);
+                            }
+                            self.local_pts_ms = seek.target_pts_ms;
+                            self.pll.reset();
+                        }
                     }
                     PacketPayload::ChatMessage(chat) => {
                         push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
@@ -1898,6 +2035,8 @@ impl ClientNode {
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
 
+        self.set_local_has_media(has_media);
+
         let prev_buffering = self.cached_status.as_ref().is_some_and(|c| c.is_buffering);
         let prev_drift = self.cached_status.as_ref().map_or(0, |c| c.drift_ms);
         self.cached_status = Some(CachedPeerStatus {
@@ -1938,6 +2077,8 @@ impl ClientNode {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&status.filename);
+
+        self.set_local_has_media(status.has_media);
 
         let sanitized = PeerStatusPayload {
             client_id: self.client_id,
@@ -2046,6 +2187,8 @@ impl ClientNode {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(filename);
+
+        self.set_local_has_media(has_media);
 
         let prev_buffering = self.cached_status.as_ref().is_some_and(|c| c.is_buffering);
         let prev_drift = self.cached_status.as_ref().map_or(0, |c| c.drift_ms);

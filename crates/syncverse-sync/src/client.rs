@@ -29,7 +29,7 @@ use thiserror::Error;
 use crate::crypto::random_u32;
 use crate::wire::{ByeReason, HelloStatus, PacketPayload, WirePacket};
 
-pub use crate::transport::ClientNode;
+pub use crate::transport::{ClientNode, HostMediaInfo};
 
 /// Tunable timeouts of the room resilience layer (handshake, heartbeat, reconnect, prune).
 ///
