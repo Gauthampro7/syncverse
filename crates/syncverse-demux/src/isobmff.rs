@@ -1057,6 +1057,7 @@ impl Demuxer for IsoBmffDemuxer {
             });
         }
 
+        let has_video_stream = tracks_info.iter().any(|t| t.track_type == TrackType::Video);
         let info = ContainerInfo {
             duration_ms: Some(duration_ms),
             timescale,
@@ -1064,6 +1065,8 @@ impl Demuxer for IsoBmffDemuxer {
             chapters: Vec::new(),
             replay_gain: None,
             font_attachments: Vec::new(),
+            has_video_stream,
+            has_attached_pic: false,
         };
 
         // Seek reader to lowest initial sample offset if available
