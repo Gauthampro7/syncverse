@@ -212,23 +212,37 @@ impl AudioPacer {
     ) -> AudioTimingAction {
         let (master_pts, speed) = master_clock.current_pts_and_speed(now);
         let delay_ms = self.audio_delay_ms();
-        let output_latency_ms = self.output_latency_ms() as i64;
-        let effective_pts = (frame_pts_ms as i64 + delay_ms - output_latency_ms) as f64;
+        let output_latency_ms = self.output_latency_ms().min(i64::MAX as u64) as i64;
+        let effective_pts = (frame_pts_ms as f64) + (delay_ms as f64) - (output_latency_ms as f64);
         let delta_ms = effective_pts - master_pts;
+
+        if !delta_ms.is_finite() {
+            return AudioTimingAction::PlayNow;
+        }
 
         if delta_ms > 20.0 {
             let effective_speed = if speed.is_finite() {
-                speed.max(0.05)
+                speed.clamp(0.05, 16.0)
             } else {
                 1.0
             };
-            let wait_ms = (delta_ms - 20.0) / effective_speed;
-            AudioTimingAction::Wait(Duration::from_secs_f64(wait_ms / 1000.0))
+            let wait_secs = ((delta_ms - 20.0) / effective_speed) / 1000.0;
+            let safe_wait = if wait_secs.is_finite() {
+                wait_secs.clamp(0.0, 3600.0)
+            } else {
+                0.0
+            };
+            AudioTimingAction::Wait(Duration::from_secs_f64(safe_wait))
         } else if delta_ms >= -20.0 {
             AudioTimingAction::PlayNow
         } else {
-            let late_ms = -delta_ms;
-            AudioTimingAction::Late(Duration::from_secs_f64(late_ms / 1000.0))
+            let late_secs = (-delta_ms) / 1000.0;
+            let safe_late = if late_secs.is_finite() {
+                late_secs.clamp(0.0, 3600.0)
+            } else {
+                0.0
+            };
+            AudioTimingAction::Late(Duration::from_secs_f64(safe_late))
         }
     }
 

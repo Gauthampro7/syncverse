@@ -90,6 +90,23 @@ pub trait AudioSink: Send {
     fn handles_gain_internally(&self) -> bool {
         false
     }
+
+    /// Returns `true` if the underlying audio output device/stream is healthy and accepting audio.
+    ///
+    /// Lock-free atomic check (`Acquire` load) safe to call on hot playback loops.
+    fn is_device_healthy(&self) -> bool {
+        true
+    }
+
+    /// Attempts to reopen the default output audio device after a hot-unplug or backend error.
+    ///
+    /// Returns `Ok(true)` if a new stream was successfully opened and started, `Ok(false)` if
+    /// the device is already healthy or no hardware device is currently available (allowing
+    /// callers to continue on silent fallback without stalling video), or `Err` if probing or
+    /// starting the newly discovered device failed.
+    fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
+        Ok(false)
+    }
 }
 
 /// Shared lock-free ring buffer and atomic control state between [`CpalAudioSink`] and its
@@ -107,8 +124,9 @@ struct CpalSharedState {
     paused: AtomicBool,
     /// Monotonically incremented on `flush()` to trigger a 2ms cosine de-click transition.
     flush_epoch: AtomicU64,
-    /// Set if the underlying CPAL stream reports a fatal device error.
-    stream_failed: AtomicBool,
+    /// Atomic health flag flipped to `false` by the CPAL stream error callback on hot-unplug
+    /// or PipeWire/ALSA/WASAPI sink switch without blocking or panicking.
+    device_healthy: AtomicBool,
 }
 
 impl CpalSharedState {
@@ -120,7 +138,7 @@ impl CpalSharedState {
             muted: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             flush_epoch: AtomicU64::new(0),
-            stream_failed: AtomicBool::new(false),
+            device_healthy: AtomicBool::new(true),
         }
     }
 
@@ -419,7 +437,7 @@ impl CpalRingEngine {
     }
 
     fn write_samples(&mut self, samples: &[f32]) -> Result<usize, AudioSinkError> {
-        if self.shared.stream_failed.load(Ordering::Acquire) {
+        if !self.shared.device_healthy.load(Ordering::Acquire) {
             return Err(CoreError::Runtime(
                 "CPAL output audio stream disconnected".into(),
             ));
@@ -616,7 +634,7 @@ impl CpalRingEngine {
 /// - Real hardware + ring buffer latency reporting (`latency_ms()`).
 pub struct CpalAudioSink {
     engine: CpalRingEngine,
-    _stream: Stream,
+    stream: Option<Stream>,
     device_name: String,
     sample_format_label: &'static str,
 }
@@ -668,7 +686,7 @@ impl CpalAudioSink {
 
         Ok(Self {
             engine,
-            _stream: stream,
+            stream: Some(stream),
             device_name,
             sample_format_label,
         })
@@ -824,7 +842,7 @@ impl CpalAudioSink {
 
         let err_shared = Arc::clone(&shared);
         let error_callback = move |_err: cpal::Error| {
-            err_shared.stream_failed.store(true, Ordering::Release);
+            err_shared.device_healthy.store(false, Ordering::Release);
         };
 
         let stream_res = match sample_format {
@@ -894,6 +912,88 @@ impl CpalAudioSink {
     pub fn sample_format(&self) -> &'static str {
         self.sample_format_label
     }
+
+    /// Returns `true` if the CPAL hardware audio stream is healthy and has not reported an error.
+    ///
+    /// Uses a lock-free `Acquire` atomic load with zero overhead on hot playback paths.
+    #[inline]
+    pub fn is_device_healthy(&self) -> bool {
+        self.engine.shared.device_healthy.load(Ordering::Acquire)
+    }
+
+    /// Attempts to reopen the default CPAL output audio device after a hot-unplug or backend error.
+    ///
+    /// Preserves the current volume, mute, and pause states across the reopened stream.
+    /// Returns `Ok(true)` if a new stream was opened and started, `Ok(false)` if the stream is
+    /// already healthy or no output device is currently available (allowing silent fallback without
+    /// stalling video), or `Err` if stream negotiation/startup failed on the newly discovered device.
+    pub fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
+        if self.is_device_healthy() {
+            return Ok(false);
+        }
+
+        // Drop the dead stream first so ALSA/PipeWire releases the stale handle cleanly.
+        self.stream = None;
+
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            return Ok(false);
+        };
+
+        let device_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "default".to_string());
+
+        let input_rate = self.engine.input_sample_rate;
+        let input_channels = self.engine.input_channels;
+        let (stream_config, sample_format, estimated_hw_frames) =
+            Self::negotiate_config(&device, input_rate, input_channels)?;
+
+        let mut new_engine = CpalRingEngine::new(
+            input_rate,
+            input_channels,
+            stream_config.sample_rate,
+            stream_config.channels,
+            estimated_hw_frames,
+        )?;
+
+        // Preserve user audio control state across hot-reopen.
+        new_engine.shared.volume_bits.store(
+            self.engine.shared.volume_bits.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.muted.store(
+            self.engine.shared.muted.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.paused.store(
+            self.engine.shared.paused.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+
+        let (stream, actual_hw_frames) = Self::build_and_start_stream(
+            &device,
+            stream_config,
+            sample_format,
+            estimated_hw_frames,
+            Arc::clone(&new_engine.shared),
+        )?;
+        new_engine.hw_buffer_frames = actual_hw_frames;
+
+        let sample_format_label = match sample_format {
+            SampleFormat::F32 => "f32",
+            SampleFormat::I16 => "i16",
+            SampleFormat::U16 => "u16",
+            _ => "other",
+        };
+
+        self.engine = new_engine;
+        self.stream = Some(stream);
+        self.device_name = device_name;
+        self.sample_format_label = sample_format_label;
+        Ok(true)
+    }
 }
 
 impl AudioSink for CpalAudioSink {
@@ -945,6 +1045,14 @@ impl AudioSink for CpalAudioSink {
 
     fn handles_gain_internally(&self) -> bool {
         true
+    }
+
+    fn is_device_healthy(&self) -> bool {
+        CpalAudioSink::is_device_healthy(self)
+    }
+
+    fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
+        CpalAudioSink::try_reopen_device(self)
     }
 }
 
@@ -1337,6 +1445,20 @@ impl AudioSink for AutoAudioSink {
     fn handles_gain_internally(&self) -> bool {
         matches!(self, Self::Cpal(_))
     }
+
+    fn is_device_healthy(&self) -> bool {
+        match self {
+            Self::Cpal(c) => c.is_device_healthy(),
+            Self::Pipe(_) | Self::Null(_) => true,
+        }
+    }
+
+    fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
+        match self {
+            Self::Cpal(c) => c.try_reopen_device(),
+            Self::Pipe(_) | Self::Null(_) => Ok(false),
+        }
+    }
 }
 
 /// Creates the default boxed [`AudioSink`] for runtime playback.
@@ -1676,5 +1798,31 @@ mod tests {
         // By end of buffer, decayed cleanly to 0.0
         assert_eq!(out[7_998], 0.0);
         assert!(cb.in_underrun);
+    }
+
+    #[test]
+    fn test_cpal_device_health_atomic_hot_unplug_and_sink_defaults() {
+        let mut engine = CpalRingEngine::new(48_000, 2, 48_000, 2, 512).unwrap();
+        assert!(
+            engine.shared.device_healthy.load(Ordering::Acquire),
+            "fresh CPAL engine must start healthy"
+        );
+        assert_eq!(engine.write_samples(&[0.25f32; 256]).unwrap(), 256);
+
+        // Simulate CPAL stream error callback firing on Bluetooth unplug / PipeWire sink switch
+        engine.shared.device_healthy.store(false, Ordering::Release);
+        assert!(!engine.shared.device_healthy.load(Ordering::Acquire));
+
+        // Subsequent writes fail cleanly without panicking or blocking
+        let err = engine.write_samples(&[0.25f32; 256]).unwrap_err();
+        assert!(
+            err.to_string().contains("disconnected"),
+            "unexpected error message: {err}"
+        );
+
+        // Default AudioSink health/reopen behavior for NullAudioSink and AutoAudioSink::new_null()
+        let mut null_sink = AutoAudioSink::new_null();
+        assert!(null_sink.is_device_healthy());
+        assert!(!null_sink.try_reopen_device().unwrap());
     }
 }

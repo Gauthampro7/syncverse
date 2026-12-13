@@ -77,17 +77,52 @@ pub struct MasterClock {
     audio_latency_ns: AtomicU64,
 }
 
+/// Minimum permitted playback speed ratio for [`MasterClock`].
+pub const MIN_PLAYBACK_SPEED: f64 = 0.05;
+
+/// Maximum permitted playback speed ratio for [`MasterClock`].
+pub const MAX_PLAYBACK_SPEED: f64 = 16.0;
+
+/// Sanitizes a playback speed ratio against `NaN`, `Infinity`, and out-of-range values.
+#[inline]
+fn sanitize_speed(speed: f64, fallback: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    } else if fallback.is_finite() {
+        fallback.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    } else {
+        1.0
+    }
+}
+
+/// Sanitizes a media presentation timestamp (in ms) against `NaN`, `Infinity`, and negative values.
+#[inline]
+fn sanitize_pts(pts_ms: f64, fallback: f64) -> f64 {
+    if pts_ms.is_finite() {
+        pts_ms.max(0.0)
+    } else if fallback.is_finite() {
+        fallback.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl MasterClock {
     /// Creates a new `MasterClock` anchored at the specified initial PTS and instant.
+    ///
+    /// Non-finite or negative `initial_pts_ms` is clamped to `0.0`; non-finite or out-of-range
+    /// `initial_speed` is clamped to `[MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED]` (fallback `1.0`).
     pub fn new(initial_pts_ms: f64, initial_speed: f64, initial_state: PlaybackState) -> Self {
         let epoch = Instant::now();
+        let safe_pts = sanitize_pts(initial_pts_ms, 0.0);
+        let safe_speed = sanitize_speed(initial_speed, 1.0);
         Self {
             epoch,
             seq: AtomicUsize::new(0),
             writer_lock: Mutex::new(()),
-            anchor_pts_bits: AtomicU64::new(initial_pts_ms.to_bits()),
+            anchor_pts_bits: AtomicU64::new(safe_pts.to_bits()),
             anchor_wall_ns: AtomicI64::new(0),
-            speed_bits: AtomicU64::new(initial_speed.to_bits()),
+            speed_bits: AtomicU64::new(safe_speed.to_bits()),
             state: AtomicU8::new(initial_state.to_u8()),
             seek_generation: AtomicU64::new(0),
             audio_latency_ns: AtomicU64::new(0),
@@ -143,6 +178,7 @@ impl MasterClock {
         state: PlaybackState,
         now: Instant,
     ) -> f64 {
+        let base_pts = sanitize_pts(anchor_pts, 0.0);
         match state {
             PlaybackState::Playing => {
                 let now_ns = self.instant_to_rel_ns(now);
@@ -151,9 +187,15 @@ impl MasterClock {
                 } else {
                     0.0
                 };
-                anchor_pts + elapsed_secs * speed * 1000.0
+                let safe_speed = sanitize_speed(speed, 1.0);
+                let computed = base_pts + elapsed_secs * safe_speed * 1000.0;
+                if computed.is_finite() {
+                    computed.max(0.0)
+                } else {
+                    base_pts
+                }
             }
-            _ => anchor_pts,
+            _ => base_pts,
         }
     }
 
@@ -236,11 +278,16 @@ impl MasterClock {
     /// Re-anchors the timeline to a new playback speed at wall instant `now`.
     ///
     /// Preserves mathematical $C^0$ continuity with zero discontinuous jumps.
+    /// Guards against `NaN`, `Infinity`, and out-of-range speeds by clamping finite speeds
+    /// to `[MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED]` (`[0.05, 16.0]`) and preserving the
+    /// previous valid speed if `new_speed` is non-finite.
     pub fn reanchor(&self, now: Instant, new_speed: f64) {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // 1. Compute exact current PTS at transition instant
-        let curr_pts = self.current_pts(now);
+        // 1. Compute exact current PTS at transition instant and sanitize target speed
+        let prev_speed = f64::from_bits(self.speed_bits.load(Ordering::Relaxed));
+        let safe_speed = sanitize_speed(new_speed, prev_speed);
+        let curr_pts = sanitize_pts(self.current_pts(now), 0.0);
         let now_ns = self.instant_to_rel_ns(now);
 
         // 2. Begin atomic SeqLock publication (odd sequence + Release fence)
@@ -252,16 +299,18 @@ impl MasterClock {
             .store(curr_pts.to_bits(), Ordering::Relaxed);
         self.anchor_wall_ns.store(now_ns, Ordering::Relaxed);
         self.speed_bits
-            .store(new_speed.to_bits(), Ordering::Relaxed);
+            .store(safe_speed.to_bits(), Ordering::Relaxed);
 
         // 3. Complete atomic publication (even sequence with Release ordering)
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
     /// Updates playback state (e.g. Pause, Play, Seek).
+    ///
+    /// Preserves $C^0$ continuity at `now` and sanitizes the anchored PTS against non-finite values.
     pub fn set_state(&self, now: Instant, new_state: PlaybackState) {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let curr_pts = self.current_pts(now);
+        let curr_pts = sanitize_pts(self.current_pts(now), 0.0);
         let now_ns = self.instant_to_rel_ns(now);
 
         let s = self.seq.load(Ordering::Relaxed);
@@ -277,8 +326,14 @@ impl MasterClock {
     }
 
     /// Hard seeks presentation to a target timestamp and increments the seek generation epoch.
+    ///
+    /// Guards against negative, `NaN`, and `Infinity` timestamps: finite negative values clamp
+    /// to `0.0`, while non-finite values preserve the current sanitized PTS so malformed remote
+    /// packets or UI inputs can never poison the clock.
     pub fn seek_to(&self, target_pts_ms: f64, now: Instant) {
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let curr_pts = self.current_pts(now);
+        let safe_pts = sanitize_pts(target_pts_ms, curr_pts);
         let now_ns = self.instant_to_rel_ns(now);
 
         let s = self.seq.load(Ordering::Relaxed);
@@ -286,7 +341,7 @@ impl MasterClock {
         fence(Ordering::Release);
 
         self.anchor_pts_bits
-            .store(target_pts_ms.to_bits(), Ordering::Relaxed);
+            .store(safe_pts.to_bits(), Ordering::Relaxed);
         self.anchor_wall_ns.store(now_ns, Ordering::Relaxed);
 
         self.seek_generation.fetch_add(1, Ordering::AcqRel);
@@ -314,14 +369,19 @@ impl MasterClock {
         let master_pts = pts - audio_latency_ms;
         let delta_ms = (frame_pts_ms as f64) - master_pts;
 
+        if !delta_ms.is_finite() {
+            return PresentationAction::PresentNow;
+        }
+
         if delta_ms > 10.0 {
-            let effective_speed = if speed.is_finite() {
-                speed.max(0.05)
+            let effective_speed = sanitize_speed(speed, 1.0);
+            let wait_secs = ((delta_ms - 10.0).max(0.0) / effective_speed) / 1000.0;
+            let safe_wait = if wait_secs.is_finite() {
+                wait_secs.clamp(0.0, 3600.0)
             } else {
-                1.0
+                0.0
             };
-            let wait_ms = (delta_ms - 10.0).max(0.0) / effective_speed;
-            PresentationAction::Wait(Duration::from_secs_f64(wait_ms / 1000.0))
+            PresentationAction::Wait(Duration::from_secs_f64(safe_wait))
         } else if delta_ms >= -15.0 {
             PresentationAction::PresentNow
         } else if delta_ms > -100.0 {
@@ -524,6 +584,115 @@ mod tests {
         for handle in readers {
             let count = handle.join().unwrap();
             assert!(count > 0);
+        }
+    }
+
+    #[test]
+    fn test_master_clock_nan_inf_negative_and_10k_rapid_transitions() {
+        // Constructor guards against NaN, Inf, negative PTS and out-of-range speeds
+        let poisoned_ctor = MasterClock::new(f64::NAN, f64::INFINITY, PlaybackState::Paused);
+        let now = Instant::now();
+        assert!(poisoned_ctor.current_pts(now).is_finite());
+        assert_eq!(poisoned_ctor.current_pts(now), 0.0);
+        assert_eq!(poisoned_ctor.speed(), 1.0);
+
+        let neg_ctor = MasterClock::new(-5000.0, -3.5, PlaybackState::Paused);
+        assert_eq!(neg_ctor.current_pts(now), 0.0);
+        assert_eq!(neg_ctor.speed(), MIN_PLAYBACK_SPEED);
+
+        let fast_ctor = MasterClock::new(100.0, 999.0, PlaybackState::Paused);
+        assert_eq!(fast_ctor.speed(), MAX_PLAYBACK_SPEED);
+
+        // Exercise 10,000 rapid Pause -> Seek -> RateChange -> Unpause transitions
+        // interleaved with NaN, +Inf, -Inf, negative PTS, zero/negative/extreme speeds.
+        let clock = MasterClock::new(1_000.0, 1.0, PlaybackState::Playing);
+        let malformed_speeds = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -2.0,
+            0.0,
+            0.01,
+            0.05,
+            0.96,
+            1.0,
+            1.04,
+            2.5,
+            16.0,
+            128.0,
+        ];
+        let malformed_seeks = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1000.0,
+            -0.001,
+            0.0,
+            42_000.0,
+        ];
+
+        for i in 0..10_000usize {
+            let t = Instant::now();
+
+            // 1. Pause: must preserve exact C^0 continuity at transition instant `t`
+            let pts_before_pause = clock.current_pts(t);
+            clock.set_state(t, PlaybackState::Paused);
+            let pts_after_pause = clock.current_pts(t);
+            assert!(
+                pts_after_pause.is_finite() && pts_after_pause >= 0.0,
+                "invalid PTS after pause at iter {i}: {pts_after_pause}"
+            );
+            assert!(
+                (pts_after_pause - pts_before_pause).abs() < 1e-6,
+                "C0 discontinuity on pause at iter {i}: before={pts_before_pause}, after={pts_after_pause}"
+            );
+
+            // 2. Seek: malformed inputs must never leak NaN/Inf/negative
+            let seek_target = if i % 7 == 0 {
+                malformed_seeks[i % malformed_seeks.len()]
+            } else {
+                (i as f64) * 12.5
+            };
+            clock.seek_to(seek_target, t);
+            let pts_after_seek = clock.current_pts(t);
+            assert!(
+                pts_after_seek.is_finite() && pts_after_seek >= 0.0,
+                "invalid PTS after seek({seek_target}) at iter {i}: {pts_after_seek}"
+            );
+            if seek_target.is_finite() && seek_target < 0.0 {
+                assert_eq!(pts_after_seek, 0.0, "negative seek must clamp to 0.0");
+            }
+
+            // 3. RateChange: must clamp finite speeds to [0.05, 16.0] and ignore NaN/Inf
+            let candidate_speed = malformed_speeds[i % malformed_speeds.len()];
+            let pts_before_reanchor = clock.current_pts(t);
+            clock.reanchor(t, candidate_speed);
+            let pts_after_reanchor = clock.current_pts(t);
+            let spd = clock.speed();
+            assert!(
+                spd.is_finite() && (MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED).contains(&spd),
+                "invalid speed after reanchor({candidate_speed}) at iter {i}: {spd}"
+            );
+            assert!(
+                (pts_after_reanchor - pts_before_reanchor).abs() < 1e-6,
+                "C0 discontinuity on reanchor at iter {i}: before={pts_before_reanchor}, after={pts_after_reanchor}"
+            );
+
+            // 4. Unpause: must preserve exact C^0 continuity at transition instant `t`
+            let pts_before_play = clock.current_pts(t);
+            clock.set_state(t, PlaybackState::Playing);
+            let pts_after_play = clock.current_pts(t);
+            assert!(
+                pts_after_play.is_finite() && pts_after_play >= 0.0,
+                "invalid PTS after unpause at iter {i}: {pts_after_play}"
+            );
+            assert!(
+                (pts_after_play - pts_before_play).abs() < 1e-6,
+                "C0 discontinuity on unpause at iter {i}: before={pts_before_play}, after={pts_after_play}"
+            );
+
+            // 5. Presentation timing must never panic on any state
+            let _ = clock.evaluate_presentation_timing(pts_after_play as u64 + 50, t);
         }
     }
 }
