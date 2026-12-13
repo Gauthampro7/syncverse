@@ -977,22 +977,30 @@ mod tests {
         // Populate pool with two 4K buffers (~33 MB each).
         let a = pool.acquire(3840, 2160, 0, 1);
         let b = pool.acquire(3840, 2160, 16, 1);
-        let ptr_4k_a = a.data.as_ptr() as usize;
-        let ptr_4k_b = b.data.as_ptr() as usize;
+        let cap_4k_a = a.data.capacity();
+        let cap_4k_b = b.data.capacity();
         drop(a);
         drop(b);
         assert_eq!(pool.len(), 2);
 
         // Switch to 480p (ratio ~27x > 4x): acquire must trim stale 4K buffers and allocate 480p.
+        // Note: verify trimmed reallocation via buffer capacity rather than comparing raw pointers
+        // against freed allocations (OS allocators / mmap frequently reuse freed virtual addresses).
         let small = pool.acquire(640, 480, 32, 2);
-        assert_ne!(small.data.as_ptr() as usize, ptr_4k_a);
-        assert_ne!(small.data.as_ptr() as usize, ptr_4k_b);
+        assert_eq!(small.data.capacity(), small.stride * 480);
+        assert!(
+            small.data.capacity() * 4 < cap_4k_a && small.data.capacity() * 4 < cap_4k_b,
+            "downgraded 480p buffer capacity {} must be freshly sized, not reused 4K ({}, {})",
+            small.data.capacity(),
+            cap_4k_a,
+            cap_4k_b
+        );
         assert_eq!(pool.len(), 0, "stale 4K buffers must be trimmed on downgrade");
         let ptr_small = small.data.as_ptr() as usize;
         drop(small);
         assert_eq!(pool.len(), 1);
 
-        // Subsequent 480p acquire reuses the 480p buffer.
+        // Subsequent 480p acquire reuses the live pooled 480p buffer (never freed).
         let small2 = pool.acquire(640, 480, 48, 2);
         assert_eq!(small2.data.as_ptr() as usize, ptr_small);
         drop(small2);
