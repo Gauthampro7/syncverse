@@ -333,14 +333,31 @@ impl VideoTextureBuffer {
     }
 }
 
+/// Metadata for the native Audio-Only Now-Playing viewport card rendered when an
+/// audio-only file is loaded (`duration_ms > 0`, no video frame, and not loading).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioNowPlayingContext<'a> {
+    /// Display filename of the loaded audio track.
+    pub filename: &'a str,
+    /// Whether playback is currently active (`true` = Playing, `false` = Paused).
+    pub is_playing: bool,
+    /// Pre-formatted audio stream specification (e.g. `"FLAC · Stereo · 48.0 kHz"`), if known.
+    pub stream_spec: Option<&'a str>,
+}
+
 /// Optional context passed to [`VideoViewport`] when rendering the empty-state
-/// interactive Welcome Hub or in-progress media loading spinner card.
+/// interactive Welcome Hub, audio-only Now-Playing card, or in-progress media loading spinner card.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WelcomeHubContext<'a> {
     /// Recently opened media file paths (MRU order) displayed as quick-launch entries.
     pub recent_files: &'a [PathBuf],
     /// When `Some`, displays a sleek loading spinner card for the given filename instead of the hub.
     pub loading_filename: Option<&'a str>,
+    /// When `Some`, upgrades the empty-state Welcome Hub to prompt a Watch Party late-joiner
+    /// with the host's currently loaded media (e.g. `"🎬 Host is watching: movie.mkv (01:42:10)"`).
+    pub host_watching_prompt: Option<&'a str>,
+    /// When `Some`, renders the native Audio-Only Now-Playing card instead of the Welcome Hub.
+    pub audio_now_playing: Option<AudioNowPlayingContext<'a>>,
 }
 
 /// Actions emitted by the video viewport widget to the parent window application.
@@ -1209,23 +1226,31 @@ impl VideoViewport {
         } else if available_w >= 48.0 && available_h >= 48.0 {
             if let Some(loading_name) = hub.loading_filename {
                 self.render_loading_card(ui, rect, loading_name);
+            } else if let Some(audio) = hub.audio_now_playing {
+                self.render_audio_now_playing_card(ui, rect, audio);
             } else {
-                hub_button_clicked = self.render_welcome_hub(ui, rect, hub.recent_files, &mut action);
+                hub_button_clicked = self.render_welcome_hub(
+                    ui,
+                    rect,
+                    hub.recent_files,
+                    hub.host_watching_prompt,
+                    &mut action,
+                );
             }
         }
 
         // 5. Handle mouse click and scroll events
+        let is_empty = !has_frame && hub.audio_now_playing.is_none();
         if response.hovered() {
             action.scroll_delta = ui.input(|i| i.smooth_scroll_delta.y);
             if response.clicked_by(egui::PointerButton::Middle) {
                 action.toggle_mute = true;
             }
-            if !has_frame && hub.loading_filename.is_none() {
+            if is_empty && hub.loading_filename.is_none() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
 
-        let is_empty = !has_frame;
         if !hub_button_clicked {
             if response.double_clicked() {
                 // Double-click toggles fullscreen: cancel any pending single-click
@@ -1299,6 +1324,110 @@ impl VideoViewport {
         });
     }
 
+    /// Renders a native Audio-Only Now-Playing card clipped cleanly inside `viewport_rect`
+    /// when an audio-only file is loaded with no active video frame.
+    fn render_audio_now_playing_card(
+        &self,
+        ui: &mut Ui,
+        viewport_rect: Rect,
+        audio: AudioNowPlayingContext<'_>,
+    ) {
+        let pad = if viewport_rect.width() < 400.0 || viewport_rect.height() < 240.0 {
+            8.0
+        } else {
+            16.0
+        };
+        let avail_w = (viewport_rect.width() - pad * 2.0).max(40.0);
+        let avail_h = (viewport_rect.height() - pad * 2.0).max(40.0);
+        let compact = avail_w < 360.0 || avail_h < 180.0;
+
+        let card_w = avail_w.min(460.0);
+        let desired_h = if compact {
+            avail_h.min(130.0)
+        } else if audio.stream_spec.is_some() {
+            avail_h.min(180.0)
+        } else {
+            avail_h.min(150.0)
+        };
+        let card_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(card_w, desired_h))
+            .intersect(viewport_rect);
+
+        let border_color = if audio.is_playing {
+            Color32::from_rgb(56, 189, 248)
+        } else {
+            Color32::from_rgb(71, 85, 105)
+        };
+
+        let painter = ui.painter().with_clip_rect(viewport_rect);
+        painter.rect_filled(
+            card_rect,
+            CornerRadius::same(14),
+            Color32::from_rgba_unmultiplied(15, 23, 42, 238),
+        );
+        painter.rect_stroke(
+            card_rect,
+            CornerRadius::same(14),
+            Stroke::new(1.25, border_color),
+            StrokeKind::Inside,
+        );
+
+        let inner_margin = if compact { 10.0 } else { 18.0 };
+        let inner_rect = card_rect.shrink(inner_margin);
+        if inner_rect.width() < 24.0 || inner_rect.height() < 24.0 {
+            return;
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+            ui.shrink_clip_rect(inner_rect.intersect(viewport_rect));
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("🎵 Audio Now Playing")
+                        .size(if compact { 13.0 } else { 15.0 })
+                        .strong()
+                        .color(Color32::from_rgb(56, 189, 248)),
+                );
+                ui.add_space(if compact { 4.0 } else { 8.0 });
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(audio.filename)
+                            .size(if compact { 14.0 } else { 18.0 })
+                            .strong()
+                            .color(Color32::from_rgb(241, 245, 249)),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(if compact { 4.0 } else { 8.0 });
+
+                let (state_text, state_color) = if audio.is_playing {
+                    ("▶ Playing", Color32::from_rgb(74, 222, 128))
+                } else {
+                    ("⏸ Paused", Color32::from_rgb(251, 191, 36))
+                };
+                ui.label(
+                    RichText::new(state_text)
+                        .size(if compact { 12.0 } else { 14.0 })
+                        .strong()
+                        .color(state_color),
+                );
+
+                if let Some(spec) = audio.stream_spec {
+                    if !spec.is_empty() && ui.available_height() >= 18.0 {
+                        ui.add_space(if compact { 2.0 } else { 6.0 });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(spec)
+                                    .small()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            )
+                            .truncate(),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
     /// Renders the responsive empty-state Interactive Welcome Hub clipped cleanly inside `viewport_rect`.
     ///
     /// Returns `true` if the user clicked an interactive button inside the hub.
@@ -1307,6 +1436,7 @@ impl VideoViewport {
         ui: &mut Ui,
         viewport_rect: Rect,
         recent_files: &[PathBuf],
+        host_watching_prompt: Option<&str>,
         action: &mut ViewportAction,
     ) -> bool {
         let mut interacted = false;
@@ -1321,15 +1451,15 @@ impl VideoViewport {
         let compact = avail_w < 380.0 || avail_h < 220.0;
         let ultra_compact = avail_h < 150.0;
 
-        let card_w = avail_w.min(480.0);
+        let card_w = avail_w.min(500.0);
         let desired_h = if ultra_compact {
             avail_h
         } else if compact {
-            avail_h.min(220.0)
+            avail_h.min(240.0)
         } else if recent_files.is_empty() {
-            avail_h.min(210.0)
+            avail_h.min(if host_watching_prompt.is_some() { 240.0 } else { 210.0 })
         } else {
-            avail_h.min(340.0)
+            avail_h.min(if host_watching_prompt.is_some() { 360.0 } else { 340.0 })
         };
         let card_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(card_w, desired_h))
             .intersect(viewport_rect);
@@ -1341,10 +1471,15 @@ impl VideoViewport {
             CornerRadius::same(12),
             Color32::from_rgba_unmultiplied(15, 23, 42, 232),
         );
+        let border_color = if host_watching_prompt.is_some() {
+            Color32::from_rgb(56, 189, 248)
+        } else {
+            Color32::from_rgb(51, 65, 85)
+        };
         painter.rect_stroke(
             card_rect,
             CornerRadius::same(12),
-            Stroke::new(1.0, Color32::from_rgb(51, 65, 85)),
+            Stroke::new(1.0, border_color),
             StrokeKind::Inside,
         );
 
@@ -1373,7 +1508,21 @@ impl VideoViewport {
                         .strong()
                         .color(Color32::from_rgb(241, 245, 249)),
                 );
-                if !compact {
+                if let Some(prompt) = host_watching_prompt {
+                    ui.add_space(if compact { 3.0 } else { 6.0 });
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(14, 165, 233, 30))
+                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, 120)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(prompt)
+                                    .strong()
+                                    .color(Color32::from_rgb(186, 230, 253)),
+                            );
+                        });
+                } else if !compact {
                     ui.label(
                         RichText::new("Standalone Media Player & Watch Party")
                             .small()
@@ -1385,50 +1534,69 @@ impl VideoViewport {
             ui.add_space(if compact { 6.0 } else { 12.0 });
 
             // Primary Action Buttons
-            ui.horizontal_wrapped(|ui| {
-                let open_btn = egui::Button::new(
-                    RichText::new("📂 Open Media")
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgb(14, 165, 233));
-                if ui
-                    .add(open_btn)
-                    .on_hover_text("Open a local video or audio file (Ctrl+O)")
-                    .clicked()
-                {
-                    action.open_file = true;
-                    interacted = true;
-                }
+            if host_watching_prompt.is_some() {
+                ui.vertical_centered(|ui| {
+                    let open_match_btn = egui::Button::new(
+                        RichText::new("📂 Open Matching File")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(14, 165, 233));
+                    if ui
+                        .add(open_match_btn)
+                        .on_hover_text("Open the matching local media file to sync with the Host (Ctrl+O)")
+                        .clicked()
+                    {
+                        action.open_file = true;
+                        interacted = true;
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    let open_btn = egui::Button::new(
+                        RichText::new("📂 Open Media")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(14, 165, 233));
+                    if ui
+                        .add(open_btn)
+                        .on_hover_text("Open a local video or audio file (Ctrl+O)")
+                        .clicked()
+                    {
+                        action.open_file = true;
+                        interacted = true;
+                    }
 
-                let host_btn = egui::Button::new(
-                    RichText::new("🌐 Host Watch Party")
-                        .strong()
-                        .color(Color32::from_rgb(74, 222, 128)),
-                );
-                if ui
-                    .add(host_btn)
-                    .on_hover_text("Host a synchronized watch-party room")
-                    .clicked()
-                {
-                    action.host_party = true;
-                    interacted = true;
-                }
+                    let host_btn = egui::Button::new(
+                        RichText::new("🌐 Host Watch Party")
+                            .strong()
+                            .color(Color32::from_rgb(74, 222, 128)),
+                    );
+                    if ui
+                        .add(host_btn)
+                        .on_hover_text("Host a synchronized watch-party room")
+                        .clicked()
+                    {
+                        action.host_party = true;
+                        interacted = true;
+                    }
 
-                let join_btn = egui::Button::new(
-                    RichText::new("🔗 Join Room")
-                        .strong()
-                        .color(Color32::from_rgb(96, 165, 250)),
-                );
-                if ui
-                    .add(join_btn)
-                    .on_hover_text("Join a friend's watch-party room")
-                    .clicked()
-                {
-                    action.join_party = true;
-                    interacted = true;
-                }
-            });
+                    let join_btn = egui::Button::new(
+                        RichText::new("🔗 Join Room")
+                            .strong()
+                            .color(Color32::from_rgb(96, 165, 250)),
+                    );
+                    if ui
+                        .add(join_btn)
+                        .on_hover_text("Join a friend's watch-party room")
+                        .clicked()
+                    {
+                        action.join_party = true;
+                        interacted = true;
+                    }
+                });
+            }
 
             // Clickable Recent Files (when space permits)
             if !recent_files.is_empty() && !ultra_compact && ui.available_height() >= 48.0 {
