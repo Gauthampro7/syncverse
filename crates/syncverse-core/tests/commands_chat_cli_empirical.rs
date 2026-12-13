@@ -428,17 +428,7 @@ fn test_slash_command_dispatcher_actions_and_state() {
 // ============================================================================
 
 fn resolve_binary_path() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // Remove test binary name
-    if path.ends_with("deps") {
-        path.pop(); // Remove deps
-    }
-    path.push("syncverse");
-    if !path.exists() {
-        // Fallback to debug build
-        path = PathBuf::from("target/debug/syncverse");
-    }
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_syncverse"))
 }
 
 fn strip_ansi(s: &str) -> String {

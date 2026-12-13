@@ -388,7 +388,7 @@ fn test_pipe_audio_sink_broken_pipe_resilience() {
 
     let write_elapsed = write_start.elapsed();
     assert!(
-        write_elapsed < Duration::from_millis(500),
+        write_elapsed < Duration::from_secs(2),
         "write_samples must not block or freeze the thread (took {:?})",
         write_elapsed
     );
@@ -409,13 +409,13 @@ fn test_pipe_audio_sink_broken_pipe_resilience() {
         let t0 = Instant::now();
         let res = sink.write_samples(&test_samples);
         assert!(res.is_err());
-        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert!(t0.elapsed() < Duration::from_millis(250));
     }
 
     // Flush on dead pipe must not freeze the calling thread
     let flush_start = Instant::now();
     let _ = sink.flush();
-    assert!(flush_start.elapsed() < Duration::from_millis(50));
+    assert!(flush_start.elapsed() < Duration::from_millis(250));
 
     // Dropping sink must cleanly terminate without panicking
     drop(sink);

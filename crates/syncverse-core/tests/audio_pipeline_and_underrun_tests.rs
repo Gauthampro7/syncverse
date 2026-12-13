@@ -92,12 +92,18 @@ fn test_multithreaded_pipeline_with_underrun_starvation_and_recovery() {
     let pacer = Arc::new(AudioPacer::default_48k_stereo().unwrap());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Playing));
     let done = Arc::new(AtomicBool::new(false));
+    let start_barrier = Arc::new(std::sync::Barrier::new(2));
 
     let rb_producer = Arc::clone(&ring_buffer);
+    let pacer_producer = Arc::clone(&pacer);
     let done_producer = Arc::clone(&done);
+    let barrier_producer = Arc::clone(&start_barrier);
 
-    // Producer thread: pushes 10 frames, starves for 50ms, then pushes 10 more frames
+    // Producer thread: pushes 10 frames, waits deterministically for consumer to hit
+    // starvation (underrun), then pushes 10 recovery frames.
     let producer_handle = thread::spawn(move || {
+        barrier_producer.wait();
+
         // Phase 1: 10 valid frames
         for i in 0..10 {
             let samples = vec![0.4f32; 1024 * 2];
@@ -107,8 +113,12 @@ fn test_multithreaded_pipeline_with_underrun_starvation_and_recovery() {
             }
         }
 
-        // Starvation period: simulate decoder thread hiccup or network packet loss
-        thread::sleep(Duration::from_millis(50));
+        // Deterministic starvation period: wait until consumer drains Phase 1 and observes
+        // at least one underrun (bounded by a generous safety deadline).
+        let starve_deadline = Instant::now() + Duration::from_secs(2);
+        while pacer_producer.underruns() == 0 && Instant::now() < starve_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
 
         // Phase 2: 10 resumed frames
         for i in 10..20 {
@@ -126,14 +136,16 @@ fn test_multithreaded_pipeline_with_underrun_starvation_and_recovery() {
     let pacer_consumer = Arc::clone(&pacer);
     let clock_consumer = Arc::clone(&clock);
     let done_consumer = Arc::clone(&done);
+    let barrier_consumer = Arc::clone(&start_barrier);
 
-    // Consumer (Audio Worker) thread: runs for 100 iterations pulling frames into mock sink
+    // Consumer (Audio Worker) thread: pulls frames into mock sink until producer completes and drains
     let consumer_handle = thread::spawn(move || {
+        barrier_consumer.wait();
         let mut sink = MockAudioSink::new(48000, 2);
         let mut iterations = 0;
         let mut underrun_detected = false;
 
-        while iterations < 50 && (!done_consumer.load(Ordering::Acquire) || !rb_consumer.is_empty()) {
+        while iterations < 500 && (!done_consumer.load(Ordering::Acquire) || !rb_consumer.is_empty()) {
             let now = Instant::now();
             let frame = pacer_consumer.pull_frame(&rb_consumer, &clock_consumer, now);
             sink.write_samples(&frame.samples).unwrap();

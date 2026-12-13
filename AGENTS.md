@@ -107,6 +107,12 @@ All code written by agents MUST conform to the following standards:
    - Use fixed-point Q8 arithmetic for color space transformations.
    - Use 64-bit integer arithmetic for container timescale conversions to avoid float precision loss or 32-bit integer overflows.
    - Ensure $C^0$ mathematical continuity across all playback speed transitions.
+7. **Deterministic & Flake-Free Concurrency Testing (2-vCPU CI Invariants)**:
+   GitHub Actions runners (`ubuntu-latest`, `windows-latest`) run debug builds on constrained 2-vCPU VMs under heavy parallel test load. Every multi-threaded, networking, or timing-sensitive test MUST adhere to the following anti-flake rules with zero overhead to production code:
+   - **Mandatory Startup Barriers & Guaranteed Progress**: Never spawn worker threads and check a shared `AtomicBool` stop flag without synchronizing startup with `std::sync::Barrier` AND guaranteeing at least one work iteration (e.g., `while reads == 0 || !done.load(Ordering::Acquire)` paired with `done.store(true, Ordering::Release)`). On a 2-vCPU runner, a fast producer/writer loop can finish and set `done = true` before a newly spawned reader thread is ever scheduled, causing spurious `assert!(count > 0)` failures. When a test asserts a terminal value published by another thread, perform a final deterministic read after `join()` rather than relying on a spin-loop exit threshold.
+   - **No Tight Wall-Clock Assertions in Debug Builds**: Never assert tight sub-50ms wall-clock deltas against `Instant::now()` in debug builds or across threads. For algorithmic invariants (e.g., $C^0$ continuity, audio pacing, PLL convergence, barrier math), pass explicit anchored `Instant` timestamps; for liveness / non-blocking bounds, use generous scheduling tolerances (e.g., `>= 250ms`–`1000ms`) that still catch hangs/deadlocks without flaking under VM preemption.
+   - **Event-Driven Ordering Over `thread::sleep`**: Never rely on a fixed `thread::sleep` duration alone to establish cross-thread ordering, trigger starvation/underrun states, or wait for loopback UDP packet arrival. Use `std::sync::Barrier`, channels, condition variables, or bounded polling loops (`while !condition() && Instant::now() < deadline`) with a generous safety deadline.
+   - **Portable Binary Resolution in Integration Tests**: Always locate workspace binaries using `env!("CARGO_BIN_EXE_<name>")` rather than manually inspecting `std::env::current_exe()` or hardcoding `target/debug/<name>`, which breaks across Cargo build-directory layouts and Windows `.exe` binaries.
 
 ---
 
@@ -162,8 +168,9 @@ When any feature addition, milestone, or remediation cycle is completed, agents 
    - Install system binary and desktop assets: `./scripts/install_linux.sh` (installs `~/.local/bin/syncverse`, updates desktop file and icon cache).
    - Verify binary executes cleanly: `~/.local/bin/syncverse --version`.
 
-4. **Git Commit, Tag & Push**:
+4. **Git Commit, Tag, Push & Remote CI Verification**:
    - Stage all modified files, newly added modules, tests, and metadata: `git add <files>`
    - Create a clean semantic commit: `git commit -m "<type>(<scope>): <summary> (vX.Y.Z)"`
    - Tag the release: `git tag vX.Y.Z`
    - Push to remote: `git push origin main && git push origin --tags`
+   - **Mandatory Post-Push CI Gate**: Whenever `gh` is available, ALWAYS monitor the triggered GitHub Actions workflow (`gh run list --workflow="CI & Quality Gate" --limit 1` followed by `gh run watch <run-id> --exit-status`) and verify it finishes **100% GREEN** with zero failures. Never declare a release or remediation complete if CI fails or has not been verified; if CI fails, diagnose from `gh run view <run-id> --log-failed`, fix the root cause, document any recurring pattern in Section 4, and re-verify until green.

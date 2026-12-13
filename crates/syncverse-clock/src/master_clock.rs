@@ -543,19 +543,22 @@ mod tests {
     #[test]
     fn test_seqlock_concurrent_readers_and_writers() {
         use std::sync::atomic::AtomicBool;
-        use std::sync::Arc;
+        use std::sync::{Arc, Barrier};
         use std::thread;
 
         let clock = Arc::new(MasterClock::new(1000.0, 1.0, PlaybackState::Playing));
         let done = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(5));
         let mut readers = Vec::new();
 
         for _ in 0..4 {
             let c = Arc::clone(&clock);
             let d = Arc::clone(&done);
+            let b = Arc::clone(&start_barrier);
             readers.push(thread::spawn(move || {
+                b.wait();
                 let mut reads = 0usize;
-                while !d.load(Ordering::Relaxed) {
+                while reads == 0 || !d.load(Ordering::Acquire) {
                     let now = Instant::now();
                     let (pts, spd) = c.current_pts_and_speed(now);
                     assert!(pts.is_finite() && pts >= 0.0, "invalid pts: {pts}");
@@ -570,6 +573,9 @@ mod tests {
             }));
         }
 
+        // Wait until all 4 reader threads are scheduled and ready before mutating.
+        start_barrier.wait();
+
         let speeds = [0.5, 0.96, 1.0, 1.04, 1.5, 2.0, 4.0];
         for i in 0..5_000usize {
             let now = Instant::now();
@@ -580,7 +586,7 @@ mod tests {
             }
         }
 
-        done.store(true, Ordering::Relaxed);
+        done.store(true, Ordering::Release);
         for handle in readers {
             let count = handle.join().unwrap();
             assert!(count > 0);

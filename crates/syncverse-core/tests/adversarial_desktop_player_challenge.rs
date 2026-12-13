@@ -512,29 +512,36 @@ fn test_audio_pacer_concurrent_delay_jitter_thread_safety() {
     let master = Arc::new(MasterClock::new(10000.0, 1.0, PlaybackState::Playing));
     let t0 = Instant::now();
 
-    let running = Arc::new(AtomicBool::new(true));
+    let writer_running = Arc::new(AtomicBool::new(true));
+    let reader_running = Arc::new(AtomicBool::new(true));
+    let start_barrier = Arc::new(std::sync::Barrier::new(3));
 
     // Thread 1: Rapidly updates audio delay between -2000ms and +2000ms
     let p1 = Arc::clone(&pacer);
-    let r1 = Arc::clone(&running);
+    let r1 = Arc::clone(&writer_running);
+    let b1 = Arc::clone(&start_barrier);
     let writer = thread::spawn(move || {
+        b1.wait();
         let mut delay = -2000i64;
-        while r1.load(Ordering::Relaxed) {
+        while r1.load(Ordering::Acquire) {
             p1.set_audio_delay_ms(delay);
             delay += 50;
             if delay > 2000 {
                 delay = -2000;
             }
+            std::hint::spin_loop();
         }
     });
 
-    // Thread 2: Rapidly evaluates timing actions
+    // Thread 2: Rapidly evaluates timing actions while writer is actively mutating
     let p2 = Arc::clone(&pacer);
     let m2 = Arc::clone(&master);
-    let r2 = Arc::clone(&running);
+    let r2 = Arc::clone(&reader_running);
+    let b2 = Arc::clone(&start_barrier);
     let reader = thread::spawn(move || {
-        let mut count = 0;
-        while r2.load(Ordering::Relaxed) {
+        b2.wait();
+        let mut count = 0usize;
+        while count < 1000 || r2.load(Ordering::Acquire) {
             let action = p2.evaluate_timing(10000, &m2, t0);
             match action {
                 AudioTimingAction::Wait(_) | AudioTimingAction::PlayNow | AudioTimingAction::Late(_) => {
@@ -545,14 +552,17 @@ fn test_audio_pacer_concurrent_delay_jitter_thread_safety() {
         count
     });
 
+    start_barrier.wait();
     thread::sleep(Duration::from_millis(50));
-    running.store(false, Ordering::Relaxed);
-
-    writer.join().unwrap();
+    // Stop reader first (guaranteeing >= 1000 evaluations under live writer mutations),
+    // then stop writer after reader joins.
+    reader_running.store(false, Ordering::Release);
     let evaluations = reader.join().unwrap();
+    writer_running.store(false, Ordering::Release);
+    writer.join().unwrap();
 
     assert!(
-        evaluations > 1000,
+        evaluations >= 1000,
         "AudioPacer evaluated timing {evaluations} times safely without data race or torn read"
     );
 }

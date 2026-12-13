@@ -361,6 +361,7 @@ fn test_master_clock_seqlock_continuity_across_speed_shifts() {
     let total_reads = Arc::new(AtomicUsize::new(0));
 
     let num_readers = 4;
+    let start_barrier = Arc::new(std::sync::Barrier::new(num_readers + 1));
     let mut reader_handles = Vec::new();
 
     for _reader_id in 0..num_readers {
@@ -368,12 +369,14 @@ fn test_master_clock_seqlock_continuity_across_speed_shifts() {
         let stop_r = Arc::clone(&stop_signal);
         let torn_r = Arc::clone(&torn_reads_count);
         let total_r = Arc::clone(&total_reads);
+        let barrier_r = Arc::clone(&start_barrier);
 
         let handle = thread::spawn(move || {
+            barrier_r.wait();
             let mut last_pts = clock_r.current_pts(Instant::now());
             let mut count = 0usize;
 
-            while !stop_r.load(Ordering::Relaxed) {
+            while count == 0 || !stop_r.load(Ordering::Acquire) {
                 let now = Instant::now();
                 let pts = clock_r.current_pts(now);
                 count += 1;
@@ -394,7 +397,9 @@ fn test_master_clock_seqlock_continuity_across_speed_shifts() {
 
     // Writer thread executes 1,000 speed adjustments
     let clock_w = Arc::clone(&clock);
+    let barrier_w = Arc::clone(&start_barrier);
     let writer_handle = thread::spawn(move || {
+        barrier_w.wait();
         let test_rates = [0.96, 1.04, 0.98, 1.02, 1.00];
         for i in 0..1000 {
             let spd = test_rates[i % test_rates.len()];
@@ -409,7 +414,8 @@ fn test_master_clock_seqlock_continuity_across_speed_shifts() {
     stop_signal.store(true, Ordering::Release);
 
     for h in reader_handles {
-        h.join().unwrap();
+        let count = h.join().unwrap();
+        assert!(count > 0, "Each reader thread must complete at least 1 read");
     }
 
     let reads = total_reads.load(Ordering::Relaxed);

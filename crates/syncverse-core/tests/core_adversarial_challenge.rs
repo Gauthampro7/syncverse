@@ -127,13 +127,16 @@ fn test_telemetry_aggregator_high_throughput_concurrency_stress() {
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
     let running = Arc::new(AtomicBool::new(true));
     let published_count = Arc::new(AtomicU64::new(0));
+    let start_barrier = Arc::new(std::sync::Barrier::new(2));
 
     let ex_pub = Arc::clone(&exchange);
     let run_pub = Arc::clone(&running);
     let pub_counter = Arc::clone(&published_count);
+    let barrier_pub = Arc::clone(&start_barrier);
 
     // Publisher thread: produces 100,000 snapshots at high speed
     let publisher = thread::spawn(move || {
+        barrier_pub.wait();
         let aggregator = TelemetryAggregator::new(&ex_pub);
         for seq in 1..=100_000 {
             let ts = seq * 1_000;
@@ -162,7 +165,9 @@ fn test_telemetry_aggregator_high_throughput_concurrency_stress() {
     let mut total_polls = 0u64;
     let mut last_seq = 0u64;
 
-    while run_sub.load(Ordering::Acquire) || last_seq < 100_000 * 1_000 {
+    start_barrier.wait();
+
+    while total_polls == 0 || run_sub.load(Ordering::Acquire) {
         let snap = ex_sub.poll_latest_snapshot();
         assert!(
             snap.is_internally_consistent(),
@@ -178,12 +183,29 @@ fn test_telemetry_aggregator_high_throughput_concurrency_stress() {
         );
         last_seq = snap.room_sequence;
         total_polls += 1;
-        if total_polls > 2_000_000 {
-            break;
+        if total_polls.is_multiple_of(1024) {
+            thread::yield_now();
         }
     }
 
     publisher.join().expect("publisher thread should join cleanly");
+
+    // Final deterministic read after publisher completion guarantees we observe
+    // the terminal published snapshot without racing on 2-vCPU CI runners.
+    let final_snap = ex_sub.poll_latest_snapshot();
+    assert!(
+        final_snap.is_internally_consistent(),
+        "Final snapshot at seq {} was not internally consistent",
+        final_snap.room_sequence
+    );
+    assert!(
+        final_snap.room_sequence >= last_seq,
+        "Final snapshot sequence regression: last {} vs final {}",
+        last_seq,
+        final_snap.room_sequence
+    );
+    last_seq = final_snap.room_sequence;
+
     assert!(total_polls > 0);
     assert_eq!(last_seq, 100_000 * 1_000);
 }
