@@ -307,6 +307,18 @@ pub fn discover_drm_render_nodes() -> Vec<PathBuf> {
     discover_drm_render_nodes_in(Path::new("/dev/dri"))
 }
 
+/// Returns the ordered list of candidate DRM render nodes to attempt for VA-API decoding.
+///
+/// When `explicit_device` is `Some`, only that user-specified render node is returned.
+/// When `None`, returns all discovered `/dev/dri/renderD*` nodes sorted numerically so
+/// hybrid-GPU systems can iterate remaining nodes if `renderD128` rejects a profile or context.
+pub fn candidate_drm_render_nodes(explicit_device: Option<&Path>) -> Vec<PathBuf> {
+    match explicit_device {
+        Some(path) => vec![path.to_path_buf()],
+        None => discover_drm_render_nodes(),
+    }
+}
+
 /// Returns `true` if the linked FFmpeg build includes `hw_type` in its hardware device table.
 fn ffmpeg_has_hwdevice_type(target: ffmpeg::ffi::AVHWDeviceType) -> bool {
     let mut cur = ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE;
@@ -631,7 +643,11 @@ impl HwDeviceContext {
         Err(last)
     }
 
-    fn open_path(path: &Path) -> Result<Self, HwFallbackReason> {
+    /// Opens a VA-API device on the specific DRM render node `path`.
+    ///
+    /// # Errors
+    /// [`HwFallbackReason::DeviceOpenFailed`] if the render node could not be opened.
+    pub fn open_path(path: &Path) -> Result<Self, HwFallbackReason> {
         let fail = |code: i32| HwFallbackReason::DeviceOpenFailed {
             device: path.to_path_buf(),
             code,

@@ -62,6 +62,8 @@ pub struct ClipExportResult {
     pub video_packets: u64,
     /// Number of audio packets stream-copied into the output container.
     pub audio_packets: u64,
+    /// Number of subtitle packets stream-copied into the output container.
+    pub subtitle_packets: u64,
     /// Final output file size in bytes.
     pub bytes_written: u64,
 }
@@ -158,10 +160,26 @@ fn run_remux(
     let mut octx = format::output(output_path)
         .map_err(|e| ClipExportError::Ffmpeg(format!("failed to open output: {e}")))?;
 
+    let is_mp4_family = {
+        let ext_mp4 = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "mp4" | "m4v" | "m4a" | "mov"
+                )
+            })
+            .unwrap_or(false);
+        let fmt_name = octx.format().name().to_ascii_lowercase();
+        ext_mp4 || fmt_name.contains("mp4") || fmt_name.contains("mov")
+    };
+
     let nb_streams = ictx.nb_streams() as usize;
     let mut stream_mapping: Vec<Option<usize>> = vec![None; nb_streams];
     let mut ist_time_bases: Vec<Rational> = vec![Rational(1, 1_000); nb_streams];
     let mut ist_media_types: Vec<media::Type> = vec![media::Type::Unknown; nb_streams];
+    let mut ost_is_continuous: Vec<bool> = Vec::new();
 
     let mut has_video = false;
     let mut mapped_count = 0usize;
@@ -175,8 +193,23 @@ fn run_remux(
             .disposition()
             .contains(format::stream::Disposition::ATTACHED_PIC);
 
-        if is_attached_pic || (medium != media::Type::Video && medium != media::Type::Audio) {
+        if is_attached_pic {
             continue;
+        }
+        match medium {
+            media::Type::Video | media::Type::Audio => {}
+            media::Type::Subtitle => {
+                // MP4/MOV muxers only accept compatible subtitle codecs (`mov_text`, `dvd_subtitle`, `eia_608`).
+                if is_mp4_family
+                    && !matches!(
+                        params.id(),
+                        codec::Id::MOV_TEXT | codec::Id::DVD_SUBTITLE | codec::Id::EIA_608
+                    )
+                {
+                    continue;
+                }
+            }
+            _ => continue,
         }
 
         let tb = ist.time_base();
@@ -213,6 +246,7 @@ fn run_remux(
         if medium == media::Type::Video {
             has_video = true;
         }
+        ost_is_continuous.push(medium != media::Type::Subtitle);
         stream_mapping[ist_idx] = Some(mapped_count);
         mapped_count += 1;
     }
@@ -224,12 +258,27 @@ fn run_remux(
     let start_time_us = if min_start_us != i64::MAX {
         min_start_us
     } else {
-        0
+        // Fallback to container-level `AVFormatContext::start_time` when per-stream `start_time`
+        // is `AV_NOPTS_VALUE` (common in MKV/MPEG-TS containers).
+        // SAFETY: `ictx.as_ptr()` points to a valid open `AVFormatContext`.
+        let ctx_start = unsafe { (*ictx.as_ptr()).start_time };
+        if ctx_start != ffmpeg::ffi::AV_NOPTS_VALUE && ctx_start > 0 {
+            ctx_start
+        } else {
+            0
+        }
     };
 
     octx.set_metadata(ictx.metadata().to_owned());
-    octx.write_header()
-        .map_err(|e| ClipExportError::Ffmpeg(format!("failed to write output header: {e}")))?;
+    if is_mp4_family {
+        let mut opts = ffmpeg::Dictionary::new();
+        opts.set("movflags", "+faststart");
+        octx.write_header_with(opts)
+            .map_err(|e| ClipExportError::Ffmpeg(format!("failed to write output header: {e}")))?;
+    } else {
+        octx.write_header()
+            .map_err(|e| ClipExportError::Ffmpeg(format!("failed to write output header: {e}")))?;
+    }
 
     let ost_time_bases: Vec<Rational> = octx.streams().map(|s| s.time_base()).collect();
 
@@ -246,6 +295,7 @@ fn run_remux(
     let mut max_written_us: i64 = 0;
     let mut video_packets = 0u64;
     let mut audio_packets = 0u64;
+    let mut subtitle_packets = 0u64;
 
     for (stream, mut packet) in ictx.packets() {
         let ist_idx = stream.index();
@@ -297,7 +347,13 @@ fn run_remux(
 
         if pkt_pts_us > window_end_us {
             stream_finished[ost_idx] = true;
-            if stream_finished.iter().all(|&done| done) {
+            // Only require continuous (video/audio) streams to reach `window_end_us` so sparse
+            // subtitle tracks never force scanning to EOF of long containers.
+            let all_continuous_done = stream_finished
+                .iter()
+                .zip(ost_is_continuous.iter())
+                .all(|(&done, &cont)| !cont || done);
+            if all_continuous_done {
                 break;
             }
             continue;
@@ -347,11 +403,12 @@ fn run_remux(
         match medium {
             media::Type::Video => video_packets += 1,
             media::Type::Audio => audio_packets += 1,
+            media::Type::Subtitle => subtitle_packets += 1,
             _ => {}
         }
     }
 
-    if video_packets == 0 && audio_packets == 0 {
+    if video_packets == 0 && audio_packets == 0 && subtitle_packets == 0 {
         return Err(ClipExportError::NoPacketsInRange { start_ms, end_ms });
     }
 
@@ -376,6 +433,7 @@ fn run_remux(
         actual_duration_ms,
         video_packets,
         audio_packets,
+        subtitle_packets,
         bytes_written,
     })
 }

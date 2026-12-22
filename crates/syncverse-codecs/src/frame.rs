@@ -344,7 +344,10 @@ pub enum PlanarPixelFormat {
 /// Planar or bi-planar YUV/NV12/P010 video frame with colorimetry metadata for direct GPU shaders.
 ///
 /// All planes are 64-byte cache-aligned with 16-byte aligned row strides and +16B SIMD tail padding.
-#[derive(Debug, Clone)]
+/// When acquired from a [`PlanarFramePool`], dropping this frame automatically returns its
+/// 64-byte aligned plane buffers to the pool so planar GPU playback runs with zero per-frame
+/// plane allocations.
+#[derive(Debug)]
 pub struct VideoFramePlanar {
     /// Presentation timestamp in milliseconds.
     pub pts_ms: u64,
@@ -370,18 +373,51 @@ pub struct VideoFramePlanar {
     pub uv_plane: AlignedBuffer,
     /// Optional 64-byte aligned chroma V plane buffer (`Some` for `Yuv420p8`, `None` for bi-planar).
     pub v_plane: Option<AlignedBuffer>,
+    /// Optional pool handle for automatic buffer recycling on `Drop`.
+    pool: Option<Arc<PlanarFramePoolInner>>,
+}
+
+impl Clone for VideoFramePlanar {
+    fn clone(&self) -> Self {
+        Self {
+            pts_ms: self.pts_ms,
+            generation: self.generation,
+            width: self.width,
+            height: self.height,
+            format: self.format,
+            colorimetry: self.colorimetry,
+            stride_y: self.stride_y,
+            stride_uv: self.stride_uv,
+            stride_v: self.stride_v,
+            y_plane: self.y_plane.clone(),
+            uv_plane: self.uv_plane.clone(),
+            v_plane: self.v_plane.clone(),
+            // Cloned frames own independent allocations outside the pool.
+            pool: None,
+        }
+    }
+}
+
+impl Drop for VideoFramePlanar {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let y = std::mem::replace(&mut self.y_plane, AlignedBuffer::empty());
+            let uv = std::mem::replace(&mut self.uv_plane, AlignedBuffer::empty());
+            let v = self.v_plane.take();
+            pool.return_planes(y, uv, v);
+        }
+    }
 }
 
 impl VideoFramePlanar {
-    /// Allocates a new `VideoFramePlanar` for the given dimensions, format, and colorimetry.
-    pub fn new(
+    /// Computes `(stride_y, stride_uv, stride_v, y_size, uv_size, v_size)` for the given
+    /// dimensions and planar format, including +16B SIMD tail padding on each active plane.
+    #[inline]
+    fn geometry(
         width: u32,
         height: u32,
-        pts_ms: u64,
-        generation: u64,
         format: PlanarPixelFormat,
-        colorimetry: VideoColorimetry,
-    ) -> Self {
+    ) -> (usize, usize, usize, usize, usize, usize) {
         let w = width as usize;
         let h = height as usize;
         let chroma_w = w.div_ceil(2);
@@ -392,61 +428,355 @@ impl VideoFramePlanar {
                 let stride_y = (w + 15) & !15;
                 let stride_u = (chroma_w + 15) & !15;
                 let stride_v = stride_u;
-                Self {
-                    pts_ms,
-                    generation,
-                    width,
-                    height,
-                    format,
-                    colorimetry,
+                (
                     stride_y,
-                    stride_uv: stride_u,
+                    stride_u,
                     stride_v,
-                    y_plane: AlignedBuffer::new(stride_y * h + 16),
-                    uv_plane: AlignedBuffer::new(stride_u * chroma_h + 16),
-                    v_plane: Some(AlignedBuffer::new(stride_v * chroma_h + 16)),
-                }
+                    stride_y * h + 16,
+                    stride_u * chroma_h + 16,
+                    stride_v * chroma_h + 16,
+                )
             }
             PlanarPixelFormat::Nv12 => {
                 let stride_y = (w + 15) & !15;
                 let uv_row_bytes = chroma_w * 2;
                 let stride_uv = (uv_row_bytes + 15) & !15;
-                Self {
-                    pts_ms,
-                    generation,
-                    width,
-                    height,
-                    format,
-                    colorimetry,
+                (
                     stride_y,
                     stride_uv,
-                    stride_v: 0,
-                    y_plane: AlignedBuffer::new(stride_y * h + 16),
-                    uv_plane: AlignedBuffer::new(stride_uv * chroma_h + 16),
-                    v_plane: None,
-                }
+                    0,
+                    stride_y * h + 16,
+                    stride_uv * chroma_h + 16,
+                    0,
+                )
             }
             PlanarPixelFormat::P010Le => {
                 let y_row_bytes = w * 2;
                 let stride_y = (y_row_bytes + 15) & !15;
                 let uv_row_bytes = chroma_w * 4; // 2 bytes U + 2 bytes V per chroma sample
                 let stride_uv = (uv_row_bytes + 15) & !15;
-                Self {
-                    pts_ms,
-                    generation,
-                    width,
-                    height,
-                    format,
-                    colorimetry,
+                (
                     stride_y,
                     stride_uv,
-                    stride_v: 0,
-                    y_plane: AlignedBuffer::new(stride_y * h + 16),
-                    uv_plane: AlignedBuffer::new(stride_uv * chroma_h + 16),
-                    v_plane: None,
+                    0,
+                    stride_y * h + 16,
+                    stride_uv * chroma_h + 16,
+                    0,
+                )
+            }
+        }
+    }
+
+    /// Allocates a new `VideoFramePlanar` for the given dimensions, format, and colorimetry.
+    pub fn new(
+        width: u32,
+        height: u32,
+        pts_ms: u64,
+        generation: u64,
+        format: PlanarPixelFormat,
+        colorimetry: VideoColorimetry,
+    ) -> Self {
+        let (stride_y, stride_uv, stride_v, y_size, uv_size, v_size) =
+            Self::geometry(width, height, format);
+        Self {
+            pts_ms,
+            generation,
+            width,
+            height,
+            format,
+            colorimetry,
+            stride_y,
+            stride_uv,
+            stride_v,
+            y_plane: AlignedBuffer::new(y_size),
+            uv_plane: AlignedBuffer::new(uv_size),
+            v_plane: (v_size > 0).then(|| AlignedBuffer::new(v_size)),
+            pool: None,
+        }
+    }
+
+    /// Returns `true` if this frame is attached to a [`PlanarFramePool`] and will auto-recycle on drop.
+    #[inline]
+    pub fn is_pooled(&self) -> bool {
+        self.pool.is_some()
+    }
+}
+
+/// Default maximum number of pooled planar frame slots retained by [`PlanarFramePool`].
+const DEFAULT_PLANAR_POOL_CAPACITY: usize = 48;
+
+#[derive(Debug)]
+struct PlanarPoolState {
+    y_buffers: Vec<AlignedBuffer>,
+    uv_buffers: Vec<AlignedBuffer>,
+    v_buffers: Vec<AlignedBuffer>,
+    last_y_size: usize,
+    last_uv_size: usize,
+    last_v_size: usize,
+}
+
+#[derive(Debug)]
+struct PlanarFramePoolInner {
+    state: Mutex<PlanarPoolState>,
+    max_frames: usize,
+}
+
+impl PlanarFramePoolInner {
+    /// Returns a single plane buffer to `bucket` respecting `max_frames` and `OVERSIZED_TRIM_RATIO`.
+    /// Returns any evicted buffer to be dropped outside the pool lock.
+    fn return_one(
+        bucket: &mut Vec<AlignedBuffer>,
+        last_requested: usize,
+        max_frames: usize,
+        buf: AlignedBuffer,
+    ) -> Option<AlignedBuffer> {
+        let cap = buf.capacity();
+        if cap == 0 || max_frames == 0 {
+            return Some(buf);
+        }
+        let max_retain = last_requested.saturating_mul(OVERSIZED_TRIM_RATIO);
+        if max_retain > 0 && cap > max_retain {
+            Some(buf)
+        } else if bucket.len() < max_frames {
+            bucket.push(buf);
+            None
+        } else if let Some((min_idx, _)) = bucket
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, b)| b.capacity())
+            .filter(|(_, b)| b.capacity() < cap)
+        {
+            Some(std::mem::replace(&mut bucket[min_idx], buf))
+        } else {
+            Some(buf)
+        }
+    }
+
+    fn return_planes(
+        &self,
+        y: AlignedBuffer,
+        uv: AlignedBuffer,
+        v: Option<AlignedBuffer>,
+    ) {
+        if self.max_frames == 0 {
+            return;
+        }
+        let (ev_y, ev_uv, ev_v) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let last_y = guard.last_y_size;
+            let last_uv = guard.last_uv_size;
+            let last_v = guard.last_v_size;
+            let ev_y = Self::return_one(&mut guard.y_buffers, last_y, self.max_frames, y);
+            let ev_uv = Self::return_one(&mut guard.uv_buffers, last_uv, self.max_frames, uv);
+            let ev_v = v.and_then(|vb| {
+                Self::return_one(&mut guard.v_buffers, last_v, self.max_frames, vb)
+            });
+            (ev_y, ev_uv, ev_v)
+        };
+        drop(ev_y);
+        drop(ev_uv);
+        drop(ev_v);
+    }
+}
+
+/// Thread-safe bounded pool of 64-byte aligned planar video frame buffers (`Yuv420p8`, `Nv12`, `P010Le`).
+///
+/// Reuses `AlignedBuffer` heap allocations for Y, UV, and optional V planes across video playback
+/// so planar GPU decoders avoid per-frame `mmap`/`munmap` kernel page faults. Frames returned by
+/// [`Self::acquire`] automatically recycle their plane buffers on `Drop`. Cloning a
+/// `PlanarFramePool` shares the same underlying pool via `Arc`.
+#[derive(Debug, Clone)]
+pub struct PlanarFramePool {
+    inner: Arc<PlanarFramePoolInner>,
+}
+
+impl Default for PlanarFramePool {
+    fn default() -> Self {
+        Self::new(DEFAULT_PLANAR_POOL_CAPACITY)
+    }
+}
+
+impl PlanarFramePool {
+    /// Creates a new `PlanarFramePool` retaining up to `max_frames` recycled frame plane sets.
+    pub fn new(max_frames: usize) -> Self {
+        let initial_cap = max_frames.min(DEFAULT_PLANAR_POOL_CAPACITY);
+        Self {
+            inner: Arc::new(PlanarFramePoolInner {
+                state: Mutex::new(PlanarPoolState {
+                    y_buffers: Vec::with_capacity(initial_cap),
+                    uv_buffers: Vec::with_capacity(initial_cap),
+                    v_buffers: Vec::with_capacity(initial_cap),
+                    last_y_size: 0,
+                    last_uv_size: 0,
+                    last_v_size: 0,
+                }),
+                max_frames,
+            }),
+        }
+    }
+
+    /// Trims buffers strictly exceeding `max_reuse_cap` from `bucket` into `trimmed` and
+    /// best-fit pops a buffer with capacity `>= req_size`.
+    fn take_plane(
+        bucket: &mut Vec<AlignedBuffer>,
+        req_size: usize,
+        trimmed: &mut Vec<AlignedBuffer>,
+    ) -> Option<AlignedBuffer> {
+        let max_reuse_cap = req_size.saturating_mul(OVERSIZED_TRIM_RATIO);
+        let mut i = 0;
+        while i < bucket.len() {
+            if bucket[i].capacity() > max_reuse_cap {
+                trimmed.push(bucket.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let (idx, _) = bucket
+            .iter()
+            .enumerate()
+            .filter(|(_, buf)| buf.capacity() >= req_size)
+            .min_by_key(|(_, buf)| buf.capacity())?;
+        let mut buf = bucket.swap_remove(idx);
+        buf.set_len_within_capacity(req_size);
+        Some(buf)
+    }
+
+    /// Acquires a [`VideoFramePlanar`] backed by pooled 64-byte aligned plane buffers when
+    /// available, or allocates fresh plane buffers otherwise.
+    ///
+    /// The returned frame holds a reference to this pool and automatically returns its plane
+    /// buffers upon `Drop`. Stale oversized buffers (`> 4x` requested plane size) are trimmed
+    /// outside the mutex on resolution downgrades.
+    pub fn acquire(
+        &self,
+        width: u32,
+        height: u32,
+        pts_ms: u64,
+        generation: u64,
+        format: PlanarPixelFormat,
+        colorimetry: VideoColorimetry,
+    ) -> VideoFramePlanar {
+        if width == 0 || height == 0 {
+            return VideoFramePlanar::new(width, height, pts_ms, generation, format, colorimetry);
+        }
+
+        let (stride_y, stride_uv, stride_v, y_size, uv_size, v_size) =
+            VideoFramePlanar::geometry(width, height, format);
+        let mut trimmed: Vec<AlignedBuffer> = Vec::new();
+
+        let (reused_y, reused_uv, reused_v) = {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.last_y_size = y_size;
+            guard.last_uv_size = uv_size;
+            if v_size > 0 {
+                guard.last_v_size = v_size;
+            }
+
+            let y = Self::take_plane(&mut guard.y_buffers, y_size, &mut trimmed);
+            let uv = Self::take_plane(&mut guard.uv_buffers, uv_size, &mut trimmed);
+            let v = if v_size > 0 {
+                Self::take_plane(&mut guard.v_buffers, v_size, &mut trimmed)
+            } else {
+                None
+            };
+            (y, uv, v)
+        };
+        drop(trimmed);
+
+        let y_plane = reused_y.unwrap_or_else(|| AlignedBuffer::new(y_size));
+        let uv_plane = reused_uv.unwrap_or_else(|| AlignedBuffer::new(uv_size));
+        let v_plane = if v_size > 0 {
+            Some(reused_v.unwrap_or_else(|| AlignedBuffer::new(v_size)))
+        } else {
+            None
+        };
+
+        VideoFramePlanar {
+            pts_ms,
+            generation,
+            width,
+            height,
+            format,
+            colorimetry,
+            stride_y,
+            stride_uv,
+            stride_v,
+            y_plane,
+            uv_plane,
+            v_plane,
+            pool: Some(Arc::clone(&self.inner)),
+        }
+    }
+
+    /// Explicitly returns a [`VideoFramePlanar`]'s underlying plane buffers to the pool for reuse.
+    ///
+    /// Frames acquired from [`Self::acquire`] also auto-recycle on `Drop`; calling `recycle`
+    /// detaches the drop hook so the buffers are returned exactly once.
+    pub fn recycle(&self, mut frame: VideoFramePlanar) {
+        frame.pool = None;
+        let y = std::mem::replace(&mut frame.y_plane, AlignedBuffer::empty());
+        let uv = std::mem::replace(&mut frame.uv_plane, AlignedBuffer::empty());
+        let v = frame.v_plane.take();
+        self.inner.return_planes(y, uv, v);
+    }
+
+    /// Evicts any pooled plane buffers whose capacity strictly exceeds `max_capacity` bytes,
+    /// freeing memory outside the pool mutex. Returns the total number of evicted plane buffers.
+    pub fn trim_oversized(&self, max_capacity: usize) -> usize {
+        let mut evicted = Vec::new();
+        {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = &mut *guard;
+            for bucket in [
+                &mut state.y_buffers,
+                &mut state.uv_buffers,
+                &mut state.v_buffers,
+            ] {
+                let mut i = 0;
+                while i < bucket.len() {
+                    if bucket[i].capacity() > max_capacity {
+                        evicted.push(bucket.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         }
+        let count = evicted.len();
+        drop(evicted);
+        count
+    }
+
+    /// Returns the number of pooled luma (Y) plane buffers currently available in the pool.
+    pub fn len(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .y_buffers
+            .len()
+    }
+
+    /// Returns `true` if the pool currently holds zero recycled luma buffers.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the maximum number of planar frame buffer sets this pool can retain.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.max_frames
     }
 }
 
@@ -1045,6 +1375,160 @@ mod tests {
         assert_eq!(nv12.stride_y, 864);
         assert_eq!(nv12.stride_uv, 864);
         assert!(nv12.v_plane.is_none());
+    }
+
+    #[test]
+    fn test_planar_frame_pool_auto_drop_recycling_and_reuse() {
+        let pool = PlanarFramePool::new(4);
+        assert_eq!(pool.capacity(), 4);
+        assert!(pool.is_empty());
+
+        let (y_ptr, u_ptr, v_ptr) = {
+            let f = pool.acquire(
+                1920,
+                1080,
+                100,
+                1,
+                PlanarPixelFormat::Yuv420p8,
+                VideoColorimetry::default(),
+            );
+            assert!(f.is_pooled());
+            assert!(f.y_plane.is_64_aligned());
+            assert!(f.uv_plane.is_64_aligned());
+            let v = f.v_plane.as_ref().expect("yuv420p8 has v_plane");
+            assert!(v.is_64_aligned());
+            (
+                f.y_plane.as_ptr() as usize,
+                f.uv_plane.as_ptr() as usize,
+                v.as_ptr() as usize,
+            )
+        };
+        assert_eq!(pool.len(), 1);
+
+        // 100 consecutive frames must achieve 100% plane buffer reuse on Drop with zero allocations.
+        for i in 0..100u64 {
+            let f = pool.acquire(
+                1920,
+                1080,
+                200 + i * 16,
+                1,
+                PlanarPixelFormat::Yuv420p8,
+                VideoColorimetry::default(),
+            );
+            assert_eq!(f.y_plane.as_ptr() as usize, y_ptr);
+            assert_eq!(f.uv_plane.as_ptr() as usize, u_ptr);
+            assert_eq!(f.v_plane.as_ref().unwrap().as_ptr() as usize, v_ptr);
+            assert!(pool.is_empty());
+        }
+        assert_eq!(pool.len(), 1);
+
+        // Cloned planar frames detach from pool and do not inflate pool len on Drop.
+        let orig = pool.acquire(
+            1920,
+            1080,
+            500,
+            2,
+            PlanarPixelFormat::Yuv420p8,
+            VideoColorimetry::default(),
+        );
+        let cloned = orig.clone();
+        assert!(!cloned.is_pooled());
+        drop(cloned);
+        assert!(pool.is_empty());
+        drop(orig);
+        assert_eq!(pool.len(), 1);
+
+        // Bi-planar NV12 also achieves 100% reuse on Drop.
+        let nv12_pool = PlanarFramePool::new(2);
+        let (ny, nuv) = {
+            let f = nv12_pool.acquire(
+                1280,
+                720,
+                0,
+                1,
+                PlanarPixelFormat::Nv12,
+                VideoColorimetry::default(),
+            );
+            assert!(f.v_plane.is_none());
+            (f.y_plane.as_ptr() as usize, f.uv_plane.as_ptr() as usize)
+        };
+        assert_eq!(nv12_pool.len(), 1);
+        for i in 0..20u64 {
+            let f = nv12_pool.acquire(
+                1280,
+                720,
+                i * 16,
+                1,
+                PlanarPixelFormat::Nv12,
+                VideoColorimetry::default(),
+            );
+            assert_eq!(f.y_plane.as_ptr() as usize, ny);
+            assert_eq!(f.uv_plane.as_ptr() as usize, nuv);
+        }
+        assert_eq!(nv12_pool.len(), 1);
+    }
+
+    #[test]
+    fn test_planar_frame_pool_trims_oversized_on_resolution_downgrade() {
+        let pool = PlanarFramePool::new(4);
+
+        let a = pool.acquire(
+            3840,
+            2160,
+            0,
+            1,
+            PlanarPixelFormat::P010Le,
+            VideoColorimetry::default(),
+        );
+        let b = pool.acquire(
+            3840,
+            2160,
+            16,
+            1,
+            PlanarPixelFormat::P010Le,
+            VideoColorimetry::default(),
+        );
+        let cap_4k_y = a.y_plane.capacity();
+        drop(a);
+        drop(b);
+        assert_eq!(pool.len(), 2);
+
+        // Downgrade to 480p 8-bit (> 4x smaller): stale 4K P010 buffers must be trimmed.
+        let small = pool.acquire(
+            640,
+            480,
+            32,
+            2,
+            PlanarPixelFormat::Yuv420p8,
+            VideoColorimetry::default(),
+        );
+        assert!(
+            small.y_plane.capacity() * 4 < cap_4k_y,
+            "downgraded 480p Y plane capacity {} must be freshly sized, not 4K P010 {}",
+            small.y_plane.capacity(),
+            cap_4k_y
+        );
+        assert_eq!(pool.len(), 0, "stale 4K planar buffers must be trimmed");
+        let small_y_ptr = small.y_plane.as_ptr() as usize;
+        drop(small);
+        assert_eq!(pool.len(), 1);
+
+        // Subsequent 480p acquire reuses the live pooled buffer.
+        let small2 = pool.acquire(
+            640,
+            480,
+            48,
+            2,
+            PlanarPixelFormat::Yuv420p8,
+            VideoColorimetry::default(),
+        );
+        assert_eq!(small2.y_plane.as_ptr() as usize, small_y_ptr);
+        pool.recycle(small2);
+        assert_eq!(pool.len(), 1);
+
+        // Explicit trim_oversized evicts all 3 planes exceeding threshold.
+        assert_eq!(pool.trim_oversized(1024), 3);
+        assert!(pool.is_empty());
     }
 
     #[test]

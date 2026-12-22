@@ -42,8 +42,23 @@ pub struct SubtitleBitmap {
     pub rgba: Arc<[u8]>,
 }
 
+/// A contiguous run of subtitle text sharing uniform inline formatting attributes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct SubtitleTextSpan {
+    /// Display text payload for this styled run.
+    pub text: String,
+    /// Whether bold emphasis is active (`{\b1}` or `<b>`).
+    pub bold: bool,
+    /// Whether italic emphasis is active (`{\i1}` or `<i>`).
+    pub italic: bool,
+    /// Whether underline decoration is active (`{\u1}` or `<u>`).
+    pub underline: bool,
+    /// Optional foreground RGBA color (`[r, g, b, a]`), where `a = 255` is fully opaque.
+    pub color_rgba: Option<[u8; 4]>,
+}
+
 /// A timed subtitle cue with presentation start/end bounds and text or bitmap content.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SubtitleCue {
     /// Media presentation timestamp at which this cue becomes active.
     pub start: MediaTime,
@@ -53,6 +68,10 @@ pub struct SubtitleCue {
     pub text: String,
     /// Optional rasterized RGBA bitmap payload for image-based subtitles (PGS, VobSub, DVB).
     pub bitmap: Option<SubtitleBitmap>,
+    /// Ordered inline styled text runs (bold, italic, underline, RGBA color), empty if unstyled.
+    pub style_spans: Vec<SubtitleTextSpan>,
+    /// Optional ASS numpad screen alignment (`1..=9` for `\an1`..`\an9`).
+    pub alignment: Option<u8>,
 }
 
 impl SubtitleCue {
@@ -63,6 +82,26 @@ impl SubtitleCue {
             end,
             text: text.into(),
             bitmap: None,
+            style_spans: Vec::new(),
+            alignment: None,
+        }
+    }
+
+    /// Constructs a new styled text subtitle cue with inline spans and optional `\an1..9` alignment.
+    pub fn new_styled(
+        start: MediaTime,
+        end: MediaTime,
+        text: impl Into<String>,
+        style_spans: Vec<SubtitleTextSpan>,
+        alignment: Option<u8>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            text: text.into(),
+            bitmap: None,
+            style_spans,
+            alignment,
         }
     }
 
@@ -73,7 +112,21 @@ impl SubtitleCue {
             end,
             text: String::new(),
             bitmap: Some(bitmap),
+            style_spans: Vec::new(),
+            alignment: None,
         }
+    }
+
+    /// Builder method attaching inline [`SubtitleTextSpan`]s to this cue.
+    pub fn with_style_spans(mut self, style_spans: Vec<SubtitleTextSpan>) -> Self {
+        self.style_spans = style_spans;
+        self
+    }
+
+    /// Builder method attaching an optional ASS numpad alignment (`1..=9`) to this cue.
+    pub fn with_alignment(mut self, alignment: Option<u8>) -> Self {
+        self.alignment = alignment;
+        self
     }
 
     /// Returns `true` if the cue is active at the given media presentation time.

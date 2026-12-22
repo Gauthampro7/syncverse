@@ -31,6 +31,9 @@ const MAX_CONSECUTIVE_EMPTY_PACKETS: usize = 1024;
 /// Maximum embedded cover-art payload size (`AVStream::attached_pic`) retained in memory (16 MiB).
 const MAX_ATTACHED_PIC_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum cumulative embedded font attachment bytes retained per container (16 MiB).
+const MAX_TOTAL_FONT_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Parses a ReplayGain dB tag value such as `"-6.42 dB"` or `"+1.5"`.
 fn parse_rg_db(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
@@ -279,6 +282,7 @@ impl UniversalDemuxer {
     ) -> Result<ContainerInfo, DemuxError> {
         let mut tracks = Vec::new();
         let mut font_attachments = Vec::new();
+        let mut total_font_bytes: usize = 0;
         let mut time_bases = Vec::new();
         let mut frame_rates = Vec::new();
         let mut last_stream_pts_us = Vec::new();
@@ -364,13 +368,26 @@ impl UniversalDemuxer {
                         .unwrap_or_default();
                     let codec_name = params.id().name();
                     // SAFETY: `params.as_ptr()` points to a valid `AVCodecParameters` owned by
-                    // `ictx` for the duration of this loop; reading `extradata_size` is side-effect free.
-                    let size_bytes = unsafe {
+                    // `ictx` for the duration of this loop; `extradata` is checked non-null and
+                    // bounded by `extradata_size` and `MAX_TOTAL_FONT_ATTACHMENT_BYTES`.
+                    let (size_bytes, font_data) = unsafe {
                         let raw = params.as_ptr();
                         if !raw.is_null() && (*raw).extradata_size > 0 {
-                            (*raw).extradata_size as usize
+                            let sz = (*raw).extradata_size as usize;
+                            let bytes = if is_font_attachment(&filename, &mime_type, codec_name)
+                                && !(*raw).extradata.is_null()
+                                && total_font_bytes.saturating_add(sz)
+                                    <= MAX_TOTAL_FONT_ATTACHMENT_BYTES
+                            {
+                                let slice = std::slice::from_raw_parts((*raw).extradata, sz);
+                                total_font_bytes = total_font_bytes.saturating_add(sz);
+                                Some(std::sync::Arc::<[u8]>::from(slice))
+                            } else {
+                                None
+                            };
+                            (sz, bytes)
                         } else {
-                            0
+                            (0, None)
                         }
                     };
                     if is_font_attachment(&filename, &mime_type, codec_name) {
@@ -378,6 +395,7 @@ impl UniversalDemuxer {
                             filename,
                             mime_type,
                             size_bytes,
+                            data: font_data,
                         });
                     }
                     discard_indices.push(s_idx);
