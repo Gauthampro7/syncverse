@@ -2,6 +2,8 @@
 //!
 //! Provides the core network packet definitions for the SyncPlay Network Transport (SPNT).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
 use syncverse_common::Crc32;
 
 use crate::crypto::RoomCryptoSession;
@@ -376,6 +378,12 @@ pub struct PeerStatusPayload {
     pub is_buffering: bool,
     /// Peer's last reported sync phase drift in milliseconds (positive = behind target, negative = ahead).
     pub drift_ms: i32,
+    /// Host-observed UDP socket address of this peer for live host migration (`None` when omitted).
+    pub observed_addr: Option<SocketAddr>,
+    /// Host-observed round-trip time of this peer in milliseconds (`0` when unknown/omitted).
+    pub rtt_ms: u16,
+    /// Classified NAT election tier (`0` = Open, `1` = EndpointIndependent, `2` = Unknown, `3` = Symmetric).
+    pub nat_tier: u8,
 }
 
 impl PeerStatusPayload {
@@ -424,7 +432,23 @@ impl PeerStatusPayload {
             media_hash,
             is_buffering: false,
             drift_ms: 0,
+            observed_addr: None,
+            rtt_ms: 0,
+            nat_tier: 0,
         }
+    }
+
+    /// Builder-style helper to attach host-observed peer endpoint metadata for live host migration.
+    pub fn with_migration_endpoint(
+        mut self,
+        observed_addr: Option<SocketAddr>,
+        rtt_ms: u16,
+        nat_tier: u8,
+    ) -> Self {
+        self.observed_addr = observed_addr;
+        self.rtt_ms = rtt_ms;
+        self.nat_tier = nat_tier;
+        self
     }
 
     /// Builder-style helper to set the peer's buffering state.
@@ -570,8 +594,19 @@ impl PacketPayload {
                 let filename_bytes = p.filename.as_bytes();
                 let username_len = username_bytes.len().min(u16::MAX as usize) as u16;
                 let filename_len = filename_bytes.len().min(u16::MAX as usize) as u16;
-                let include_telemetry = p.is_buffering || p.drift_ms != 0;
-                let extra = if include_telemetry { 5 } else { 0 };
+                let include_endpoint =
+                    p.observed_addr.is_some() || p.rtt_ms != 0 || p.nat_tier != 0;
+                let include_telemetry = p.is_buffering || p.drift_ms != 0 || include_endpoint;
+                let endpoint_extra = if include_endpoint {
+                    match p.observed_addr {
+                        Some(SocketAddr::V4(_)) => 10,
+                        Some(SocketAddr::V6(_)) => 22,
+                        None => 4,
+                    }
+                } else {
+                    0
+                };
+                let extra = if include_telemetry { 5 } else { 0 } + endpoint_extra;
 
                 let mut buf = Vec::with_capacity(
                     26 + username_len as usize + filename_len as usize + 32 + extra,
@@ -589,6 +624,25 @@ impl PacketPayload {
                 if include_telemetry {
                     buf.push(u8::from(p.is_buffering));
                     buf.extend_from_slice(&p.drift_ms.to_le_bytes());
+                }
+                if include_endpoint {
+                    match p.observed_addr {
+                        None => {
+                            buf.push(0);
+                        }
+                        Some(SocketAddr::V4(v4)) => {
+                            buf.push(4);
+                            buf.extend_from_slice(&v4.ip().octets());
+                            buf.extend_from_slice(&v4.port().to_le_bytes());
+                        }
+                        Some(SocketAddr::V6(v6)) => {
+                            buf.push(6);
+                            buf.extend_from_slice(&v6.ip().octets());
+                            buf.extend_from_slice(&v6.port().to_le_bytes());
+                        }
+                    }
+                    buf.extend_from_slice(&p.rtt_ms.to_le_bytes());
+                    buf.push(p.nat_tier);
                 }
                 buf
             }
@@ -1305,8 +1359,11 @@ impl PacketPayload {
                 let mut media_hash = [0u8; 32];
                 let mut is_buffering = false;
                 let mut drift_ms = 0i32;
+                let mut observed_addr = None;
+                let mut rtt_ms = 0u16;
+                let mut nat_tier = 0u8;
 
-                if payload_slice.len() == expected_with_telemetry {
+                if payload_slice.len() >= expected_with_telemetry {
                     media_hash.copy_from_slice(
                         &payload_slice[expected_without_hash..expected_with_hash],
                     );
@@ -1316,13 +1373,44 @@ impl PacketPayload {
                             .try_into()
                             .unwrap(),
                     );
+                    let tail = &payload_slice[expected_with_telemetry..];
+                    if !tail.is_empty() {
+                        match tail[0] {
+                            0 if tail.len() == 4 => {
+                                rtt_ms = u16::from_le_bytes([tail[1], tail[2]]);
+                                nat_tier = tail[3];
+                            }
+                            4 if tail.len() == 10 => {
+                                let ip = Ipv4Addr::new(tail[1], tail[2], tail[3], tail[4]);
+                                let port = u16::from_le_bytes([tail[5], tail[6]]);
+                                observed_addr = Some(SocketAddr::new(IpAddr::V4(ip), port));
+                                rtt_ms = u16::from_le_bytes([tail[7], tail[8]]);
+                                nat_tier = tail[9];
+                            }
+                            6 if tail.len() == 22 => {
+                                let octets: [u8; 16] = tail[1..17].try_into().unwrap();
+                                let ip = Ipv6Addr::from(octets);
+                                let port = u16::from_le_bytes([tail[17], tail[18]]);
+                                observed_addr = Some(SocketAddr::new(IpAddr::V6(ip), port));
+                                rtt_ms = u16::from_le_bytes([tail[19], tail[20]]);
+                                nat_tier = tail[21];
+                            }
+                            _ => {
+                                return Err(SyncError::MalformedPayload(format!(
+                                    "PeerStatus declared payload length mismatch: malformed trailing endpoint block ({} bytes, tag={})",
+                                    tail.len(),
+                                    tail[0]
+                                )));
+                            }
+                        }
+                    }
                 } else if payload_slice.len() == expected_with_hash {
                     media_hash.copy_from_slice(
                         &payload_slice[expected_without_hash..expected_with_hash],
                     );
                 } else if payload_slice.len() != expected_without_hash {
                     return Err(SyncError::MalformedPayload(format!(
-                        "PeerStatus declared payload length mismatch: expected total {}, {}, or {} bytes, got {}",
+                        "PeerStatus declared payload length mismatch: expected total {}, {}, or >= {} bytes, got {}",
                         expected_without_hash,
                         expected_with_hash,
                         expected_with_telemetry,
@@ -1351,6 +1439,9 @@ impl PacketPayload {
                     media_hash,
                     is_buffering,
                     drift_ms,
+                    observed_addr,
+                    rtt_ms,
+                    nat_tier,
                 })
             }
             PacketType::Reaction => {
@@ -1803,6 +1894,41 @@ mod tests {
         if let PacketPayload::PeerControl(ctrl) = clamped_high.payload {
             assert!((ctrl.rate_f64() - 8.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn test_peer_status_trailing_endpoint_roundtrip_and_legacy_compat() {
+        // Legacy payload (no telemetry, no endpoint): omitted on the wire
+        let legacy = PeerStatusPayload::new(7, true, true, 120_000, 1024, "Alice", "movie.mkv");
+        let legacy_bytes = WirePacket::from_peer_status(legacy.clone()).to_bytes();
+        // 26 fixed + 5 ("Alice") + 9 ("movie.mkv") + 32 (hash) = 72 payload bytes
+        assert_eq!(legacy_bytes.len(), HEADER_LEN + 72);
+        let decoded_legacy = WirePacket::from_bytes(&legacy_bytes).unwrap();
+        assert_eq!(decoded_legacy.payload, PacketPayload::PeerStatus(legacy));
+
+        // IPv4 trailing endpoint block
+        let v4_addr: SocketAddr = "203.0.113.42:51820".parse().unwrap();
+        let with_v4 = PeerStatusPayload::new(8, true, true, 120_000, 2048, "Bob", "movie.mkv")
+            .with_sync_telemetry(false, -12)
+            .with_migration_endpoint(Some(v4_addr), 45, 1);
+        let v4_bytes = WirePacket::from_peer_status(with_v4.clone()).to_bytes();
+        let decoded_v4 = WirePacket::from_bytes(&v4_bytes).unwrap();
+        assert_eq!(decoded_v4.payload, PacketPayload::PeerStatus(with_v4));
+
+        // IPv6 trailing endpoint block
+        let v6_addr: SocketAddr = "[2001:db8::1]:60000".parse().unwrap();
+        let with_v6 = PeerStatusPayload::new(9, true, false, 60_000, 512, "Cara", "clip.mp4")
+            .with_migration_endpoint(Some(v6_addr), 110, 0);
+        let v6_bytes = WirePacket::from_peer_status(with_v6.clone()).to_bytes();
+        let decoded_v6 = WirePacket::from_bytes(&v6_bytes).unwrap();
+        assert_eq!(decoded_v6.payload, PacketPayload::PeerStatus(with_v6));
+
+        // None address with non-zero rtt_ms / nat_tier
+        let no_addr = PeerStatusPayload::new(10, false, false, 0, 0, "Dan", "")
+            .with_migration_endpoint(None, 33, 3);
+        let no_addr_bytes = WirePacket::from_peer_status(no_addr.clone()).to_bytes();
+        let decoded_no_addr = WirePacket::from_bytes(&no_addr_bytes).unwrap();
+        assert_eq!(decoded_no_addr.payload, PacketPayload::PeerStatus(no_addr));
     }
 
     #[test]

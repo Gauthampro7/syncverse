@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 
 use crate::nat::NatMapping;
 use crate::transport::ClientSession;
+use crate::wire::PeerStatusPayload;
 
 /// Candidate peer eligible for host election during graceful host migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,19 @@ impl HostCandidate {
         }
     }
 
+    /// Constructs a [`HostCandidate`] from a relayed [`PeerStatusPayload`] carrying
+    /// host-observed endpoint metadata (`observed_addr`, `rtt_ms`, `nat_tier`).
+    pub fn from_peer_status(status: &PeerStatusPayload) -> Self {
+        Self {
+            client_id: status.client_id,
+            username: status.username.clone(),
+            addr: status.observed_addr,
+            rtt_ms: u64::from(status.rtt_ms),
+            nat_mapping: nat_mapping_from_tier(status.nat_tier),
+            has_media: status.has_media,
+        }
+    }
+
     /// Returns the deterministic election ranking key `(nat_tier, rtt_ms, client_id)`.
     #[inline]
     pub fn election_key(&self) -> (u8, u64, u32) {
@@ -88,6 +102,17 @@ pub fn nat_election_tier(mapping: NatMapping) -> u8 {
         NatMapping::EndpointIndependent => 1,
         NatMapping::Unknown => 2,
         NatMapping::Symmetric => 3,
+    }
+}
+
+/// Converts a wire-encoded NAT election tier back into a [`NatMapping`].
+#[inline]
+pub fn nat_mapping_from_tier(tier: u8) -> NatMapping {
+    match tier {
+        0 => NatMapping::Open,
+        1 => NatMapping::EndpointIndependent,
+        3 => NatMapping::Symmetric,
+        _ => NatMapping::Unknown,
     }
 }
 
