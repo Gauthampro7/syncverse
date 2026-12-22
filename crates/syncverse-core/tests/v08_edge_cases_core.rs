@@ -721,6 +721,10 @@ fn test_host_auto_pause_on_peer_buffering_and_barrier_auto_resume() {
         })
         .is_some()
     );
+    let play_deadline = Instant::now() + Duration::from_secs(3);
+    while !clock.is_playing() && Instant::now() < play_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(clock.is_playing(), "Host should be playing before peer joins");
 
     cmd_tx

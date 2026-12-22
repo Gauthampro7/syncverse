@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        0.8.0
+Version:        0.9.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
