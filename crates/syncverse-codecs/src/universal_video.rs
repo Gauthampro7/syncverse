@@ -19,14 +19,16 @@
 use crate::color::ColorStandard;
 use crate::error::CodecError;
 use crate::frame::{
-    PlanarPixelFormat, RgbaFramePool, VideoColorPrimaries, VideoColorRange, VideoColorSpace,
-    VideoColorimetry, VideoFramePlanar, VideoFrameRGBA, VideoFrameYUV420p, VideoTransferFunction,
+    PlanarFramePool, PlanarPixelFormat, RgbaFramePool, VideoColorPrimaries, VideoColorRange,
+    VideoColorSpace, VideoColorimetry, VideoFramePlanar, VideoFrameRGBA, VideoFrameYUV420p,
+    VideoTransferFunction,
 };
 use crate::hwaccel::{
     self, DecoderBackend, HwDeviceContext, HwFallbackReason, HwNegotiation, HwdecConfig,
     MAX_CONSECUTIVE_HW_ERRORS,
 };
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::software::scaling::{context::Context as ScalerContext, flag::Flags};
@@ -63,6 +65,8 @@ struct HwState {
     device: HwDeviceContext,
     /// Shared `get_format` negotiation outcome (address stored in `AVCodecContext::opaque`).
     negotiation: Arc<HwNegotiation>,
+    /// Remaining untried `/dev/dri/renderD*` nodes for hybrid-GPU multi-node VA-API fallback.
+    remaining_nodes: VecDeque<PathBuf>,
     /// Packets submitted before the first hardware frame, replayed on negotiation failure.
     probation: Vec<ffmpeg::Packet>,
     /// Whether packets are still being retained.
@@ -311,20 +315,15 @@ impl UniversalVideoDecoder {
         Ok(OpenedDecoder { decoder, time_base, start_time_us })
     }
 
-    /// Attempts to open a VA-API decoder for `source`; any failure is a typed fallback reason.
-    fn open_hardware(
+    /// Attempts to open a VA-API decoder on a single DRM render `node`.
+    fn open_hardware_on_node(
         source: &DecoderSource,
-        config: &HwdecConfig,
+        node: &Path,
+        codec: ffmpeg::Codec,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
+        remaining_nodes: VecDeque<PathBuf>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
-        let device = HwDeviceContext::open(config.device.as_deref())?;
-        let id = match source {
-            DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
-            DecoderSource::CodecId { id, .. } => *id,
-        };
-        let codec = Self::find_vaapi_decoder(id).ok_or_else(|| HwFallbackReason::CodecUnsupported {
-            codec: format!("{id:?}"),
-        })?;
+        let device = HwDeviceContext::open_path(node)?;
         let (mut ctx, tb, start) = Self::create_context(source)
             .map_err(|_| HwFallbackReason::ContextOpenFailed { code: 0 })?;
         // Hardware decoders manage their own surface pool and ignore frame threading.
@@ -357,16 +356,79 @@ impl UniversalVideoDecoder {
             })?;
         let (time_base, start_time_us) = stream_timing.unwrap_or((tb, start));
         Ok((
-            OpenedDecoder { decoder, time_base, start_time_us },
+            OpenedDecoder {
+                decoder,
+                time_base,
+                start_time_us,
+            },
             Box::new(HwState {
                 device,
                 negotiation,
+                remaining_nodes,
                 probation: Vec::new(),
                 probation_active: true,
                 consecutive_errors: 0,
                 frames: 0,
             }),
         ))
+    }
+
+    /// Attempts to open a VA-API decoder for `source`, iterating across all candidate
+    /// `/dev/dri/renderD*` nodes on hybrid-GPU systems when a node fails with
+    /// `DeviceOpenFailed`, `ContextOpenFailed`, or `ProfileUnsupported`.
+    fn open_hardware(
+        source: &DecoderSource,
+        config: &HwdecConfig,
+        stream_timing: Option<(ffmpeg::Rational, i64)>,
+    ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
+        let id = match source {
+            DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
+            DecoderSource::CodecId { id, .. } => *id,
+        };
+        let codec = Self::find_vaapi_decoder(id).ok_or_else(|| HwFallbackReason::CodecUnsupported {
+            codec: format!("{id:?}"),
+        })?;
+
+        let mut candidates = VecDeque::from(hwaccel::candidate_drm_render_nodes(
+            config.device.as_deref(),
+        ));
+        if candidates.is_empty() {
+            return Err(HwFallbackReason::DeviceOpenFailed {
+                device: PathBuf::from("auto"),
+                code: -19, // -ENODEV: no render node present
+            });
+        }
+
+        let mut last_err: Option<HwFallbackReason> = None;
+        while let Some(node) = candidates.pop_front() {
+            match Self::open_hardware_on_node(
+                source,
+                &node,
+                codec,
+                stream_timing,
+                candidates.clone(),
+            ) {
+                Ok(opened) => return Ok(opened),
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        HwFallbackReason::DeviceOpenFailed { .. }
+                            | HwFallbackReason::ContextOpenFailed { .. }
+                            | HwFallbackReason::ProfileUnsupported
+                            | HwFallbackReason::NoHwPixelFormat
+                    );
+                    last_err = Some(err);
+                    if !retryable {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| HwFallbackReason::DeviceOpenFailed {
+            device: PathBuf::from("auto"),
+            code: -19,
+        }))
     }
 
     /// Shared construction: tries hardware per `config`, otherwise software with a recorded reason.
@@ -541,6 +603,54 @@ impl UniversalVideoDecoder {
         format!("{} ({})", self.decoder.id().name(), self.backend.label())
     }
 
+    /// Attempts to switch VA-API decoding to the next remaining DRM render node before
+    /// falling back to CPU software decode (hybrid-GPU multi-node fallback).
+    fn try_next_vaapi_node(
+        &mut self,
+        mut remaining: VecDeque<PathBuf>,
+        replay: &[ffmpeg::Packet],
+    ) -> bool {
+        let id = match &self.source {
+            DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
+            DecoderSource::CodecId { id, .. } => *id,
+        };
+        let Some(codec) = Self::find_vaapi_decoder(id) else {
+            return false;
+        };
+        let timing = Some((self.stream_time_base, self.stream_start_time_us));
+        while let Some(node) = remaining.pop_front() {
+            if let Ok((mut opened, mut next_hw)) = Self::open_hardware_on_node(
+                &self.source,
+                &node,
+                codec,
+                timing,
+                remaining.clone(),
+            ) {
+                opened.decoder.set_packet_time_base(self.active_pts_time_base);
+                // Retain leading probation packets on the new node so if it also rejects the
+                // stream profile, subsequent nodes or software fallback still replay cleanly.
+                next_hw
+                    .probation
+                    .extend(replay.iter().take(MAX_PROBATION_PACKETS).cloned());
+                self.decoder = opened.decoder;
+                self.scaler = None;
+                self.last_scaler_format = None;
+                self.last_scaler_dst_format = None;
+                self.last_scaler_width = 0;
+                self.last_scaler_height = 0;
+                self.rgba_scaler = None;
+                self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                self.backend = DecoderBackend::Vaapi {
+                    device: next_hw.device.path().to_path_buf(),
+                };
+                self.hw = Some(next_hw);
+                self.fallback_reason = None;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Rebuilds a software decoder after a hardware failure and records `reason`.
     fn fall_back(&mut self, reason: HwFallbackReason) -> Result<(), CodecError> {
         let timing = Some((self.stream_time_base, self.stream_start_time_us));
@@ -631,14 +741,29 @@ impl UniversalVideoDecoder {
             }
         }
         if let Some(reason) = fallback {
-            let replay: Vec<ffmpeg::Packet> = std::mem::take(&mut hw.probation);
+            let mut replay: Vec<ffmpeg::Packet> = std::mem::take(&mut hw.probation);
+            let remaining = std::mem::take(&mut hw.remaining_nodes);
+            if !accepted || !in_probation {
+                replay.push(packet.clone());
+            }
+            let can_try_other_node = matches!(
+                reason,
+                HwFallbackReason::ProfileUnsupported
+                    | HwFallbackReason::NoHwPixelFormat
+                    | HwFallbackReason::ContextOpenFailed { .. }
+            );
+            if can_try_other_node
+                && !remaining.is_empty()
+                && self.try_next_vaapi_node(remaining, &replay)
+            {
+                self.pending_replay.extend(replay);
+                self.pump_replay();
+                return Ok(());
+            }
             if self.fall_back(reason).is_err() {
                 return result;
             }
             self.pending_replay.extend(replay);
-            if !accepted || !in_probation {
-                self.pending_replay.push_back(packet.clone());
-            }
             self.pump_replay();
             result = Ok(());
         }
@@ -1578,6 +1703,29 @@ impl UniversalVideoDecoder {
         pts_ms: u64,
         generation: u64,
     ) -> Result<VideoFramePlanar, CodecError> {
+        self.map_frame_to_planar_internal(src, pts_ms, generation, None)
+    }
+
+    /// Like [`Self::map_frame_to_planar`], but acquires backing plane buffers from `pool`
+    /// so planar GPU playback runs with zero per-frame plane allocations.
+    pub fn map_frame_to_planar_pooled(
+        &mut self,
+        src: &ffmpeg::util::frame::Video,
+        pts_ms: u64,
+        generation: u64,
+        pool: &PlanarFramePool,
+    ) -> Result<VideoFramePlanar, CodecError> {
+        self.map_frame_to_planar_internal(src, pts_ms, generation, Some(pool))
+    }
+
+    /// Shared implementation for pooled and unpooled planar frame mapping.
+    fn map_frame_to_planar_internal(
+        &mut self,
+        src: &ffmpeg::util::frame::Video,
+        pts_ms: u64,
+        generation: u64,
+        pool: Option<&PlanarFramePool>,
+    ) -> Result<VideoFramePlanar, CodecError> {
         let width = src.width();
         let height = src.height();
         let colorimetry = self.extract_colorimetry(src);
@@ -1666,14 +1814,24 @@ impl UniversalVideoDecoder {
             src
         };
 
-        let mut out = VideoFramePlanar::new(
-            width,
-            height,
-            pts_ms,
-            generation,
-            target_layout,
-            colorimetry,
-        );
+        let mut out = match pool {
+            Some(p) => p.acquire(
+                width,
+                height,
+                pts_ms,
+                generation,
+                target_layout,
+                colorimetry,
+            ),
+            None => VideoFramePlanar::new(
+                width,
+                height,
+                pts_ms,
+                generation,
+                target_layout,
+                colorimetry,
+            ),
+        };
 
         let w = width as usize;
         let h = height as usize;
@@ -1747,6 +1905,22 @@ impl UniversalVideoDecoder {
             }
         }
 
+        // Zero +16B SIMD tail padding on each active plane (important when reusing pooled buffers).
+        let y_len = out.y_plane.len();
+        if y_len >= 16 {
+            out.y_plane.as_mut_slice()[y_len - 16..y_len].fill(0);
+        }
+        let uv_len = out.uv_plane.len();
+        if uv_len >= 16 {
+            out.uv_plane.as_mut_slice()[uv_len - 16..uv_len].fill(0);
+        }
+        if let Some(ref mut v_buf) = out.v_plane {
+            let v_len = v_buf.len();
+            if v_len >= 16 {
+                v_buf.as_mut_slice()[v_len - 16..v_len].fill(0);
+            }
+        }
+
         Ok(out)
     }
 
@@ -1756,7 +1930,17 @@ impl UniversalVideoDecoder {
         &mut self,
         generation: u64,
     ) -> Result<Option<VideoFramePlanar>, CodecError> {
-        self.receive_preroll_or_planar(None, generation)
+        self.receive_planar_internal(None, None, generation)
+    }
+
+    /// Receives the next decoded video frame into a pooled GPU-ready [`VideoFramePlanar`]
+    /// tagged with `generation`, eliminating per-frame plane allocations.
+    pub fn receive_frame_planar_pooled(
+        &mut self,
+        pool: &PlanarFramePool,
+        generation: u64,
+    ) -> Result<Option<VideoFramePlanar>, CodecError> {
+        self.receive_planar_internal(None, Some(pool), generation)
     }
 
     /// Receives the next decoded video frame as a GPU-ready [`VideoFramePlanar`], discarding
@@ -1764,6 +1948,28 @@ impl UniversalVideoDecoder {
     pub fn receive_preroll_or_planar(
         &mut self,
         min_pts_ms: Option<u64>,
+        generation: u64,
+    ) -> Result<Option<VideoFramePlanar>, CodecError> {
+        self.receive_planar_internal(min_pts_ms, None, generation)
+    }
+
+    /// Receives the next decoded video frame into a pooled GPU-ready [`VideoFramePlanar`]
+    /// tagged with `generation`, discarding preroll frames before `min_pts_ms` without
+    /// performing pixel format conversions.
+    pub fn receive_preroll_or_planar_pooled(
+        &mut self,
+        min_pts_ms: u64,
+        pool: &PlanarFramePool,
+        generation: u64,
+    ) -> Result<Option<VideoFramePlanar>, CodecError> {
+        self.receive_planar_internal(Some(min_pts_ms), Some(pool), generation)
+    }
+
+    /// Shared drain/preroll/planar mapping loop.
+    fn receive_planar_internal(
+        &mut self,
+        min_pts_ms: Option<u64>,
+        pool: Option<&PlanarFramePool>,
         generation: u64,
     ) -> Result<Option<VideoFramePlanar>, CodecError> {
         let mut decoded = ffmpeg::util::frame::Video::empty();
@@ -1777,7 +1983,8 @@ impl UniversalVideoDecoder {
                             continue;
                         }
                     }
-                    let planar = self.map_frame_to_planar(&decoded, pts_ms, generation)?;
+                    let planar =
+                        self.map_frame_to_planar_internal(&decoded, pts_ms, generation, pool)?;
                     return Ok(Some(planar));
                 }
                 Err(ref e) if Self::is_eagain(e) => return Ok(None),

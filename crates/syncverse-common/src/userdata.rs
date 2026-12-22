@@ -212,7 +212,12 @@ pub mod keys {
     pub const SUBTITLE_STYLE: &str = "subtitle_style";
     /// Equalizer blob (opaque string).
     pub const EQ: &str = "eq";
+    /// ReplayGain loudness normalization mode (`"off"`, `"track"`, or `"album"`).
+    pub const REPLAY_GAIN_MODE: &str = "replay_gain_mode";
 }
+
+/// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
+pub const DEFAULT_REPLAY_GAIN_MODE: &str = "track";
 
 /// Versioned `key=value` settings with unknown-key preservation.
 ///
@@ -340,6 +345,31 @@ impl Settings {
     /// Iterates all `(key, value)` pairs in order (including unknown keys).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+
+    /// Returns the normalized ReplayGain mode (`"off"`, `"track"`, or `"album"`),
+    /// defaulting to `"track"` when unset or unrecognized.
+    pub fn replay_gain_mode(&self) -> &'static str {
+        match self
+            .get(keys::REPLAY_GAIN_MODE)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("off") => "off",
+            Some("album") => "album",
+            Some("track") => "track",
+            _ => DEFAULT_REPLAY_GAIN_MODE,
+        }
+    }
+
+    /// Sets the ReplayGain mode (`"off"`, `"track"`, or `"album"`), normalizing invalid values to `"track"`.
+    pub fn set_replay_gain_mode(&mut self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off",
+            "album" => "album",
+            _ => DEFAULT_REPLAY_GAIN_MODE,
+        };
+        self.set(keys::REPLAY_GAIN_MODE, normalized);
     }
 }
 
@@ -599,5 +629,22 @@ mod tests {
         assert_eq!(d.config, PathBuf::from("/h/.config/syncverse"));
         assert_eq!(d.state, PathBuf::from("/h/.local/state/syncverse"));
         assert!(UserDirs::from_lookup(|_| None).is_err());
+    }
+
+    #[test]
+    fn replay_gain_mode_default_and_roundtrip() {
+        let mut s = Settings::default();
+        assert_eq!(s.replay_gain_mode(), "track");
+
+        s.set_replay_gain_mode("off");
+        assert_eq!(s.get(keys::REPLAY_GAIN_MODE), Some("off"));
+        assert_eq!(s.replay_gain_mode(), "off");
+
+        s.set_replay_gain_mode("album");
+        let parsed = Settings::parse(&s.to_text());
+        assert_eq!(parsed.replay_gain_mode(), "album");
+
+        s.set(keys::REPLAY_GAIN_MODE, "invalid_value");
+        assert_eq!(s.replay_gain_mode(), "track");
     }
 }

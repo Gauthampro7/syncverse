@@ -236,7 +236,7 @@ impl ThumbnailCache {
     }
 }
 
-/// Cache key identifying a configured thumbnail `swscale` context.
+/// Cache key identifying a configured thumbnail `swscale` context (including colorspace details).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ThumbnailScalerKey {
     src_fmt: ffmpeg::format::Pixel,
@@ -244,6 +244,8 @@ struct ThumbnailScalerKey {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    color_space: ffmpeg::color::Space,
+    color_range: ffmpeg::color::Range,
 }
 
 /// Dedicated keyframe-only (`AVDISCARD_NONKEY`) FFmpeg thumbnail decoder for a single media file.
@@ -268,23 +270,46 @@ impl ThumbnailDecoder {
         ffmpeg::init().map_err(|e| ThumbnailError::Init(e.to_string()))?;
         ffmpeg::util::log::set_level(ffmpeg::util::log::level::Level::Error);
 
-        let ictx = ffmpeg::format::input(&media_path)
+        let mut ictx = ffmpeg::format::input(&media_path)
             .map_err(|e| ThumbnailError::Open(e.to_string()))?;
 
         // Select the primary video stream, skipping album-art ATTACHED_PIC streams.
-        let video_stream = ictx
-            .streams()
-            .find(|s| {
-                s.parameters().medium() == ffmpeg::media::Type::Video
-                    && !s
-                        .disposition()
-                        .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
-            })
-            .ok_or(ThumbnailError::NoVideoStream)?;
+        let (video_stream_index, time_base, raw_start, video_params) = {
+            let video_stream = ictx
+                .streams()
+                .find(|s| {
+                    s.parameters().medium() == ffmpeg::media::Type::Video
+                        && !s
+                            .disposition()
+                            .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
+                })
+                .ok_or(ThumbnailError::NoVideoStream)?;
+            (
+                video_stream.index(),
+                video_stream.time_base(),
+                video_stream.start_time(),
+                video_stream.parameters(),
+            )
+        };
 
-        let video_stream_index = video_stream.index();
-        let time_base = video_stream.time_base();
-        let raw_start = video_stream.start_time();
+        // Discard all non-video streams at the demuxer level so hover seeks never demux or
+        // allocate audio, PGS bitmap subtitle, or attachment packets.
+        // SAFETY: `ictx.as_mut_ptr()` returns a valid, non-null `AVFormatContext` owned by `ictx`.
+        // `nb_streams` bounds the `streams` pointer array, and each non-null entry points to a
+        // valid `AVStream` owned by `ictx`.
+        unsafe {
+            let raw_ctx = ictx.as_mut_ptr();
+            let nb_streams = (*raw_ctx).nb_streams as usize;
+            for i in 0..nb_streams {
+                if i != video_stream_index {
+                    let stream_ptr = *(*raw_ctx).streams.add(i);
+                    if !stream_ptr.is_null() {
+                        (*stream_ptr).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                    }
+                }
+            }
+        }
+
         let start_time_us = if raw_start != ffmpeg::ffi::AV_NOPTS_VALUE && raw_start > 0 {
             let den = if time_base.denominator() != 0 {
                 time_base.denominator() as i128
@@ -297,7 +322,7 @@ impl ThumbnailDecoder {
             0
         };
 
-        let mut codec_ctx = ffmpeg::codec::context::Context::from_parameters(video_stream.parameters())
+        let mut codec_ctx = ffmpeg::codec::context::Context::from_parameters(video_params)
             .map_err(|e| ThumbnailError::Decoder(e.to_string()))?;
         // Single-threaded decoding prevents starving the main playback pipeline.
         codec_ctx.set_threading(ffmpeg::codec::threading::Config::count(1));
@@ -389,16 +414,20 @@ impl ThumbnailDecoder {
         let (dst_w, dst_h) =
             compute_thumbnail_dimensions(src_w, src_h, sar, self.max_width, self.max_height);
 
+        let color_space = decoded.color_space();
+        let color_range = decoded.color_range();
         let key = ThumbnailScalerKey {
             src_fmt,
             src_w,
             src_h,
             dst_w,
             dst_h,
+            color_space,
+            color_range,
         };
         let needs_rebuild = !matches!(self.scaler, Some((cached_key, _)) if cached_key == key);
         if needs_rebuild {
-            let ctx = ScalerContext::get(
+            let mut ctx = ScalerContext::get(
                 src_fmt,
                 src_w,
                 src_h,
@@ -408,6 +437,50 @@ impl ThumbnailDecoder {
                 Flags::FAST_BILINEAR,
             )
             .map_err(|e| ThumbnailError::Decode(format!("swscale init failed: {e}")))?;
+
+            let cs = match color_space {
+                ffmpeg::color::Space::BT709 => ffmpeg::ffi::SWS_CS_ITU709,
+                ffmpeg::color::Space::BT2020NCL | ffmpeg::color::Space::BT2020CL => {
+                    ffmpeg::ffi::SWS_CS_BT2020
+                }
+                ffmpeg::color::Space::BT470BG
+                | ffmpeg::color::Space::SMPTE170M
+                | ffmpeg::color::Space::SMPTE240M => ffmpeg::ffi::SWS_CS_ITU601,
+                _ => {
+                    if src_h >= 720 {
+                        ffmpeg::ffi::SWS_CS_ITU709
+                    } else {
+                        ffmpeg::ffi::SWS_CS_ITU601
+                    }
+                }
+            };
+            let src_range = std::os::raw::c_int::from(
+                color_range == ffmpeg::color::Range::JPEG
+                    || src_fmt == ffmpeg::format::Pixel::YUVJ420P
+                    || src_fmt == ffmpeg::format::Pixel::YUVJ422P
+                    || src_fmt == ffmpeg::format::Pixel::YUVJ444P,
+            );
+            // SAFETY: `ctx.as_mut_ptr()` is a valid initialized `SwsContext`; `sws_getCoefficients`
+            // returns static coefficient tables for valid `SWS_CS_*` constants.
+            unsafe {
+                let inv_table = ffmpeg::ffi::sws_getCoefficients(cs as std::os::raw::c_int);
+                let dst_table = ffmpeg::ffi::sws_getCoefficients(
+                    ffmpeg::ffi::SWS_CS_DEFAULT as std::os::raw::c_int,
+                );
+                if !inv_table.is_null() && !dst_table.is_null() {
+                    let _ = ffmpeg::ffi::sws_setColorspaceDetails(
+                        ctx.as_mut_ptr(),
+                        inv_table,
+                        src_range,
+                        dst_table,
+                        1,
+                        0,
+                        1 << 16,
+                        1 << 16,
+                    );
+                }
+            }
+
             self.scaler = Some((key, ctx));
         }
 

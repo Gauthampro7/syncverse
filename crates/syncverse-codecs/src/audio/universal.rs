@@ -15,6 +15,20 @@ use super::true_peak_limit_sample;
 use crate::error::CodecError;
 use crate::frame::AudioFramePCM;
 
+/// Passes untouched unity-gain samples (`|s| <= 1.0`) bit-transparently so lossless 24-bit
+/// FLAC/ALAC masters experience zero soft-clipping distortion, while silencing `NaN` to `0.0`
+/// and smoothly limiting true-peak overshoots (`|s| > 1.0`) into `[-1.0, 1.0]`.
+#[inline(always)]
+fn limit_decoded_sample(s: f32) -> f32 {
+    if s.is_nan() {
+        0.0
+    } else if s.abs() <= 1.0 {
+        s
+    } else {
+        true_peak_limit_sample(s)
+    }
+}
+
 /// Target audio sampling rate across the entire Syncverse presentation pipeline (48 kHz).
 pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 
@@ -360,7 +374,7 @@ impl UniversalAudioDecoder {
                         let active_plane = &plane[..expected_floats.min(plane.len())];
                         let samples: Vec<f32> = active_plane
                             .iter()
-                            .map(|&s| true_peak_limit_sample(s))
+                            .map(|&s| limit_decoded_sample(s))
                             .collect();
                         let pts_us = self.expected_pts_us();
                         let pts_ms = (pts_us.max(0) / 1000) as u64;
@@ -511,7 +525,7 @@ impl UniversalAudioDecoder {
         let active_plane = &plane[..expected_floats.min(plane.len())];
         let samples: Vec<f32> = active_plane
             .iter()
-            .map(|&s| true_peak_limit_sample(s))
+            .map(|&s| limit_decoded_sample(s))
             .collect();
 
         let frame_pts_us = self.expected_pts_us();
@@ -800,5 +814,38 @@ mod tests {
                 w[1].pts_ms
             );
         }
+    }
+
+    #[test]
+    fn test_unity_gain_24bit_bypass_and_overshoot_limiting() {
+        // Untouched unity-gain 24-bit samples in [-1.0, 1.0] must pass through bit-exact!
+        let unity_samples = [
+            -1.0f32,
+            -((1i32 << 23) - 1) as f32 / (1i32 << 23) as f32,
+            -0.99,
+            -0.985,
+            0.0,
+            0.985,
+            0.99,
+            ((1i32 << 23) - 1) as f32 / (1i32 << 23) as f32,
+            1.0,
+        ];
+        for &s in &unity_samples {
+            assert_eq!(
+                limit_decoded_sample(s).to_bits(),
+                s.to_bits(),
+                "unity-gain sample {s} must remain bit-transparent"
+            );
+        }
+
+        // Overshoots |s| > 1.0 are smoothly limited into [-1.0, 1.0]
+        let pos = limit_decoded_sample(1.25);
+        assert!(pos > 0.98 && pos <= 1.0);
+        let neg = limit_decoded_sample(-1.25);
+        assert!((-1.0..-0.98).contains(&neg));
+        assert!((pos + neg).abs() < 1e-6);
+
+        // NaN is silenced to 0.0
+        assert_eq!(limit_decoded_sample(f32::NAN), 0.0);
     }
 }

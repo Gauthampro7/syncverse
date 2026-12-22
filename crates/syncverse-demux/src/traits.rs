@@ -139,7 +139,7 @@ pub struct MediaChapter {
     pub end_ms: u64,
 }
 
-/// Metadata for an embedded font attachment (e.g., TrueType or OpenType font in Matroska).
+/// Metadata and bounded embedded bytes for a font attachment (e.g., TrueType or OpenType font in Matroska).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FontAttachment {
     /// Attachment filename declared in container metadata (e.g., `"DejaVuSans.ttf"`).
@@ -148,6 +148,8 @@ pub struct FontAttachment {
     pub mime_type: String,
     /// Attachment payload size in bytes.
     pub size_bytes: usize,
+    /// Bounded raw font file bytes (`None` if unavailable or exceeding the 16 MiB container cap).
+    pub data: Option<std::sync::Arc<[u8]>>,
 }
 
 /// Global container information and track inventory.

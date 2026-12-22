@@ -6,8 +6,12 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use ffmpeg_next as ffmpeg;
-use syncverse_common::subtitles::{SubtitleBitmap, SubtitleCue};
+use syncverse_common::subtitles::{SubtitleBitmap, SubtitleCue, SubtitleTextSpan};
 use syncverse_common::time::MediaTime;
+use syncverse_demux::subtitles::style::{
+    parse_ass_styled_text, parse_markup_styled_text, parse_srt_styled_text, parse_vtt_styled_text,
+    StyledSubtitleText,
+};
 
 use crate::error::CodecError;
 
@@ -340,6 +344,33 @@ fn ms_to_tb_ticks(
     (pts_ticks, dur_ticks)
 }
 
+/// Converts a [`StyledSubtitleText`] into a [`SubtitleCue`] with populated `style_spans` and `alignment`.
+fn styled_to_cue(start_ms: u64, end_ms: u64, styled: StyledSubtitleText) -> Option<SubtitleCue> {
+    let text = styled.plain_text();
+    if text.is_empty() {
+        return None;
+    }
+    let alignment = Some(styled.alignment.to_ass_an());
+    let style_spans: Vec<SubtitleTextSpan> = styled
+        .spans
+        .into_iter()
+        .map(|s| SubtitleTextSpan {
+            text: s.text,
+            bold: s.bold,
+            italic: s.italic,
+            underline: s.underline,
+            color_rgba: s.color_rgba,
+        })
+        .collect();
+    Some(SubtitleCue::new_styled(
+        MediaTime::from_millis(start_ms),
+        MediaTime::from_millis(end_ms),
+        text,
+        style_spans,
+        alignment,
+    ))
+}
+
 /// Decodes an MP4 `mov_text` / `tx3g` packet (`u16::from_be_bytes` length prefix + UTF-8 text,
 /// ignoring trailing `styl`/`hlit` boxes).
 fn decode_mov_text_packet(
@@ -362,19 +393,15 @@ fn decode_mov_text_packet(
         Ok(s) => s.to_string(),
         Err(_) => String::from_utf8_lossy(text_bytes).into_owned(),
     };
-    let cleaned = clean_srt_or_vtt_text(&raw_str);
-    if cleaned.is_empty() {
-        return vec![DecodedSubtitleEvent::ClearActive { at_ms: pts_ms }];
-    }
-
+    let trimmed = raw_str.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    let styled = parse_markup_styled_text(trimmed);
     let dur = duration_ms
         .filter(|&d| d > 0)
         .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS);
-    let start = MediaTime::from_millis(pts_ms);
-    let end = MediaTime::from_millis(pts_ms.saturating_add(dur));
-    vec![DecodedSubtitleEvent::Cue(SubtitleCue::new(
-        start, end, cleaned,
-    ))]
+    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled) {
+        Some(cue) => vec![DecodedSubtitleEvent::Cue(cue)],
+        None => vec![DecodedSubtitleEvent::ClearActive { at_ms: pts_ms }],
+    }
 }
 
 /// Pure-Rust packet decoder fallback for ASS/SSA, SubRip, and WebVTT packets.
@@ -393,30 +420,31 @@ fn decode_text_packet_fallback(
         Err(_) => String::from_utf8_lossy(data).into_owned(),
     };
 
-    let text = match kind {
-        SubtitleCodecKind::Ass => match parse_ass_event_text(&raw) {
-            Some(Some(t)) => t,
+    let styled = match kind {
+        SubtitleCodecKind::Ass => match parse_ass_event_styled(&raw) {
+            Some(Some(s)) => s,
             Some(None) => return Vec::new(),
-            None => clean_ass_text(&raw),
+            None => parse_ass_styled_text(&raw),
         },
-        SubtitleCodecKind::SubRip | SubtitleCodecKind::WebVtt | SubtitleCodecKind::Other => {
-            clean_srt_or_vtt_text(&raw)
+        SubtitleCodecKind::SubRip => {
+            parse_srt_styled_text(raw.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        }
+        SubtitleCodecKind::WebVtt => {
+            parse_vtt_styled_text(raw.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        }
+        SubtitleCodecKind::Other => {
+            parse_markup_styled_text(raw.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
         }
         SubtitleCodecKind::MovText => return decode_mov_text_packet(data, pts_ms, duration_ms),
     };
 
-    if text.is_empty() {
-        return Vec::new();
-    }
-
     let dur = duration_ms
         .filter(|&d| d > 0)
         .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS);
-    vec![DecodedSubtitleEvent::Cue(SubtitleCue::new(
-        MediaTime::from_millis(pts_ms),
-        MediaTime::from_millis(pts_ms.saturating_add(dur)),
-        text,
-    ))]
+    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled) {
+        Some(cue) => vec![DecodedSubtitleEvent::Cue(cue)],
+        None => Vec::new(),
+    }
 }
 
 /// Extracts [`DecodedSubtitleEvent`]s from an FFmpeg-decoded `AVSubtitle`.
@@ -456,22 +484,20 @@ fn extract_events_from_avsubtitle(
                     }
                 };
                 if let Some(raw) = raw_text {
-                    let cleaned = clean_srt_or_vtt_text(&raw);
-                    if !cleaned.is_empty() {
-                        let end_ms = if has_explicit_end {
-                            pts_ms.saturating_add(raw_end as u64)
-                        } else {
-                            start_ms.saturating_add(
-                                duration_ms
-                                    .filter(|&d| d > 0)
-                                    .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS),
-                            )
-                        };
-                        events.push(DecodedSubtitleEvent::Cue(SubtitleCue::new(
-                            MediaTime::from_millis(start_ms),
-                            MediaTime::from_millis(end_ms),
-                            cleaned,
-                        )));
+                    let styled = parse_markup_styled_text(
+                        raw.trim_matches(|c: char| c == '\0' || c.is_whitespace()),
+                    );
+                    let end_ms = if has_explicit_end {
+                        pts_ms.saturating_add(raw_end as u64)
+                    } else {
+                        start_ms.saturating_add(
+                            duration_ms
+                                .filter(|&d| d > 0)
+                                .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS),
+                        )
+                    };
+                    if let Some(cue) = styled_to_cue(start_ms, end_ms, styled) {
+                        events.push(DecodedSubtitleEvent::Cue(cue));
                     }
                 }
             }
@@ -490,18 +516,18 @@ fn extract_events_from_avsubtitle(
                     }
                 };
                 if let Some(raw) = raw_ass {
-                    let cleaned_opt = match parse_ass_event_text(&raw) {
-                        Some(maybe_text) => maybe_text,
+                    let styled_opt = match parse_ass_event_styled(&raw) {
+                        Some(maybe_styled) => maybe_styled,
                         None => {
-                            let c = clean_ass_text(&raw);
-                            if c.is_empty() {
+                            let s = parse_ass_styled_text(&raw);
+                            if s.is_empty() {
                                 None
                             } else {
-                                Some(c)
+                                Some(s)
                             }
                         }
                     };
-                    if let Some(cleaned) = cleaned_opt {
+                    if let Some(styled) = styled_opt {
                         let end_ms = if has_explicit_end {
                             pts_ms.saturating_add(raw_end as u64)
                         } else {
@@ -511,11 +537,9 @@ fn extract_events_from_avsubtitle(
                                     .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS),
                             )
                         };
-                        events.push(DecodedSubtitleEvent::Cue(SubtitleCue::new(
-                            MediaTime::from_millis(start_ms),
-                            MediaTime::from_millis(end_ms),
-                            cleaned,
-                        )));
+                        if let Some(cue) = styled_to_cue(start_ms, end_ms, styled) {
+                            events.push(DecodedSubtitleEvent::Cue(cue));
+                        }
                     }
                 }
             }
@@ -618,13 +642,13 @@ fn decode_pal8_bitmap(
 }
 
 /// Parses an ASS `Dialogue:` line or Matroska 8-comma ASS packet
-/// (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`) into cleaned text.
+/// (`ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`) into styled spans and alignment.
 ///
 /// Returns:
-/// - `Some(Some(text))` if `raw` is a valid ASS event with non-empty cleaned text.
-/// - `Some(None)` if `raw` is a valid ASS event whose cleaned text is empty (e.g., `\p1` drawing).
+/// - `Some(Some(styled))` if `raw` is a valid ASS event with non-empty styled text.
+/// - `Some(None)` if `raw` is a valid ASS event whose styled text is empty (e.g., `\p1` drawing).
 /// - `None` if `raw` does not match an ASS `Dialogue:` or 8-comma Matroska packet header.
-fn parse_ass_event_text(raw: &str) -> Option<Option<String>> {
+fn parse_ass_event_styled(raw: &str) -> Option<Option<StyledSubtitleText>> {
     let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     if trimmed.is_empty() {
         return Some(None);
@@ -633,11 +657,11 @@ fn parse_ass_event_text(raw: &str) -> Option<Option<String>> {
     if let Some(after_prefix) = trimmed.strip_prefix("Dialogue:") {
         let parts: Vec<&str> = after_prefix.trim_start().splitn(10, ',').collect();
         if parts.len() == 10 {
-            let cleaned = clean_ass_text(parts[9]);
-            return Some(if cleaned.is_empty() {
+            let styled = parse_ass_styled_text(parts[9]);
+            return Some(if styled.is_empty() {
                 None
             } else {
-                Some(cleaned)
+                Some(styled)
             });
         }
         return None;
@@ -648,133 +672,15 @@ fn parse_ass_event_text(raw: &str) -> Option<Option<String>> {
         && parts[0].trim().parse::<i64>().is_ok()
         && parts[1].trim().parse::<i64>().is_ok()
     {
-        let cleaned = clean_ass_text(parts[8]);
-        return Some(if cleaned.is_empty() {
+        let styled = parse_ass_styled_text(parts[8]);
+        return Some(if styled.is_empty() {
             None
         } else {
-            Some(cleaned)
+            Some(styled)
         });
     }
 
     None
-}
-
-/// Cleans ASS override tags (`{...}`), suppresses `\p<N>` vector drawing text, and converts
-/// `\N`/`\n` -> `\n` and `\h` -> `' '`.
-fn clean_ass_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0;
-    let mut in_drawing_mode = false;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '{' {
-            let block_start = i + 1;
-            let mut block_end = block_start;
-            while block_end < chars.len() && chars[block_end] != '}' {
-                block_end += 1;
-            }
-            let block: String = chars[block_start..block_end].iter().collect();
-            for raw_tag in block.split('\\').skip(1) {
-                let tag = raw_tag.trim();
-                if let Some(after_p) = tag.strip_prefix('p') {
-                    let digit_len = after_p
-                        .bytes()
-                        .take_while(|b| b.is_ascii_digit())
-                        .count();
-                    if digit_len > 0 {
-                        if let Ok(scale) = after_p[..digit_len].parse::<u32>() {
-                            in_drawing_mode = scale > 0;
-                        }
-                    }
-                } else if tag == "r" || tag.starts_with('r') {
-                    in_drawing_mode = false;
-                }
-            }
-            i = if block_end < chars.len() {
-                block_end + 1
-            } else {
-                block_end
-            };
-            continue;
-        }
-
-        if in_drawing_mode {
-            i += 1;
-            continue;
-        }
-
-        if ch == '\\' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'N' | 'n' => {
-                    out.push('\n');
-                    i += 2;
-                    continue;
-                }
-                'h' => {
-                    out.push(' ');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        out.push(ch);
-        i += 1;
-    }
-
-    out.trim().to_string()
-}
-
-/// Strips inline HTML/VTT tags (`<...>`) and curly tags (`{...}`) and decodes HTML entities.
-fn clean_srt_or_vtt_text(raw: &str) -> String {
-    let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
-    let mut out = String::with_capacity(trimmed.len());
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        match chars[i] {
-            '<' => {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '>') {
-                    let end = i + 1 + rel_end;
-                    if !chars[i + 1..end].contains(&'\n') {
-                        i = end + 1;
-                        continue;
-                    }
-                }
-                out.push('<');
-                i += 1;
-            }
-            '{' => {
-                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '}') {
-                    let end = i + 1 + rel_end;
-                    if !chars[i + 1..end].contains(&'\n') {
-                        i = end + 1;
-                        continue;
-                    }
-                }
-                out.push('{');
-                i += 1;
-            }
-            ch => {
-                out.push(ch);
-                i += 1;
-            }
-        }
-    }
-
-    out.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .trim()
-        .to_string()
 }
 
 #[cfg(test)]
@@ -848,6 +754,48 @@ mod tests {
             .decode_packet(drawing_ass, 12_000, Some(1_000))
             .unwrap();
         assert!(drawing_events.is_empty());
+    }
+
+    #[test]
+    fn test_styled_subtitle_spans_and_alignment_populated() {
+        // ASS packet with \an8, bold, italic, and yellow BGR color (&H00FFFF&)
+        let mut ass_dec = UniversalSubtitleDecoder::new_packet_parser("ass");
+        let ass_pkt = b"1,0,Default,,0,0,0,,{\\an8\\b1\\c&H00FFFF&}Top Bold{\\b0\\i1} Italic";
+        let events = ass_dec.decode_packet(ass_pkt, 1_000, Some(2_000)).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DecodedSubtitleEvent::Cue(cue) => {
+                assert_eq!(cue.text, "Top Bold Italic");
+                assert_eq!(cue.alignment, Some(8));
+                assert_eq!(cue.style_spans.len(), 2);
+                assert_eq!(cue.style_spans[0].text, "Top Bold");
+                assert!(cue.style_spans[0].bold);
+                assert_eq!(cue.style_spans[0].color_rgba, Some([255, 255, 0, 255]));
+                assert_eq!(cue.style_spans[1].text, " Italic");
+                assert!(!cue.style_spans[1].bold);
+                assert!(cue.style_spans[1].italic);
+            }
+            other => panic!("expected Cue, got {other:?}"),
+        }
+
+        // SubRip / WebVTT fallback path populates style_spans & alignment
+        let vtt_events = decode_text_packet_fallback(
+            SubtitleCodecKind::WebVtt,
+            b"<c.yellow><b>Alert</b></c> normal",
+            3_000,
+            Some(1_500),
+        );
+        assert_eq!(vtt_events.len(), 1);
+        match &vtt_events[0] {
+            DecodedSubtitleEvent::Cue(cue) => {
+                assert_eq!(cue.text, "Alert normal");
+                assert_eq!(cue.alignment, Some(2));
+                assert_eq!(cue.style_spans.len(), 2);
+                assert!(cue.style_spans[0].bold);
+                assert_eq!(cue.style_spans[0].color_rgba, Some([255, 255, 0, 255]));
+            }
+            other => panic!("expected Cue, got {other:?}"),
+        }
     }
 
     #[test]

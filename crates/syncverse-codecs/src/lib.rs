@@ -31,9 +31,9 @@ pub use color::{
 };
 pub use error::CodecError;
 pub use frame::{
-    AlignedBuffer, AudioFramePCM, PlanarPixelFormat, RgbaFramePool, VideoColorPrimaries,
-    VideoColorRange, VideoColorSpace, VideoColorimetry, VideoFramePlanar, VideoFrameRGBA,
-    VideoFrameYUV420p, VideoTransferFunction,
+    AlignedBuffer, AudioFramePCM, PlanarFramePool, PlanarPixelFormat, RgbaFramePool,
+    VideoColorPrimaries, VideoColorRange, VideoColorSpace, VideoColorimetry, VideoFramePlanar,
+    VideoFrameRGBA, VideoFrameYUV420p, VideoTransferFunction,
 };
 pub use h264::{
     extract_nal_units, parse_annex_b, parse_avcc, unescape_rbsp, AnnexBScanner, H264Decoder,
