@@ -64,7 +64,8 @@ pub use sidebar::{
 };
 pub use subtitle_overlay::{
     compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
-    ActiveSubtitleTrack, SubtitleCue, SubtitleOverlay, SubtitleOverlayConfig, SubtitleTrack,
+    ActiveSubtitleTrack, StyledSpan, SubtitleCue, SubtitleOverlay, SubtitleOverlayConfig,
+    SubtitleTrack,
 };
 pub use theme::{
     apply_syncverse_theme, control_button, control_button_styled, ControlAccent,

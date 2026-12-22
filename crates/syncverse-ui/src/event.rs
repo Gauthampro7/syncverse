@@ -253,6 +253,8 @@ pub enum UiEvent {
     },
     /// Discovered container chapter markers.
     ChaptersDiscovered(Vec<syncverse_demux::MediaChapter>),
+    /// Embedded album cover art bytes discovered for the loaded audio file.
+    CoverArtDiscovered(Option<Arc<[u8]>>),
     /// Persistent timeline bookmarks synchronized from [`syncverse_chat::ChatStore::bookmarks`].
     BookmarksUpdated(Vec<syncverse_chat::BookmarkEntry>),
     /// Live watch-party barrier unpause countdown and peer buffering telemetry.

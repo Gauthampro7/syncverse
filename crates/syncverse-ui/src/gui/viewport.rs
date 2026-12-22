@@ -343,6 +343,8 @@ pub struct AudioNowPlayingContext<'a> {
     pub is_playing: bool,
     /// Pre-formatted audio stream specification (e.g. `"FLAC · Stereo · 48.0 kHz"`), if known.
     pub stream_spec: Option<&'a str>,
+    /// Optional decoded album cover art texture handle id.
+    pub cover_texture: Option<egui::TextureId>,
 }
 
 /// Optional context passed to [`VideoViewport`] when rendering the empty-state
@@ -351,6 +353,8 @@ pub struct AudioNowPlayingContext<'a> {
 pub struct WelcomeHubContext<'a> {
     /// Recently opened media file paths (MRU order) displayed as quick-launch entries.
     pub recent_files: &'a [PathBuf],
+    /// Optional cached resume progress `(pos_ms, dur_ms)` per entry in `recent_files`.
+    pub recent_progress: &'a [Option<(u64, u64)>],
     /// When `Some`, displays a sleek loading spinner card for the given filename instead of the hub.
     pub loading_filename: Option<&'a str>,
     /// When `Some`, upgrades the empty-state Welcome Hub to prompt a Watch Party late-joiner
@@ -1233,6 +1237,7 @@ impl VideoViewport {
                     ui,
                     rect,
                     hub.recent_files,
+                    hub.recent_progress,
                     hub.host_watching_prompt,
                     &mut action,
                 );
@@ -1341,9 +1346,16 @@ impl VideoViewport {
         let avail_h = (viewport_rect.height() - pad * 2.0).max(40.0);
         let compact = avail_w < 360.0 || avail_h < 180.0;
 
-        let card_w = avail_w.min(460.0);
+        let has_cover = audio.cover_texture.is_some();
+        let card_w = if has_cover && !compact {
+            avail_w.min(520.0)
+        } else {
+            avail_w.min(460.0)
+        };
         let desired_h = if compact {
-            avail_h.min(130.0)
+            avail_h.min(if has_cover { 155.0 } else { 130.0 })
+        } else if has_cover {
+            avail_h.min(196.0)
         } else if audio.stream_spec.is_some() {
             avail_h.min(180.0)
         } else {
@@ -1377,54 +1389,95 @@ impl VideoViewport {
             return;
         }
 
+        let render_meta = |ui: &mut Ui| {
+            ui.label(
+                RichText::new("🎵 Audio Now Playing")
+                    .size(if compact { 13.0 } else { 15.0 })
+                    .strong()
+                    .color(Color32::from_rgb(56, 189, 248)),
+            );
+            ui.add_space(if compact { 4.0 } else { 8.0 });
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(audio.filename)
+                        .size(if compact { 14.0 } else { 18.0 })
+                        .strong()
+                        .color(Color32::from_rgb(241, 245, 249)),
+                )
+                .truncate(),
+            );
+            ui.add_space(if compact { 4.0 } else { 8.0 });
+
+            let (state_text, state_color) = if audio.is_playing {
+                ("▶ Playing", Color32::from_rgb(74, 222, 128))
+            } else {
+                ("⏸ Paused", Color32::from_rgb(251, 191, 36))
+            };
+            ui.label(
+                RichText::new(state_text)
+                    .size(if compact { 12.0 } else { 14.0 })
+                    .strong()
+                    .color(state_color),
+            );
+
+            if let Some(spec) = audio.stream_spec {
+                if !spec.is_empty() && ui.available_height() >= 18.0 {
+                    ui.add_space(if compact { 2.0 } else { 6.0 });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(spec)
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
+        };
+
+        let paint_cover = |ui: &mut Ui, tex_id: egui::TextureId, size: f32, radius: u8| {
+            let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().add(
+                egui::epaint::RectShape::filled(art_rect, CornerRadius::same(radius), Color32::from_rgb(30, 41, 59)),
+            );
+            ui.painter()
+                .image(tex_id, art_rect, uv, Color32::WHITE);
+            ui.painter().rect_stroke(
+                art_rect,
+                CornerRadius::same(radius),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 90)),
+                StrokeKind::Inside,
+            );
+        };
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
             ui.shrink_clip_rect(inner_rect.intersect(viewport_rect));
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("🎵 Audio Now Playing")
-                        .size(if compact { 13.0 } else { 15.0 })
-                        .strong()
-                        .color(Color32::from_rgb(56, 189, 248)),
-                );
-                ui.add_space(if compact { 4.0 } else { 8.0 });
-
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(audio.filename)
-                            .size(if compact { 14.0 } else { 18.0 })
-                            .strong()
-                            .color(Color32::from_rgb(241, 245, 249)),
-                    )
-                    .truncate(),
-                );
-                ui.add_space(if compact { 4.0 } else { 8.0 });
-
-                let (state_text, state_color) = if audio.is_playing {
-                    ("▶ Playing", Color32::from_rgb(74, 222, 128))
+            if let Some(tex_id) = audio.cover_texture {
+                if compact {
+                    ui.vertical_centered(|ui| {
+                        let art_size = (inner_rect.height() * 0.36).clamp(32.0, 56.0);
+                        paint_cover(ui, tex_id, art_size, 8);
+                        ui.add_space(4.0);
+                        render_meta(ui);
+                    });
                 } else {
-                    ("⏸ Paused", Color32::from_rgb(251, 191, 36))
-                };
-                ui.label(
-                    RichText::new(state_text)
-                        .size(if compact { 12.0 } else { 14.0 })
-                        .strong()
-                        .color(state_color),
-                );
-
-                if let Some(spec) = audio.stream_spec {
-                    if !spec.is_empty() && ui.available_height() >= 18.0 {
-                        ui.add_space(if compact { 2.0 } else { 6.0 });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(spec)
-                                    .small()
-                                    .color(Color32::from_rgb(148, 163, 184)),
-                            )
-                            .truncate(),
-                        );
-                    }
+                    ui.horizontal_centered(|ui| {
+                        let art_size = (inner_rect.height() - 8.0).clamp(64.0, 128.0);
+                        paint_cover(ui, tex_id, art_size, 10);
+                        ui.add_space(16.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(6.0);
+                            render_meta(ui);
+                        });
+                    });
                 }
-            });
+            } else {
+                ui.vertical_centered(|ui| {
+                    render_meta(ui);
+                });
+            }
         });
     }
 
@@ -1436,6 +1489,7 @@ impl VideoViewport {
         ui: &mut Ui,
         viewport_rect: Rect,
         recent_files: &[PathBuf],
+        recent_progress: &[Option<(u64, u64)>],
         host_watching_prompt: Option<&str>,
         action: &mut ViewportAction,
     ) -> bool {
@@ -1617,6 +1671,20 @@ impl VideoViewport {
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Media File");
+                    let progress = recent_progress.get(idx).copied().flatten().filter(|&(_, d)| d > 0);
+                    let hover_tip = if let Some((pos_ms, dur_ms)) = progress {
+                        let pct = ((pos_ms as f64 / dur_ms as f64).clamp(0.0, 1.0) * 100.0).round() as u32;
+                        let pos_s = pos_ms / 1000;
+                        format!(
+                            "{}\nResume at {:02}:{:02}:{:02} ({pct}%)",
+                            path.to_string_lossy(),
+                            pos_s / 3600,
+                            (pos_s % 3600) / 60,
+                            pos_s % 60
+                        )
+                    } else {
+                        path.to_string_lossy().into_owned()
+                    };
                     let btn = ui.add(
                         egui::Button::new(
                             RichText::new(format!("📄 {}", name))
@@ -1626,9 +1694,35 @@ impl VideoViewport {
                         .truncate()
                         .frame(false),
                     );
-                    if btn.on_hover_text(path.to_string_lossy()).clicked() {
+                    if btn.on_hover_text(&hover_tip).clicked() {
                         action.open_recent_index = Some(idx);
                         interacted = true;
+                    }
+                    if let Some((pos_ms, dur_ms)) = progress {
+                        let frac = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                        let bar_w = ui.available_width().max(24.0);
+                        let (bar_rect, bar_resp) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, 3.0), egui::Sense::hover());
+                        let bar_painter = ui.painter();
+                        bar_painter.rect_filled(
+                            bar_rect,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(51, 65, 85),
+                        );
+                        if frac > 0.0 {
+                            let fill_rect = Rect::from_min_size(
+                                bar_rect.min,
+                                Vec2::new((bar_rect.width() * frac).max(2.0), bar_rect.height()),
+                            );
+                            bar_painter.rect_filled(
+                                fill_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgb(56, 189, 248),
+                            );
+                        }
+                        let pct = (frac * 100.0).round() as u32;
+                        bar_resp.on_hover_text(format!("{pct}% watched"));
+                        ui.add_space(2.0);
                     }
                 }
             }
