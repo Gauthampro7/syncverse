@@ -29,6 +29,18 @@ impl StyledSpan {
     }
 }
 
+impl From<&syncverse_common::subtitles::SubtitleTextSpan> for StyledSpan {
+    fn from(span: &syncverse_common::subtitles::SubtitleTextSpan) -> Self {
+        Self {
+            text: span.text.clone(),
+            bold: span.bold,
+            italic: span.italic,
+            underline: span.underline,
+            color: span.color_rgba,
+        }
+    }
+}
+
 /// A timed subtitle cue representation for display timing and lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleCue {
@@ -84,6 +96,18 @@ impl SubtitleCue {
     #[inline]
     pub fn duration_ms(&self) -> i64 {
         (self.end_ms - self.start_ms).max(0)
+    }
+}
+
+impl From<&syncverse_common::subtitles::SubtitleCue> for SubtitleCue {
+    fn from(cue: &syncverse_common::subtitles::SubtitleCue) -> Self {
+        Self {
+            start_ms: cue.start.as_millis() as i64,
+            end_ms: cue.end.as_millis() as i64,
+            text: cue.text.clone(),
+            style_spans: cue.style_spans.iter().map(StyledSpan::from).collect(),
+            alignment: cue.alignment,
+        }
     }
 }
 

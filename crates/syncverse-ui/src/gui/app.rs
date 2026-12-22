@@ -1443,15 +1443,21 @@ impl SyncverseApp {
         }
     }
 
-    /// Inserts a text cue in chronological `start_ms` order, skipping exact duplicates from seeks.
+    /// Inserts a text cue in chronological `start_ms` order, skipping exact duplicates from seeks
+    /// while upgrading an unstyled duplicate in place if a styled variant arrives.
     fn insert_dedup_text_cue(cues: &mut Vec<SubtitleCue>, cue: SubtitleCue) {
         let start = cues.partition_point(|c| c.start_ms < cue.start_ms);
         let end = cues.partition_point(|c| c.start_ms <= cue.start_ms);
-        if cues[start..end]
-            .iter()
-            .any(|c| c.start_ms == cue.start_ms && c.end_ms == cue.end_ms && c.text == cue.text)
-        {
-            return;
+        for existing in &mut cues[start..end] {
+            if existing.start_ms == cue.start_ms
+                && existing.end_ms == cue.end_ms
+                && existing.text == cue.text
+            {
+                if !existing.is_styled() && cue.is_styled() {
+                    *existing = cue;
+                }
+                return;
+            }
         }
         cues.insert(end, cue);
     }
@@ -1814,14 +1820,8 @@ impl SyncverseApp {
             for (idx, t) in scanned.into_iter().enumerate() {
                 let ui_cues: Vec<crate::gui::subtitle_overlay::SubtitleCue> = t
                     .cues
-                    .into_iter()
-                    .map(|c| crate::gui::subtitle_overlay::SubtitleCue {
-                        start_ms: c.start.as_millis() as i64,
-                        end_ms: c.end.as_millis() as i64,
-                        text: c.text,
-                        style_spans: Vec::new(),
-                        alignment: None,
-                    })
+                    .iter()
+                    .map(crate::gui::subtitle_overlay::SubtitleCue::from)
                     .collect();
                 let is_ext = t.source == syncverse_common::subtitles::SubtitleSource::External;
                 self.subtitle_track_data.push(SubtitleTrack::with_format_and_origin(
@@ -1936,14 +1936,8 @@ impl SyncverseApp {
                         other => return Err(format!("Unsupported subtitle format: .{other}")),
                     };
                     let ui_cues: Vec<crate::gui::subtitle_overlay::SubtitleCue> = parsed_cues
-                        .into_iter()
-                        .map(|c| crate::gui::subtitle_overlay::SubtitleCue {
-                            start_ms: c.start.as_millis() as i64,
-                            end_ms: c.end.as_millis() as i64,
-                            text: c.text,
-                            style_spans: Vec::new(),
-                            alignment: None,
-                        })
+                        .iter()
+                        .map(crate::gui::subtitle_overlay::SubtitleCue::from)
                         .collect();
                     Ok(SubtitleTrack::with_format_and_origin(
                         track_id,

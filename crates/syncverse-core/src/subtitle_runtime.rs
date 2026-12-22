@@ -24,8 +24,9 @@ pub(crate) struct EmbeddedSubtitleDecoderEntry {
     pub(crate) decoder: UniversalSubtitleDecoder,
 }
 
-/// Converts a slice of in-tree [`CommonSubtitleTrack`] objects into UI overlay tracks.
-pub(crate) fn to_ui_subtitle_tracks(tracks: &[CommonSubtitleTrack]) -> Vec<UiSubtitleTrack> {
+/// Converts a slice of in-tree [`CommonSubtitleTrack`] objects into UI overlay tracks,
+/// preserving inline `style_spans` and optional ASS `\an1..9` `alignment` on every cue.
+pub fn to_ui_subtitle_tracks(tracks: &[CommonSubtitleTrack]) -> Vec<UiSubtitleTrack> {
     tracks
         .iter()
         .map(|track| {
@@ -33,13 +34,7 @@ pub(crate) fn to_ui_subtitle_tracks(tracks: &[CommonSubtitleTrack]) -> Vec<UiSub
                 .cues
                 .iter()
                 .filter(|cue| !cue.text.is_empty())
-                .map(|cue| {
-                    UiSubtitleCue::new(
-                        cue.start.as_millis() as i64,
-                        cue.end.as_millis() as i64,
-                        cue.text.clone(),
-                    )
-                })
+                .map(to_ui_subtitle_cue)
                 .collect();
             UiSubtitleTrack::with_format_and_origin(
                 track.id,
@@ -53,14 +48,11 @@ pub(crate) fn to_ui_subtitle_tracks(tracks: &[CommonSubtitleTrack]) -> Vec<UiSub
         .collect()
 }
 
-/// Converts an in-tree [`CommonSubtitleCue`] into a UI [`UiSubtitleCue`].
+/// Converts an in-tree [`CommonSubtitleCue`] into a UI [`UiSubtitleCue`], preserving
+/// inline `style_spans` (bold/italic/underline/RGBA color) and optional `\an1..9` `alignment`.
 #[inline]
-pub(crate) fn to_ui_subtitle_cue(cue: &CommonSubtitleCue) -> UiSubtitleCue {
-    UiSubtitleCue::new(
-        cue.start.as_millis() as i64,
-        cue.end.as_millis() as i64,
-        cue.text.clone(),
-    )
+pub fn to_ui_subtitle_cue(cue: &CommonSubtitleCue) -> UiSubtitleCue {
+    UiSubtitleCue::from(cue)
 }
 
 /// Builds a [`UniversalSubtitleDecoder`] for each embedded subtitle stream in `track_infos`.

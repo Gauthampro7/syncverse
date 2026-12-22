@@ -445,3 +445,64 @@ fn test_sidebar_export_button_emits_slash_command() {
         .expect("Clicking Export must send ExecuteSlashCommand");
     assert_eq!(cmd, PlayerCommand::ExecuteSlashCommand("/export md".to_string()));
 }
+
+#[test]
+fn test_common_styled_subtitle_cue_forwards_to_overlay_painter() {
+    use syncverse_common::subtitles::{SubtitleCue as CommonCue, SubtitleTextSpan};
+    use syncverse_common::time::MediaTime;
+
+    let common_cue = CommonCue::new_styled(
+        MediaTime::from_millis(1_000),
+        MediaTime::from_millis(4_000),
+        "Bold Yellow Italic",
+        vec![
+            SubtitleTextSpan {
+                text: "Bold Yellow ".to_string(),
+                bold: true,
+                italic: false,
+                underline: false,
+                color_rgba: Some([255, 255, 0, 255]),
+            },
+            SubtitleTextSpan {
+                text: "Italic".to_string(),
+                bold: false,
+                italic: true,
+                underline: true,
+                color_rgba: None,
+            },
+        ],
+        Some(8),
+    );
+
+    let ui_cue = SubtitleCue::from(&common_cue);
+    assert_eq!(ui_cue.start_ms, 1_000);
+    assert_eq!(ui_cue.end_ms, 4_000);
+    assert_eq!(ui_cue.alignment, Some(8));
+    assert!(ui_cue.is_styled());
+    assert_eq!(ui_cue.style_spans.len(), 2);
+    assert!(ui_cue.style_spans[0].bold);
+    assert_eq!(ui_cue.style_spans[0].color, Some([255, 255, 0, 255]));
+    assert!(ui_cue.style_spans[1].italic);
+    assert!(ui_cue.style_spans[1].underline);
+
+    let ctx = Context::default();
+    let video_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let overlay = SubtitleOverlay::new();
+    let mut rendered_rect = None;
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(video_rect),
+            ..Default::default()
+        },
+        |ui| {
+            rendered_rect = overlay.render_cue_with_painter(ui.painter(), video_rect, &ui_cue);
+        },
+    );
+    out.textures_delta.clear();
+    let r = rendered_rect.expect("forwarded styled cue must render via render_cue_with_painter");
+    assert!(video_rect.contains_rect(r));
+    assert!(
+        r.center().y < video_rect.center().y,
+        "forwarded \\an8 alignment must anchor cue in top half of video_rect"
+    );
+}

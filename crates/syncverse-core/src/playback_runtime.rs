@@ -15,9 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
-    commands::parse_vote_command, format_help, format_sync_status_report, format_timecode,
-    ActivePoll, ChatDeduplicator, ChatRecord, ChatStore, DispatchAction, ParsedSlashCommand,
-    RoomAnnouncement, SearchResult, SlashCommandParser, SyncDiagnostics,
+    commands::{parse_export_command, parse_vote_command},
+    format_help, format_sync_status_report, format_timecode, ActivePoll, ChatDeduplicator,
+    ChatRecord, ChatStore, DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement,
+    SearchResult, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
@@ -125,6 +126,26 @@ pub fn compute_playback_idle_timeout(
     }
 }
 
+/// Parses a persisted ReplayGain mode string (`"off"`, `"track"`, or `"album"`) into a
+/// [`ReplayGainMode`], defaulting to [`ReplayGainMode::Track`] when unset or unrecognized.
+#[inline]
+pub fn parse_replay_gain_mode(mode: &str) -> ReplayGainMode {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "off" => ReplayGainMode::Off,
+        "album" => ReplayGainMode::Album,
+        _ => ReplayGainMode::Track,
+    }
+}
+
+/// Loads the user's persisted [`ReplayGainMode`] from [`Settings::replay_gain_mode`].
+#[inline]
+fn load_persisted_replay_gain_mode(user_dirs: Option<&UserDirs>) -> ReplayGainMode {
+    let settings = user_dirs
+        .map(|d| Settings::load(&d.settings_path()))
+        .unwrap_or_default();
+    parse_replay_gain_mode(settings.replay_gain_mode())
+}
+
 /// Computes the linear ReplayGain / EBU R128 loudness normalization multiplier from optional
 /// track-level and container-level [`ReplayGainTags`].
 ///
@@ -230,6 +251,13 @@ pub enum HostLostDecision {
         /// Authoritative timeline snapshot to seed [`HostServer::seed_from_migration`].
         timeline: MigrationTimelineSnapshot,
     },
+    /// Another surviving peer won the election and has a known host-observed UDP endpoint.
+    ReconnectToNewHost {
+        /// Observed UDP endpoint of the newly elected host.
+        new_host_addr: SocketAddr,
+        /// Human-readable display name of the newly elected host.
+        new_host_name: String,
+    },
     /// Local peer should fall back cleanly to standalone solo playback.
     FallbackToSolo {
         /// Concise user-facing status message explaining the fallback.
@@ -240,15 +268,46 @@ pub enum HostLostDecision {
 /// Evaluates deterministic watch-party host migration on [`ConnectFailReason::HostLost`]
 /// using [`elect_next_host`] and [`HostMigrationPlan`].
 ///
-/// Builds the candidate set from remote `peer_statuses` (excluding outgoing host `client_id == 0`)
-/// plus the local peer. Returns [`HostLostDecision::PromoteToHost`] only when at least one other
-/// surviving peer exists and the local peer wins the deterministic election; otherwise returns
-/// [`HostLostDecision::FallbackToSolo`].
+/// Builds remote candidates from `peer_statuses` via [`HostCandidate::from_peer_status`]
+/// (excluding outgoing host `client_id == 0`) plus the local peer. Returns:
+/// - [`HostLostDecision::PromoteToHost`] when at least one other surviving peer exists and the
+///   local peer wins the deterministic election.
+/// - [`HostLostDecision::ReconnectToNewHost`] when another peer wins and carries a known
+///   `observed_addr`.
+/// - [`HostLostDecision::FallbackToSolo`] when no other peers remain or the elected successor
+///   has no known endpoint address.
 pub fn evaluate_host_lost_migration(
     local_client_id: u32,
     local_username: &str,
     local_addr: Option<SocketAddr>,
     local_has_media: bool,
+    peer_statuses: &HashMap<u32, PeerStatusPayload>,
+    previous_host_epoch: Option<u32>,
+    timeline: MigrationTimelineSnapshot,
+) -> HostLostDecision {
+    evaluate_host_lost_migration_with_metrics(
+        local_client_id,
+        local_username,
+        local_addr,
+        local_has_media,
+        0,
+        NatMapping::Unknown,
+        peer_statuses,
+        previous_host_epoch,
+        timeline,
+    )
+}
+
+/// Evaluates deterministic watch-party host migration on [`ConnectFailReason::HostLost`] with
+/// explicit local RTT and NAT mapping measurements for fair comparison against remote peers.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_host_lost_migration_with_metrics(
+    local_client_id: u32,
+    local_username: &str,
+    local_addr: Option<SocketAddr>,
+    local_has_media: bool,
+    local_rtt_ms: u64,
+    local_nat_mapping: NatMapping,
     peer_statuses: &HashMap<u32, PeerStatusPayload>,
     previous_host_epoch: Option<u32>,
     timeline: MigrationTimelineSnapshot,
@@ -259,14 +318,13 @@ pub fn evaluate_host_lost_migration(
     for status in peer_statuses.values() {
         if status.client_id != 0 && status.client_id != local_client_id {
             other_peers += 1;
-            candidates.push(HostCandidate::new(
-                status.client_id,
-                status.username.clone(),
-                None,
-                0,
-                NatMapping::Unknown,
-                status.has_media,
-            ));
+            let mut candidate = HostCandidate::from_peer_status(status);
+            // Legacy/un-relayed PeerStatusPayload::with_hash carries all-zero migration fields;
+            // normalize those to Unknown so they do not falsely outrank peers with real tiers.
+            if status.observed_addr.is_none() && status.rtt_ms == 0 && status.nat_tier == 0 {
+                candidate.nat_mapping = NatMapping::Unknown;
+            }
+            candidates.push(candidate);
         }
     }
 
@@ -277,14 +335,34 @@ pub fn evaluate_host_lost_migration(
         };
     }
 
-    candidates.push(HostCandidate::new(
-        local_client_id,
-        local_username.to_string(),
-        local_addr,
-        0,
-        NatMapping::Unknown,
-        local_has_media,
-    ));
+    let local_candidate = if let Some(local_status) = peer_statuses.get(&local_client_id) {
+        let mut candidate = HostCandidate::from_peer_status(local_status);
+        if local_status.observed_addr.is_none()
+            && local_status.rtt_ms == 0
+            && local_status.nat_tier == 0
+        {
+            candidate.nat_mapping = local_nat_mapping;
+            candidate.rtt_ms = local_rtt_ms;
+        }
+        if candidate.addr.is_none() {
+            candidate.addr = local_addr;
+        }
+        if candidate.username.is_empty() {
+            candidate.username = local_username.to_string();
+        }
+        candidate.has_media = local_has_media;
+        candidate
+    } else {
+        HostCandidate::new(
+            local_client_id,
+            local_username.to_string(),
+            local_addr,
+            local_rtt_ms,
+            local_nat_mapping,
+            local_has_media,
+        )
+    };
+    candidates.push(local_candidate);
 
     let elected_id = elect_next_host(&candidates);
     let plan = HostMigrationPlan::new(
@@ -296,21 +374,29 @@ pub fn evaluate_host_lost_migration(
 
     if elected_id == Some(local_client_id) && plan.is_local_elected(local_client_id) {
         HostLostDecision::PromoteToHost { plan, timeline }
+    } else if let Some(nominee) = plan.current_nominee() {
+        let new_host_name = if nominee.username.is_empty() {
+            format!("Peer #{}", nominee.client_id)
+        } else {
+            nominee.username.clone()
+        };
+        if let Some(new_host_addr) = nominee.addr {
+            HostLostDecision::ReconnectToNewHost {
+                new_host_addr,
+                new_host_name,
+            }
+        } else {
+            HostLostDecision::FallbackToSolo {
+                reason_message: format!(
+                    "Host lost — {new_host_name} elected as next host; returned to solo playback."
+                ),
+            }
+        }
     } else {
-        let successor_label = plan
-            .current_nominee()
-            .map(|c| {
-                if c.username.is_empty() {
-                    format!("Peer #{}", c.client_id)
-                } else {
-                    c.username.clone()
-                }
-            })
-            .unwrap_or_else(|| "another peer".to_string());
         HostLostDecision::FallbackToSolo {
-            reason_message: format!(
-                "Host lost — {successor_label} elected as next host; returned to solo playback."
-            ),
+            reason_message:
+                "Host lost — another peer elected as next host; returned to solo playback."
+                    .to_string(),
         }
     }
 }
@@ -1269,9 +1355,9 @@ impl PlaybackSession {
         })
     }
 
-    /// Computes the ReplayGain linear multiplier (`ReplayGainMode::Track` when tags exist,
-    /// unity `1.0` otherwise) for the currently selected audio track.
-    fn active_audio_replay_gain(&self) -> f32 {
+    /// Computes the ReplayGain linear multiplier under `mode` (unity `1.0` when `Off` or when
+    /// no loudness tags exist) for the currently selected audio track.
+    fn active_audio_replay_gain(&self, mode: ReplayGainMode) -> f32 {
         let track_rg = self
             .audio_track_id
             .and_then(|id| self.available_audio_tracks.iter().find(|t| t.track_id == id))
@@ -1280,7 +1366,7 @@ impl PlaybackSession {
         compute_session_replay_gain_linear(
             track_rg,
             self.container_replay_gain.as_ref(),
-            ReplayGainMode::Track,
+            mode,
         )
     }
 
@@ -2570,6 +2656,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 });
                             }
                             let _ = event_tx.send(UiEvent::ChaptersDiscovered(new_session.chapters.clone()));
+                            let cover_art = new_session
+                                .demuxer
+                                .attached_pic()
+                                .map(Arc::<[u8]>::from);
+                            let _ = event_tx.send(UiEvent::CoverArtDiscovered(cover_art));
                             let active_audio_track = new_session
                                 .audio_track_id
                                 .and_then(|id| {
@@ -2585,8 +2676,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     name: format_track_info(at),
                                 });
                             }
+                            let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                new_session.active_audio_replay_gain(),
+                                new_session.active_audio_replay_gain(rg_mode),
                             ));
 
                             session = Some(new_session);
@@ -3125,6 +3217,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     current_media_hash = [0u8; 32];
                     video_ring_starved_since = None;
                     is_video_buffering = false;
+                    let _ = event_tx.send(UiEvent::CoverArtDiscovered(None));
                     last_published_snapshot.playback_state &= !(SNAPSHOT_FLAG_LOCAL_READY
                         | SNAPSHOT_FLAG_LOOP_ENABLED
                         | SNAPSHOT_FLAG_GATE_BLOCKED);
@@ -3313,8 +3406,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                                let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                                 let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                    sess.active_audio_replay_gain(),
+                                    sess.active_audio_replay_gain(rg_mode),
                                 ));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
@@ -3357,8 +3451,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_audio_generation = current_audio_generation.wrapping_add(1);
                             let _ = audio_tx.send(AudioWorkerCommand::Reset);
                             let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                            let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                sess.active_audio_replay_gain(),
+                                sess.active_audio_replay_gain(rg_mode),
                             ));
                             let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
@@ -3540,6 +3635,67 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         .unwrap_or(0);
                     let media_ms = clock.current_pts(now).max(0.0) as u64;
                     let trimmed_cmd = text.trim();
+
+                    // Local chat transcript export via `/export [md|json]`
+                    if let Some(export_res) = parse_export_command(trimmed_cmd) {
+                        match export_res {
+                            Ok(format) => {
+                                let state_dir = user_dirs
+                                    .as_ref()
+                                    .map(|d| d.state.clone())
+                                    .unwrap_or_else(std::env::temp_dir);
+                                let _ = std::fs::create_dir_all(&state_dir);
+                                let epoch_secs = wall_ms / 1000;
+                                let ext = match format {
+                                    ExportFormat::Markdown => "md",
+                                    ExportFormat::Json => "json",
+                                };
+                                let export_path =
+                                    state_dir.join(format!("syncverse_chat_{epoch_secs}.{ext}"));
+                                let message_count = chat_store.record_count();
+                                match chat_store.export_to_path(&export_path, format) {
+                                    Ok(_bytes) => {
+                                        let msg = format!(
+                                            "Exported {} chat message{} to {}",
+                                            message_count,
+                                            if message_count == 1 { "" } else { "s" },
+                                            export_path.display()
+                                        );
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                    Err(err) => {
+                                        let err_msg = format!("❌ Chat export failed: {err}");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: err_msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &err_msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {err}");
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: err_msg.clone(),
+                                    timestamp: now,
+                                });
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
 
                     // Local full-text chat search via ChatStore's InvertedIndexFts
                     if let Some(rest) = trimmed_cmd
@@ -5554,11 +5710,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         .map(|rs| rs.seq)
                                         .unwrap_or(0),
                                 };
-                                match evaluate_host_lost_migration(
+                                match evaluate_host_lost_migration_with_metrics(
                                     client.client_id(),
                                     local_username,
                                     client.local_addr().ok(),
                                     session.is_some(),
+                                    client.median_rtt_ms(),
+                                    NatMapping::Unknown,
                                     client.peer_statuses(),
                                     client.host_epoch(),
                                     timeline,
@@ -5703,6 +5861,41 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                 reset_party_to_none = true;
                                             }
                                         }
+                                    }
+                                    HostLostDecision::ReconnectToNewHost {
+                                        new_host_addr,
+                                        new_host_name,
+                                    } => {
+                                        client.migrate_host(new_host_addr);
+                                        *host_username = new_host_name.clone();
+                                        client_connect_addr = new_host_addr.to_string();
+                                        client_initial_connected_announced = false;
+                                        *initial_sync_locked = false;
+                                        nat_keepalive = nat_mux.as_ref().map(|mux| {
+                                            mux.start_keepalive(new_host_addr, KEEPALIVE_INTERVAL)
+                                        });
+                                        let msg = format!(
+                                            "🔄 Host lost — reconnecting to new host {new_host_name} ({new_host_addr})..."
+                                        );
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now_conn,
+                                        });
+                                        let wall_ms = SystemTime::now()
+                                            .duration_since(UNIX_EPOCH)
+                                            .map(|d| d.as_millis() as u64)
+                                            .unwrap_or(0);
+                                        let rec = ChatRecord::new_text(
+                                            wall_ms,
+                                            current_pts,
+                                            [0u8; 16],
+                                            "System".to_string(),
+                                            &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                        let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                            state: PartyConnectionState::Connecting,
+                                        });
                                     }
                                     HostLostDecision::FallbackToSolo { reason_message } => {
                                         let _ = event_tx.send(UiEvent::HudNotification {

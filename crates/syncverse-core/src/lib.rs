@@ -24,8 +24,11 @@ pub use coordinator::{MediaInfo, PartyRole, PlayerCoordinator};
 pub use error::CoreError;
 pub use interactive::{InteractivePlayer, PlayerInputMode};
 pub use playback_runtime::{
-    compute_playback_idle_timeout, compute_session_replay_gain_linear, launch_desktop_player_app,
-    run_audio_sink_worker_with_sink, run_playback_worker, AudioWorkerCommand, VIDEO_RING_CAPACITY,
+    compute_playback_idle_timeout, compute_session_replay_gain_linear,
+    evaluate_host_lost_migration, evaluate_host_lost_migration_with_metrics,
+    launch_desktop_player_app, parse_replay_gain_mode, run_audio_sink_worker_with_sink,
+    run_playback_worker, AudioWorkerCommand, HostLostDecision, VIDEO_RING_CAPACITY,
 };
+pub use subtitle_runtime::{to_ui_subtitle_cue, to_ui_subtitle_tracks};
 pub use syncverse_common::normalize_target_path;
 

@@ -227,7 +227,8 @@ pub enum UiEvent {
     },
     /// Discovered subtitle track data with full parsed cues.
     SubtitleDataDiscovered(Vec<crate::gui::subtitle_overlay::SubtitleTrack>),
-    /// Streaming subtitle cue dynamically demuxed from container bitstream.
+    /// Streaming subtitle cue dynamically demuxed from container bitstream, preserving inline
+    /// [`crate::gui::subtitle_overlay::StyledSpan`] runs and optional ASS `\an1..9` alignment.
     SubtitleCueDemuxed(crate::gui::subtitle_overlay::SubtitleCue),
     /// Discovered audio streams with detailed channel, codec, and sample rate metadata.
     AudioDataDiscovered(Vec<crate::gui::dialogs::AudioTrackItem>),
@@ -313,11 +314,17 @@ mod tests {
                 vec![crate::gui::subtitle_overlay::SubtitleCue::new(100, 500, "Test")],
             ),
         ]);
-        let sub_cue = UiEvent::SubtitleCueDemuxed(crate::gui::subtitle_overlay::SubtitleCue::new(
-            600,
-            1200,
-            "Streamed",
-        ));
+        let sub_cue = UiEvent::SubtitleCueDemuxed(
+            crate::gui::subtitle_overlay::SubtitleCue::new(600, 1200, "Streamed")
+                .with_alignment(Some(8))
+                .with_style_spans(vec![crate::gui::subtitle_overlay::StyledSpan {
+                    text: "Streamed".to_string(),
+                    bold: true,
+                    italic: false,
+                    underline: true,
+                    color: Some([255, 255, 0, 255]),
+                }]),
+        );
 
         let audio_data = UiEvent::AudioDataDiscovered(vec![crate::gui::dialogs::AudioTrackItem::new(
             0,
