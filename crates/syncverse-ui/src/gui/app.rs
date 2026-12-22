@@ -196,6 +196,11 @@ pub struct SyncverseApp {
     mismatch_banner_dismissed_key: Option<MismatchBannerKey>,
     cached_audio_spec_key: Option<(String, Option<u32>, Option<u64>)>,
     cached_audio_spec_label: String,
+    pending_cover_art: Option<Arc<[u8]>>,
+    cover_art_texture: Option<egui::TextureHandle>,
+    cached_recent_progress: Vec<Option<(u64, u64)>>,
+    is_mini_player: bool,
+    pre_mini_window_size: Option<egui::Vec2>,
 }
 
 /// Backwards-compatible type alias for [`SyncverseApp`].
@@ -297,6 +302,11 @@ impl Default for SyncverseApp {
             mismatch_banner_dismissed_key: None,
             cached_audio_spec_key: None,
             cached_audio_spec_label: String::new(),
+            pending_cover_art: None,
+            cover_art_texture: None,
+            cached_recent_progress: Vec::new(),
+            is_mini_player: false,
+            pre_mini_window_size: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -511,6 +521,11 @@ impl SyncverseApp {
             mismatch_banner_dismissed_key: None,
             cached_audio_spec_key: None,
             cached_audio_spec_label: String::new(),
+            pending_cover_art: None,
+            cover_art_texture: None,
+            cached_recent_progress: Vec::new(),
+            is_mini_player: false,
+            pre_mini_window_size: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -518,6 +533,7 @@ impl SyncverseApp {
         if let Ok(dirs) = syncverse_common::userdata::UserDirs::from_env() {
             app.load_settings_from_dirs(&dirs);
         }
+        app.refresh_recent_resume_progress();
         if let Some(qpath) = crate::gui::playlist::default_queue_path() {
             let _ = app.playlist_manager.restore_queue(&qpath);
         }
@@ -628,6 +644,11 @@ impl SyncverseApp {
             mismatch_banner_dismissed_key: None,
             cached_audio_spec_key: None,
             cached_audio_spec_label: String::new(),
+            pending_cover_art: None,
+            cover_art_texture: None,
+            cached_recent_progress: Vec::new(),
+            is_mini_player: false,
+            pre_mini_window_size: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -649,6 +670,83 @@ impl SyncverseApp {
             || self.effects_dialog.is_open
             || self.jump_time_dialog.is_open
             || self.preferences_dialog.is_open
+    }
+
+    /// Returns `true` if Mini-Player / Always-On-Top PiP mode is currently active.
+    pub fn is_mini_player(&self) -> bool {
+        self.is_mini_player
+    }
+
+    /// Toggles Mini-Player / Always-On-Top compact 16:9 PiP mode (`Ctrl+Shift+M`).
+    pub fn toggle_mini_player(&mut self, ctx: &Context) {
+        let now = Instant::now();
+        if !self.is_mini_player {
+            if self.controls_state.is_fullscreen {
+                self.controls_state.is_fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            let prev_size = ctx
+                .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+                .filter(|s| s.x > 0.0 && s.y > 0.0)
+                .unwrap_or_else(|| egui::vec2(1280.0, 720.0));
+            self.pre_mini_window_size = Some(prev_size);
+            self.is_mini_player = true;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(440.0, 248.0)));
+            self.osd_overlay
+                .show_notification("Mini-Player (On Top) — Ctrl+Shift+M to exit".to_string(), now);
+        } else {
+            self.is_mini_player = false;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            if let Some(prev_size) = self.pre_mini_window_size.take() {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(prev_size));
+            }
+            self.osd_overlay
+                .show_notification("Standard Window".to_string(), now);
+        }
+    }
+
+    /// Loads cached `(pos_ms, dur_ms)` resume progress for each recent file once from disk.
+    fn refresh_recent_resume_progress(&mut self) {
+        self.cached_recent_progress.clear();
+        let Ok(dirs) = syncverse_common::userdata::UserDirs::from_env() else {
+            return;
+        };
+        let store = syncverse_common::userdata::ResumeStore::load(&dirs.resume_path());
+        if store.is_empty() {
+            self.cached_recent_progress
+                .resize(self.recent_files.recent_paths.len(), None);
+            return;
+        }
+        self.cached_recent_progress = self
+            .recent_files
+            .recent_paths
+            .iter()
+            .map(|path| {
+                let key = syncverse_common::userdata::FileKey::from_path(path).ok()?;
+                let entry = store.get(&key)?;
+                (entry.dur_ms > 0 && entry.pos_ms > 0).then_some((entry.pos_ms, entry.dur_ms))
+            })
+            .collect();
+    }
+
+    /// Decodes newly discovered cover art bytes once into a cached `egui::TextureHandle`.
+    fn upload_pending_cover_art(&mut self, ctx: &Context) {
+        let Some(bytes) = self.pending_cover_art.take() else {
+            return;
+        };
+        if let Ok(decoded) = image::load_from_memory(&bytes) {
+            let rgba = decoded.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            if size[0] > 0 && size[1] > 0 {
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                self.cover_art_texture = Some(ctx.load_texture(
+                    "syncverse_cover_art",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
     }
 
     /// Returns a reference to the active OSD HUD overlay.
@@ -1635,7 +1733,10 @@ impl SyncverseApp {
             syncverse_codecs::thumbnail::ThumbnailConfig::default(),
         ));
         self.resume_banner = None;
+        self.pending_cover_art = None;
+        self.cover_art_texture = None;
         self.recent_files.add_file(&path);
+        self.refresh_recent_resume_progress();
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
         self.current_file = Some(path.clone());
         let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("Media");
@@ -1718,6 +1819,8 @@ impl SyncverseApp {
                         start_ms: c.start.as_millis() as i64,
                         end_ms: c.end.as_millis() as i64,
                         text: c.text,
+                        style_spans: Vec::new(),
+                        alignment: None,
                     })
                     .collect();
                 let is_ext = t.source == syncverse_common::subtitles::SubtitleSource::External;
@@ -1838,6 +1941,8 @@ impl SyncverseApp {
                             start_ms: c.start.as_millis() as i64,
                             end_ms: c.end.as_millis() as i64,
                             text: c.text,
+                            style_spans: Vec::new(),
+                            alignment: None,
                         })
                         .collect();
                     Ok(SubtitleTrack::with_format_and_origin(
@@ -2130,6 +2235,15 @@ impl SyncverseApp {
                 UiEvent::ChaptersDiscovered(chapters) => {
                     self.controls_state.chapters = chapters;
                 }
+                UiEvent::CoverArtDiscovered(bytes) => match bytes {
+                    Some(data) => {
+                        self.pending_cover_art = Some(data);
+                    }
+                    None => {
+                        self.pending_cover_art = None;
+                        self.cover_art_texture = None;
+                    }
+                },
                 UiEvent::BookmarksUpdated(bookmarks) => {
                     self.bookmarks = bookmarks;
                 }
@@ -2414,7 +2528,9 @@ impl SyncverseApp {
         } else {
             false
         };
-        let has_focus = ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused().is_some());
+        // Only block fullscreen auto-hide while a text input actually wants keyboard input;
+        // clicking Play/Pause or volume leaves non-text widget focus in memory and must not stall auto-hide.
+        let has_focus = ctx.egui_wants_keyboard_input();
 
         if any_modal
             || is_dragging
@@ -2469,6 +2585,8 @@ impl SyncverseApp {
             } else if self.controls_state.is_fullscreen {
                 self.controls_state.is_fullscreen = false;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            } else if self.is_mini_player {
+                self.toggle_mini_player(&ctx);
             }
         }
 
@@ -2483,6 +2601,9 @@ impl SyncverseApp {
         // 4. Global keyboard shortcuts (suppressed if typing in any TextEdit or any modal dialog is open)
         let has_text_focus = ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused().is_some());
         if !has_text_focus && !self.is_any_modal_open() {
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M)) {
+                self.toggle_mini_player(&ctx);
+            }
             if ctx.input(|i| {
                 (!i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::F))
                     || i.key_pressed(egui::Key::F11)
@@ -3335,8 +3456,8 @@ impl SyncverseApp {
             }
         }
 
-        // 8. Top Menu Bar (hidden in fullscreen if controls auto-hidden)
-        if self.controls_state.is_visible(now) {
+        // 8. Top Menu Bar (hidden in fullscreen if controls auto-hidden, or in mini-player mode)
+        if !self.is_mini_player && self.controls_state.is_visible(now) {
             egui::Panel::top("top_menu_bar").show(ui, |ui| {
                 egui::menu::MenuBar::new().ui(ui, |ui| {
                     // --- FILE MENU ---
@@ -4073,7 +4194,7 @@ impl SyncverseApp {
         } else {
             None
         };
-        if !self.controls_state.is_fullscreen || self.controls_state.is_visible(now) {
+        if !self.is_mini_player && (!self.controls_state.is_fullscreen || self.controls_state.is_visible(now)) {
             self.sidebar_state.suppress_floating_handle =
                 self.is_any_modal_open() || (self.controls_state.is_fullscreen && !self.controls_state.is_visible(now));
             self.sidebar_state.show(ui, &snapshot, &self.chat_records, &self.command_tx);
@@ -4319,6 +4440,7 @@ impl SyncverseApp {
                 } else {
                     false
                 };
+                self.upload_pending_cover_art(&ctx);
                 let audio_now_playing = if duration_ms > 0 && !has_video_frame && !is_loading {
                     let audio_filename = self
                         .current_file
@@ -4334,6 +4456,7 @@ impl SyncverseApp {
                         } else {
                             None
                         },
+                        cover_texture: self.cover_art_texture.as_ref().map(|t| t.id()),
                     })
                 } else {
                     None
@@ -4341,6 +4464,7 @@ impl SyncverseApp {
 
                 let hub_ctx = WelcomeHubContext {
                     recent_files: &self.recent_files.recent_paths,
+                    recent_progress: &self.cached_recent_progress,
                     loading_filename: self.is_loading_file.as_ref().map(|(n, _)| n.as_str()),
                     host_watching_prompt: if has_host_prompt {
                         Some(self.cached_host_watching_label.as_str())
@@ -4707,7 +4831,22 @@ impl SyncverseApp {
                     let sub_pts_ms = self
                         .controls_state
                         .effective_position_ms(snapshot.media_position_pts / 1_000_000, now);
-                    if let Some(active_text) = self.current_active_subtitle(sub_pts_ms) {
+                    if let Some(track_idx) = self.subtitle_track_index {
+                        let query_ms = (sub_pts_ms as i64).saturating_sub(self.subtitle_delay_ms);
+                        let cues = if track_idx < self.subtitle_track_data.len() {
+                            &self.subtitle_track_data[track_idx].cues
+                        } else {
+                            &self.active_subtitle_cues
+                        };
+                        let styled_cues = find_active_cues(cues, query_ms);
+                        if styled_cues.iter().any(|c| c.is_styled()) {
+                            for cue in styled_cues {
+                                self.subtitle_overlay.render_cue(ui, video_rect, cue);
+                            }
+                        } else if let Some(active_text) = self.current_active_subtitle(sub_pts_ms) {
+                            self.subtitle_overlay.render(ui, video_rect, &active_text);
+                        }
+                    } else if let Some(active_text) = self.current_active_subtitle(sub_pts_ms) {
                         self.subtitle_overlay.render(ui, video_rect, &active_text);
                     }
                     if let Some((cache_key, bmp)) = self.current_active_bitmap_subtitle(sub_pts_ms) {
@@ -5209,6 +5348,16 @@ impl SyncverseApp {
             ui.close();
             self.controls_state.is_fullscreen = !self.controls_state.is_fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.controls_state.is_fullscreen));
+        }
+
+        let mini_label = if self.is_mini_player {
+            "✓ Mini-Player / Always-On-Top (Ctrl+Shift+M)"
+        } else {
+            "Mini-Player / Always-On-Top (Ctrl+Shift+M)"
+        };
+        if ui.button(mini_label).clicked() {
+            ui.close();
+            self.toggle_mini_player(ctx);
         }
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));

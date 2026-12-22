@@ -468,6 +468,7 @@ fn test_audio_only_now_playing_viewport_card() {
                     filename: "interstellar_ost.flac",
                     is_playing: true,
                     stream_spec: Some("FLAC · Stereo · 48.0 kHz"),
+                    cover_texture: None,
                 }),
                 ..Default::default()
             };

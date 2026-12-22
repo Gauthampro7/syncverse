@@ -4,6 +4,31 @@ use egui::{
     pos2, vec2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Ui, Vec2,
 };
 
+/// Inline styling attributes for a contiguous substring of a [`SubtitleCue`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StyledSpan {
+    /// Text slice belonging to this span.
+    pub text: String,
+    /// Bold emphasis flag (`<b>`, `\b1`).
+    pub bold: bool,
+    /// Italic emphasis flag (`<i>`, `\i1`).
+    pub italic: bool,
+    /// Underline decoration flag (`<u>`, `\u1`).
+    pub underline: bool,
+    /// Optional override foreground color (`[r, g, b, a]`).
+    pub color: Option<[u8; 4]>,
+}
+
+impl StyledSpan {
+    /// Creates a plain unstyled span with the given text.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// A timed subtitle cue representation for display timing and lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleCue {
@@ -13,6 +38,10 @@ pub struct SubtitleCue {
     pub end_ms: i64,
     /// Multiline or single-line subtitle text content.
     pub text: String,
+    /// Optional inline style spans (bold, italic, underline, foreground color).
+    pub style_spans: Vec<StyledSpan>,
+    /// Optional ASS numpad alignment (`1..=9`, where `2` is bottom-center and `8` is top-center).
+    pub alignment: Option<u8>,
 }
 
 impl SubtitleCue {
@@ -22,7 +51,27 @@ impl SubtitleCue {
             start_ms,
             end_ms,
             text: text.into(),
+            style_spans: Vec::new(),
+            alignment: None,
         }
+    }
+
+    /// Attaches inline style spans to this cue.
+    pub fn with_style_spans(mut self, style_spans: Vec<StyledSpan>) -> Self {
+        self.style_spans = style_spans;
+        self
+    }
+
+    /// Sets the ASS 9-point numpad alignment (`1..=9`).
+    pub fn with_alignment(mut self, alignment: Option<u8>) -> Self {
+        self.alignment = alignment;
+        self
+    }
+
+    /// Returns `true` if the cue carries rich styling or non-default alignment.
+    #[inline]
+    pub fn is_styled(&self) -> bool {
+        !self.style_spans.is_empty() || self.alignment.is_some()
     }
 
     /// Returns `true` if the cue is active at the specified presentation timestamp in milliseconds.
@@ -563,6 +612,202 @@ impl SubtitleOverlay {
         }
 
         // 10. Render high-contrast main subtitle text
+        clipped_painter.galley(text_pos, galley, self.config.text_color);
+
+        Some(pill_rect)
+    }
+
+    /// Renders a [`SubtitleCue`] anchored inside `video_rect`, supporting inline
+    /// [`StyledSpan`] formatting (bold/italic/underline/color) via [`egui::text::LayoutJob`]
+    /// and 9-point ASS numpad alignment (`\an1..9`). Falls back cleanly to plain-text
+    /// [`Self::render`] when the cue carries no style spans or explicit alignment.
+    pub fn render_cue(&self, ui: &mut Ui, video_rect: Rect, cue: &SubtitleCue) -> Option<Rect> {
+        if self.config.render_outside_video {
+            self.render_cue_with_painter(ui.painter(), video_rect, cue)
+        } else {
+            if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+                return None;
+            }
+            let clipped = ui.painter_at(video_rect);
+            self.render_cue_with_painter(&clipped, video_rect, cue)
+        }
+    }
+
+    /// Renders a [`SubtitleCue`] using an `egui::Painter`, applying inline styling and
+    /// 9-point ASS numpad positioning (`\an1..9`) clamped strictly inside `video_rect`.
+    pub fn render_cue_with_painter(
+        &self,
+        painter: &Painter,
+        video_rect: Rect,
+        cue: &SubtitleCue,
+    ) -> Option<Rect> {
+        if !cue.is_styled() {
+            return self.render_with_painter(painter, video_rect, &cue.text);
+        }
+        if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return None;
+        }
+
+        let font_size = self.compute_font_size(video_rect.height());
+        let max_wrap_width = (video_rect.width() * self.config.max_width_ratio
+            - self.config.pill_padding.x * 2.0)
+            .max(40.0);
+
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = max_wrap_width;
+
+        let mut has_visible_text = false;
+        if cue.style_spans.is_empty() {
+            let trimmed = cue.text.trim();
+            if !trimmed.is_empty() {
+                has_visible_text = true;
+                job.append(
+                    trimmed,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: self.config.text_color,
+                        ..Default::default()
+                    },
+                );
+            }
+        } else {
+            for span in &cue.style_spans {
+                if span.text.is_empty() {
+                    continue;
+                }
+                if !span.text.trim().is_empty() {
+                    has_visible_text = true;
+                }
+                let span_color = match span.color {
+                    Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
+                    None => self.config.text_color,
+                };
+                let span_font_size = if span.bold {
+                    (font_size * 1.04).min(self.config.max_font_size + 2.0)
+                } else {
+                    font_size
+                };
+                job.append(
+                    &span.text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(span_font_size),
+                        color: span_color,
+                        italics: span.italic,
+                        underline: if span.underline {
+                            Stroke::new(1.0, span_color)
+                        } else {
+                            Stroke::NONE
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+
+        if !has_visible_text {
+            return None;
+        }
+
+        let galley = painter.layout_job(job.clone());
+        let text_size = galley.size();
+        let pill_size = text_size + self.config.pill_padding * 2.0;
+
+        let pad_y = (video_rect.height() * self.config.bottom_padding_ratio).max(4.0);
+        let pad_x = (video_rect.width() * 0.04).max(4.0);
+
+        // ASS numpad grid:
+        //   7 (top-left)    8 (top-center)    9 (top-right)
+        //   4 (mid-left)    5 (mid-center)    6 (mid-right)
+        //   1 (bot-left)    2 (bot-center)    3 (bot-right)
+        let alignment = cue.alignment.unwrap_or(2);
+        let (desired_min_x, desired_min_y) = match alignment {
+            1 => (video_rect.left() + pad_x, video_rect.bottom() - pad_y - pill_size.y),
+            3 => (video_rect.right() - pad_x - pill_size.x, video_rect.bottom() - pad_y - pill_size.y),
+            4 => (video_rect.left() + pad_x, video_rect.center().y - pill_size.y * 0.5),
+            5 => (video_rect.center().x - pill_size.x * 0.5, video_rect.center().y - pill_size.y * 0.5),
+            6 => (video_rect.right() - pad_x - pill_size.x, video_rect.center().y - pill_size.y * 0.5),
+            7 => (video_rect.left() + pad_x, video_rect.top() + pad_y),
+            8 => (video_rect.center().x - pill_size.x * 0.5, video_rect.top() + pad_y),
+            9 => (video_rect.right() - pad_x - pill_size.x, video_rect.top() + pad_y),
+            _ => (video_rect.center().x - pill_size.x * 0.5, video_rect.bottom() - pad_y - pill_size.y),
+        };
+        let desired_max_x = desired_min_x + pill_size.x;
+        let desired_max_y = desired_min_y + pill_size.y;
+
+        let (pill_rect, clipped_painter) = if self.config.render_outside_video {
+            let r = Rect::from_min_max(
+                pos2(desired_min_x.round(), desired_min_y.round()),
+                pos2(desired_max_x.round(), desired_max_y.round()),
+            );
+            if r.width() <= 0.0 || r.height() <= 0.0 {
+                return None;
+            }
+            (r, painter.clone())
+        } else {
+            let r_min_x = desired_min_x.round().max(video_rect.left());
+            let r_max_x = desired_max_x.round().min(video_rect.right());
+            let r_min_y = desired_min_y.round().max(video_rect.top());
+            let r_max_y = desired_max_y.round().min(video_rect.bottom());
+            if r_min_x >= r_max_x || r_min_y >= r_max_y {
+                return None;
+            }
+            let r = Rect::from_min_max(pos2(r_min_x, r_min_y), pos2(r_max_x, r_max_y))
+                .intersect(video_rect);
+            if r.width() <= 0.0 || r.height() <= 0.0 {
+                return None;
+            }
+            (r, painter.with_clip_rect(video_rect))
+        };
+
+        let corner_radius = CornerRadius::same(self.config.pill_corner_radius);
+        clipped_painter.rect_filled(
+            pill_rect,
+            corner_radius,
+            self.config.pill_background_color,
+        );
+        if self.config.border_stroke != Stroke::NONE {
+            clipped_painter.rect_stroke(
+                pill_rect,
+                corner_radius,
+                self.config.border_stroke,
+                StrokeKind::Inside,
+            );
+        }
+
+        let text_pos = pos2(
+            (pill_rect.center().x - text_size.x / 2.0)
+                .max(pill_rect.left())
+                .round(),
+            (pill_rect.center().y - text_size.y / 2.0)
+                .max(pill_rect.top())
+                .round(),
+        );
+
+        if self.config.enable_shadow {
+            let mut shadow_job = job;
+            for section in &mut shadow_job.sections {
+                section.format.color = self.config.text_shadow_color;
+                section.format.underline = Stroke::NONE;
+            }
+            let shadow_galley = clipped_painter.layout_job(shadow_job);
+            const OUTLINE_OFFSETS: [Vec2; 5] = [
+                vec2(-1.0, 0.0),
+                vec2(1.0, 0.0),
+                vec2(0.0, -1.0),
+                vec2(0.0, 1.0),
+                vec2(1.5, 1.5),
+            ];
+            for offset in OUTLINE_OFFSETS {
+                clipped_painter.galley(
+                    text_pos + offset,
+                    shadow_galley.clone(),
+                    self.config.text_shadow_color,
+                );
+            }
+        }
+
         clipped_painter.galley(text_pos, galley, self.config.text_color);
 
         Some(pill_rect)

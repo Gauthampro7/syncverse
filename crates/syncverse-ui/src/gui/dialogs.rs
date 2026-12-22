@@ -869,6 +869,10 @@ impl ShortcutsDialog {
                             ui.label("Toggle Fullscreen Mode");
                             ui.end_row();
 
+                            ui.label(RichText::new("Ctrl + Shift + M").monospace().strong());
+                            ui.label("Toggle Mini-Player / Always-On-Top PiP Mode");
+                            ui.end_row();
+
                             ui.label(RichText::new("Esc").monospace().strong());
                             ui.label("Close Modal Dialog / Exit Fullscreen");
                             ui.end_row();

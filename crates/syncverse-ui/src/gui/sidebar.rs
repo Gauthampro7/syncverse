@@ -667,6 +667,14 @@ impl SidebarState {
                         self.search_query.clear();
                     }
                 }
+                if ui
+                    .small_button("⬇ Export")
+                    .on_hover_text("Export chat transcript to Markdown")
+                    .clicked()
+                {
+                    let _ = command_tx
+                        .send(PlayerCommand::ExecuteSlashCommand("/export md".to_string()));
+                }
             });
         });
 

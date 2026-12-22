@@ -1110,6 +1110,34 @@ impl PlaybackControlsBar {
             ));
         }
 
+        if !state.chapters.is_empty() && !is_compact {
+            let active_idx = state.chapters.iter().enumerate().rev().find(|(_, ch)| current_ms >= ch.start_ms).map(|(i, _)| i);
+            let menu_resp = left_ui.menu_button(
+                RichText::new("📑").size(13.0).color(style::TEXT_PRIMARY),
+                |ui| {
+                    ui.set_min_width(220.0);
+                    ui.label(RichText::new("Chapters").strong().small().color(style::TEXT_SECONDARY));
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("controls_chapters_popup_scroll")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (idx, ch) in state.chapters.iter().enumerate() {
+                                let is_active = active_idx == Some(idx);
+                                let ts = ControlsBarState::format_timestamp(ch.start_ms);
+                                let label = format!("{ts}  {}", ch.title);
+                                if ui.selectable_label(is_active, label).clicked() {
+                                    state.pending_seek_ms = Some((ch.start_ms, Instant::now()));
+                                    actions.push(ControlsBarAction::Seek(ch.start_ms));
+                                    ui.close();
+                                }
+                            }
+                        });
+                },
+            );
+            menu_resp.response.on_hover_text("Select Chapter");
+        }
+
         // 2. Measure exact left boundary and allocate strictly bounded right sub-UI
         let left_end_x = left_ui.min_rect().right().min(left_max_right);
         let gap = if bar_width < 180.0 { 4.0 } else { 8.0 };
@@ -1743,6 +1771,23 @@ impl PlaybackControlsBar {
         }
 
         let has_chapters = !state.chapters.is_empty();
+        if has_chapters {
+            ui.menu_button("📑 Chapters", |ui| {
+                ui.set_min_width(200.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("overflow_chapters_popup_scroll")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for ch in &state.chapters {
+                            let ts = ControlsBarState::format_timestamp(ch.start_ms);
+                            if ui.button(format!("{ts}  {}", ch.title)).clicked() {
+                                actions.push(ControlsBarAction::Seek(ch.start_ms));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        }
         if ui
             .add_enabled(has_chapters, egui::Button::new("⏪ Previous Chapter"))
             .on_disabled_hover_text("No chapters in this media")
