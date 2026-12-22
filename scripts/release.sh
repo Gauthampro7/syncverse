@@ -57,6 +57,20 @@ echo "Pushing commits and tags to origin..."
 git push origin main
 git push origin --tags
 
+# Optional post-push CI gate verification when GitHub CLI is available
+if command -v gh >/dev/null 2>&1; then
+    echo "Checking triggered CI workflow..."
+    RUN_ID=$(gh run list --workflow="CI & Quality Gate" --limit 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)
+    if [ -n "${RUN_ID}" ]; then
+        echo "Watching CI run ${RUN_ID}..."
+        gh run watch "${RUN_ID}" --exit-status
+    else
+        echo "  [WARN] Could not resolve CI run ID; check GitHub Actions manually."
+    fi
+else
+    echo "  [INFO] gh CLI not installed; skipping automatic CI watch."
+fi
+
 echo "=================================================="
 echo " [SUCCESS] Syncverse ${VERSION} released and deployed!"
 echo "=================================================="

@@ -49,6 +49,6 @@ gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 echo "=================================================="
 echo " [SUCCESS] Syncverse successfully installed!"
 echo " Binary:  ~/.local/bin/syncverse"
-echo " Launch:  syncverse play synthetic-mkv"
+echo " Launch:  syncverse  (or: syncverse <video.mkv>)"
 echo " Desktop: Press Super -> search 'Syncverse'"
 echo "=================================================="

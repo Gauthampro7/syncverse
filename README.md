@@ -14,7 +14,23 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
 - **Sub-Microsecond Lock-Free Threading**: UI, video decoding, audio pacing, and network synchronization run on completely isolated threads communicating via 128-byte cache-line aligned SPSC ring buffers and triple-buffered atomic snapshots (`PlayerUiSnapshot`).
 - **Deterministic Long-Distance Sync**: Perfect synchronization over high-RTT WAN links (250–400ms RTT, $\pm 30\text{ms}$ jitter) using RFC 5905 NTP 4-timestamp exchange, sliding-window minimum RTT filtering, discrete Proportional-Integral (PI) Phase-Locked Loop (PLL) micro-speed steering ($r \in [0.96, 1.04]$), and barrier-synchronized two-phase commit unpausing ($< 10\text{ms}$ peer alignment).
 - **Locally Persisted Dual-Temporal Smart Chat**: Crash-resilient append-only binary log storage (`syncplay_chat.bin`) with `0xAA55` framing, dual timestamps ($t_{\text{wall}}, t_{\text{media}}$), click-to-seek timestamp links, full-text search, and slash commands.
+- **v0.8 / v0.9 Desktop & Watch-Party Polish**: Late-joiner sync prompt, file-mismatch warning banner, Audio Now-Playing view with embedded cover art, styled subtitle rendering, Mini-Player PiP mode, Night Mode (dynamic audio compression / loudness balancing), lossless `/clip` export, and seekbar thumbnail previews.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
+
+---
+
+## 📥 Installation
+
+### Fedora Linux (Native Build & RPM Spec)
+Install dependencies and run the local installer script:
+```bash
+sudo dnf install rust cargo clang-devel ffmpeg-free-devel alsa-lib-devel desktop-file-utils
+./scripts/install_linux.sh
+```
+This builds the optimized release binary, installs `~/.local/bin/syncverse`, validates and installs the `.desktop` entry and scalable SVG icon, and refreshes desktop caches. For native RPM packaging, see [`packaging/linux/syncverse.spec`](packaging/linux/syncverse.spec).
+
+### Windows (Inno Setup Installer)
+Download `Syncverse-Setup-vX.Y.Z-x64.exe` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page (built automatically via `.github/workflows/release-windows.yml`) and run it. The installer bundles the required runtime DLLs, configures Windows App Paths, registers media file associations, and refreshes Explorer associations via `SHChangeNotify`.
 
 ---
 
