@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{ChatRecord, RoomAnnouncement};
 use syncverse_clock::MasterClock;
@@ -39,7 +39,11 @@ pub(crate) enum WatchPartyRole {
         /// Receiver for asynchronous UPnP port-mapping completion.
         upnp_rx: Option<Receiver<(Option<UpnpMappingGuard>, UpnpStatus)>>,
         /// Active UPnP lease guard released cleanly when leaving/shutting down.
-        _upnp_guard: Option<UpnpMappingGuard>,
+        upnp_guard: Option<UpnpMappingGuard>,
+        /// Last UPnP lease renewal error string already surfaced to the user (one-shot guard).
+        last_upnp_error: Option<String>,
+        /// Last timestamp when `upnp_guard.last_error()` was polled.
+        last_upnp_poll: Instant,
         /// Listening UDP port for UPnP notifications.
         upnp_port: u16,
         /// Optional room encryption session shared across peers.
@@ -48,6 +52,8 @@ pub(crate) enum WatchPartyRole {
         pending_commit_unpause_ms: Option<u64>,
         /// Whether phase-3 commit confirmation has been broadcast for the pending barrier.
         barrier_committed: bool,
+        /// Current authoritative room state broadcast sequence number (mirrors `HostServer`).
+        room_sequence: u64,
     },
     /// Watch-party client synchronized against a remote host server.
     Client {
@@ -173,7 +179,30 @@ pub(crate) fn send_client_peer_control(
     }
 }
 
-/// Polls non-blocking UPnP completion on the host without stalling playback or networking.
+/// Returns the current active watch-party room sequence number (`0` in solo playback).
+#[inline]
+pub(crate) fn current_room_sequence(party_role: &WatchPartyRole) -> u64 {
+    match party_role {
+        WatchPartyRole::Host { room_sequence, .. } => *room_sequence,
+        WatchPartyRole::Client { client, .. } => {
+            client.latest_room_state().map(|rs| rs.seq).unwrap_or(0)
+        }
+        WatchPartyRole::None => 0,
+    }
+}
+
+/// Broadcasts host room state and increments the mirrored authoritative `room_sequence` counter.
+#[inline]
+pub(crate) fn broadcast_host_room_state(server: &mut HostServer, room_sequence: &mut u64) {
+    *room_sequence = room_sequence.wrapping_add(1);
+    let _ = server.broadcast_room_state();
+}
+
+/// Interval between non-blocking checks of [`UpnpMappingGuard::last_error`].
+const UPNP_ERROR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Polls non-blocking UPnP completion and background lease-renewal errors on the host
+/// without stalling playback or networking.
 pub(crate) fn poll_host_upnp_status(
     party_role: &mut WatchPartyRole,
     clock: &MasterClock,
@@ -181,7 +210,9 @@ pub(crate) fn poll_host_upnp_status(
 ) -> bool {
     let WatchPartyRole::Host {
         upnp_rx,
-        _upnp_guard,
+        upnp_guard,
+        last_upnp_error,
+        last_upnp_poll,
         upnp_port,
         ..
     } = party_role
@@ -189,66 +220,145 @@ pub(crate) fn poll_host_upnp_status(
         return false;
     };
 
-    let Some(rx) = upnp_rx.as_ref() else {
+    if let Some(rx) = upnp_rx.as_ref() {
+        match rx.try_recv() {
+            Ok((guard, status)) => {
+                *upnp_guard = guard;
+                *last_upnp_error = None;
+                *last_upnp_poll = Instant::now();
+                let port = *upnp_port;
+                *upnp_rx = None;
+
+                let wall_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let current_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
+
+                match status {
+                    UpnpStatus::Active { external_ip, port } => {
+                        let upnp_msg = format!(
+                            "🌐 UPnP Port Forwarded: {}:{}",
+                            external_ip.as_deref().unwrap_or("WAN"),
+                            port
+                        );
+                        let upnp_rec = ChatRecord::new_text(
+                            wall_ms,
+                            current_pts,
+                            [0u8; 16],
+                            "System".to_string(),
+                            &upnp_msg,
+                        );
+                        let _ = event_tx.send(UiEvent::NewChatRecord(upnp_rec));
+                        let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
+                            is_mapped: true,
+                            external_ip,
+                            port,
+                            message: "Port mapped successfully".to_string(),
+                        });
+                    }
+                    UpnpStatus::Disabled { reason } => {
+                        let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
+                            is_mapped: false,
+                            external_ip: None,
+                            port,
+                            message: reason,
+                        });
+                    }
+                }
+                return true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let port = *upnp_port;
+                *upnp_rx = None;
+                let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
+                    is_mapped: false,
+                    external_ip: None,
+                    port,
+                    message: "UPnP worker disconnected".to_string(),
+                });
+                return true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    // Poll active lease guard periodically for background renewal failures (one-shot notice).
+    let Some(guard) = upnp_guard.as_ref() else {
         return false;
     };
+    let now = Instant::now();
+    if now.duration_since(*last_upnp_poll) < UPNP_ERROR_POLL_INTERVAL {
+        return false;
+    }
+    *last_upnp_poll = now;
 
-    match rx.try_recv() {
-        Ok((guard, status)) => {
-            *_upnp_guard = guard;
-            let port = *upnp_port;
-            *upnp_rx = None;
+    match guard.last_error() {
+        Some(err) => {
+            let err_text = err.to_string();
+            if last_upnp_error.as_deref() == Some(err_text.as_str()) {
+                return false;
+            }
+            *last_upnp_error = Some(err_text.clone());
 
+            let notice = format!(
+                "⚠️ UPnP lease renewal failed (port {}): {err_text}",
+                guard.port()
+            );
             let wall_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            let current_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
-
-            match status {
-                UpnpStatus::Active { external_ip, port } => {
-                    let upnp_msg = format!(
-                        "🌐 UPnP Port Forwarded: {}:{}",
-                        external_ip.as_deref().unwrap_or("WAN"),
-                        port
-                    );
-                    let upnp_rec = ChatRecord::new_text(
-                        wall_ms,
-                        current_pts,
-                        [0u8; 16],
-                        "System".to_string(),
-                        &upnp_msg,
-                    );
-                    let _ = event_tx.send(UiEvent::NewChatRecord(upnp_rec));
-                    let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
-                        is_mapped: true,
-                        external_ip,
-                        port,
-                        message: "Port mapped successfully".to_string(),
-                    });
-                }
-                UpnpStatus::Disabled { reason } => {
-                    let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
-                        is_mapped: false,
-                        external_ip: None,
-                        port,
-                        message: reason,
-                    });
-                }
-            }
-            true
-        }
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-            let port = *upnp_port;
-            *upnp_rx = None;
+            let current_pts = clock.current_pts(now).max(0.0) as u64;
+            let rec = ChatRecord::new_text(
+                wall_ms,
+                current_pts,
+                [0u8; 16],
+                "System".to_string(),
+                &notice,
+            );
+            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+            let _ = event_tx.send(UiEvent::HudNotification {
+                text: notice,
+                timestamp: now,
+            });
             let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
                 is_mapped: false,
-                external_ip: None,
-                port,
-                message: "UPnP worker disconnected".to_string(),
+                external_ip: guard.external_ip().map(str::to_string),
+                port: guard.port(),
+                message: format!("Lease renewal failed: {err_text}"),
             });
             true
         }
-        Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        None => {
+            if last_upnp_error.take().is_some() {
+                let notice = format!("🌐 UPnP lease renewal recovered (port {})", guard.port());
+                let wall_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let current_pts = clock.current_pts(now).max(0.0) as u64;
+                let rec = ChatRecord::new_text(
+                    wall_ms,
+                    current_pts,
+                    [0u8; 16],
+                    "System".to_string(),
+                    &notice,
+                );
+                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                let _ = event_tx.send(UiEvent::HudNotification {
+                    text: notice,
+                    timestamp: now,
+                });
+                let _ = event_tx.send(UiEvent::UpnpStatusUpdated {
+                    is_mapped: true,
+                    external_ip: guard.external_ip().map(str::to_string),
+                    port: guard.port(),
+                    message: "Port mapping renewed".to_string(),
+                });
+                return true;
+            }
+            false
+        }
     }
 }
