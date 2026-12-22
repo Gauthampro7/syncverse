@@ -173,9 +173,42 @@ pub enum PunchOutcome {
     Timeout,
 }
 
+/// Actionable diagnostics captured during a [`NatMux::punch`] / [`NatMux::punch_with_diagnostics`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PunchDiagnostics {
+    /// Total `SVPUNCH1` probe datagrams transmitted toward the peer.
+    pub probes_sent: u32,
+    /// Total `SVPUNCH1` probe datagrams received from the peer during the attempt.
+    pub peer_probes_received: u32,
+}
+
+impl PunchDiagnostics {
+    /// Returns a concise, actionable diagnostic message suitable for UI / logs when a punch times out.
+    pub fn describe(&self) -> String {
+        if self.peer_probes_received == 0 {
+            format!(
+                "sent {} probes, received 0 — symmetric NAT likely",
+                self.probes_sent
+            )
+        } else {
+            format!(
+                "sent {} probes, received {} — peer probes arrived without ack (firewall or asymmetric NAT)",
+                self.probes_sent, self.peer_probes_received
+            )
+        }
+    }
+}
+
+impl std::fmt::Display for PunchDiagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.describe())
+    }
+}
+
 struct PunchWait {
     nonce: u64,
     tx: Sender<()>,
+    peer_probes_received: u32,
 }
 
 struct StunWait {
@@ -188,6 +221,7 @@ struct MuxState {
     stun: HashMap<TransactionId, StunWait>,
     punch: HashMap<SocketAddr, PunchWait>,
     allowed: HashSet<SocketAddr>,
+    last_punch_diagnostics: Option<PunchDiagnostics>,
 }
 
 struct MuxInner {
@@ -300,12 +334,15 @@ impl NatMux {
         let mut value = [0u8; 8];
         value.copy_from_slice(&data[9..]);
         let value = u64::from_be_bytes(value);
-        let state = self.inner.state();
+        let mut state = self.inner.state();
         if !state.allowed.contains(&from) {
             return;
         }
         match kind {
             KIND_PROBE => {
+                if let Some(wait) = state.punch.get_mut(&from) {
+                    wait.peer_probes_received = wait.peer_probes_received.saturating_add(1);
+                }
                 // Reply from the same socket so the ack leaves through the punched mapping.
                 let _ = self
                     .inner
@@ -463,27 +500,72 @@ impl NatMux {
     /// Blocks up to `cfg.timeout`. Probes go out every `cfg.interval`. Afterwards the peer
     /// stays allowed so late probes from the other side are still answered; call
     /// [`NatMux::forget_peer`] to stop that.
+    ///
+    /// Diagnostics from the attempt are stored and can be inspected via
+    /// [`NatMux::last_punch_diagnostics`] or obtained directly via [`NatMux::punch_with_diagnostics`].
     pub fn punch(&self, peer: SocketAddr, cfg: &PunchConfig) -> PunchOutcome {
+        self.punch_with_diagnostics(peer, cfg).0
+    }
+
+    /// Punches towards `peer` and returns both the [`PunchOutcome`] and [`PunchDiagnostics`]
+    /// (probe counts sent and received) for actionable timeout diagnostics.
+    pub fn punch_with_diagnostics(
+        &self,
+        peer: SocketAddr,
+        cfg: &PunchConfig,
+    ) -> (PunchOutcome, PunchDiagnostics) {
         let nonce = random_u64();
         let (tx, rx) = mpsc::channel();
         {
             let mut state = self.inner.state();
             state.allowed.insert(peer);
-            state.punch.insert(peer, PunchWait { nonce, tx });
+            state.punch.insert(
+                peer,
+                PunchWait {
+                    nonce,
+                    tx,
+                    peer_probes_received: 0,
+                },
+            );
         }
         let probe = punch_datagram(KIND_PROBE, nonce);
         let deadline = Instant::now() + cfg.timeout;
         let mut outcome = PunchOutcome::Timeout;
+        let mut probes_sent = 0u32;
         while Instant::now() < deadline {
             // Send errors (e.g. ICMP unreachable echoes) are expected while the peer is not ready.
             let _ = self.inner.socket.send_to(&probe, peer);
+            probes_sent = probes_sent.saturating_add(1);
             if rx.recv_timeout(cfg.interval).is_ok() {
                 outcome = PunchOutcome::Established(peer);
                 break;
             }
         }
-        self.inner.state().punch.remove(&peer);
-        outcome
+        let peer_probes_received = {
+            let mut state = self.inner.state();
+            let received = state
+                .punch
+                .remove(&peer)
+                .map(|w| w.peer_probes_received)
+                .unwrap_or(0);
+            state.last_punch_diagnostics = Some(PunchDiagnostics {
+                probes_sent,
+                peer_probes_received: received,
+            });
+            received
+        };
+        (
+            outcome,
+            PunchDiagnostics {
+                probes_sent,
+                peer_probes_received,
+            },
+        )
+    }
+
+    /// Returns the [`PunchDiagnostics`] from the most recent punch attempt on this mux, if any.
+    pub fn last_punch_diagnostics(&self) -> Option<PunchDiagnostics> {
+        self.inner.state().last_punch_diagnostics
     }
 
     /// Starts a thread that sends a keep-alive datagram to `peer` every `interval`
@@ -601,5 +683,29 @@ mod tests {
         assert!(looks_like_punch(&d));
         assert_eq!(d.len(), PUNCH_DATAGRAM_LEN);
         assert!(!looks_like_stun(&d));
+    }
+
+    #[test]
+    fn punch_diagnostics_timeout_and_describe() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = blackhole.local_addr().unwrap();
+        let mux = NatMux::new(Arc::new(sock));
+        let cfg = PunchConfig {
+            interval: Duration::from_millis(10),
+            timeout: Duration::from_millis(45),
+        };
+        let (outcome, diag) = mux.punch_with_diagnostics(peer_addr, &cfg);
+        assert_eq!(outcome, PunchOutcome::Timeout);
+        assert!(diag.probes_sent >= 1);
+        assert_eq!(diag.peer_probes_received, 0);
+        assert_eq!(mux.last_punch_diagnostics(), Some(diag));
+        assert!(diag.describe().contains("symmetric NAT likely"));
+
+        let one_way = PunchDiagnostics {
+            probes_sent: 20,
+            peer_probes_received: 3,
+        };
+        assert!(one_way.describe().contains("sent 20 probes, received 3"));
     }
 }

@@ -3,6 +3,10 @@
 use std::collections::HashMap;
 
 use crate::error::ChatError;
+use crate::export::TranscriptFormat;
+
+/// Export format for the `/export [md|json]` slash command (alias for [`TranscriptFormat`]).
+pub type ExportFormat = TranscriptFormat;
 
 /// Parsed slash-command representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -479,6 +483,36 @@ pub fn parse_vote_command(input: &str) -> Option<Result<usize, ChatError>> {
     Some(Ok(one_based - 1))
 }
 
+/// Parses an `/export [md|json]` slash command into its [`ExportFormat`].
+///
+/// Returns:
+/// - `None` if `input` is not an `/export` command.
+/// - `Some(Ok(ExportFormat::Markdown))` for `/export`, `/export md`, or `/export markdown`.
+/// - `Some(Ok(ExportFormat::Json))` for `/export json`.
+/// - `Some(Err(ChatError::InvalidCommand(_)))` for unrecognized format arguments.
+pub fn parse_export_command(input: &str) -> Option<Result<ExportFormat, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed[1..].split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("export") {
+        return None;
+    }
+    match parts.next() {
+        None => Some(Ok(ExportFormat::Markdown)),
+        Some(arg) => match arg.to_lowercase().as_str() {
+            "md" | "markdown" => Some(Ok(ExportFormat::Markdown)),
+            "json" => Some(Ok(ExportFormat::Json)),
+            other => Some(Err(ChatError::InvalidCommand(format!(
+                "invalid /export format: {} (expected 'md' or 'json')",
+                other
+            )))),
+        },
+    }
+}
+
 /// Helper parsing signed millisecond delay strings (e.g. `"+100"`, `"-50"`, `"150ms"`, `"+1.5s"`).
 pub fn parse_delay_ms(s: &str) -> Result<i64, ChatError> {
     let trimmed = s.trim();
@@ -644,6 +678,7 @@ pub fn format_help(command: Option<&str>) -> String {
         Some("vote") => "📖 /vote <number>\nCasts or updates your vote on the active room poll (1-based option number).\nExample: /vote 1".to_string(),
         Some("sync-status") => "📖 /sync-status\nDisplays real-time synchronization metrics (phase error, RTT, PLL zone).".to_string(),
         Some("clear") | Some("cls") => "📖 /clear [all|compact]\nClears the local watch-party chat view, rotates/compacts syncplay_chat.bin (preserving bookmarks by default; pass 'all' to clear bookmarks too).".to_string(),
+        Some("export") => "📖 /export [md|json]\nExports the room chat transcript to a Markdown (.md) or JSON (.json) file.\nExample: /export, /export md, /export json".to_string(),
         Some("loop") | Some("repeat") => "📖 /loop [on|off|toggle]\nToggles or sets video repeat / loop playback mode.\nExample: /loop on, /loop off, /loop".to_string(),
         Some("who") | Some("users") | Some("members") => "📖 /who\nLists all connected watch-party participants, latency (RTT), and readiness.".to_string(),
         Some("mute") | Some("unmute") => "📖 /mute [on|off|toggle]\nMutes or unmutes local audio output.".to_string(),
@@ -1279,5 +1314,17 @@ mod tests {
             .dispatch_for_sender("/vote 2", None, bob)
             .unwrap();
         assert_eq!(dispatcher.active_poll().unwrap().votes, vec![0, 2]);
+    }
+
+    #[test]
+    fn test_parse_export_command() {
+        assert_eq!(parse_export_command("/seek 10:00"), None);
+        assert_eq!(parse_export_command("hello"), None);
+        assert_eq!(parse_export_command("/export"), Some(Ok(ExportFormat::Markdown)));
+        assert_eq!(parse_export_command("/export md"), Some(Ok(ExportFormat::Markdown)));
+        assert_eq!(parse_export_command("/export MARKDOWN"), Some(Ok(ExportFormat::Markdown)));
+        assert_eq!(parse_export_command("/export json"), Some(Ok(ExportFormat::Json)));
+        assert!(matches!(parse_export_command("/export xml"), Some(Err(_))));
+        assert!(format_help(Some("export")).contains("/export"));
     }
 }

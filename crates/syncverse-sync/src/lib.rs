@@ -29,8 +29,8 @@ pub use error::SyncError;
 pub use fingerprint::{MediaFingerprint, MediaMatchStatus};
 pub use invite::{InviteError, RoomInvite};
 pub use migration::{
-    elect_next_host, nat_election_tier, HostCandidate, HostMigrationEvent, HostMigrationPlan,
-    HostMigrationReason, MigrationTimelineSnapshot,
+    elect_next_host, nat_election_tier, nat_mapping_from_tier, HostCandidate, HostMigrationEvent,
+    HostMigrationPlan, HostMigrationReason, MigrationTimelineSnapshot,
 };
 pub use ntp::{ProbeSample, Rfc5905Filter};
 #[allow(unused_imports)] // scaffold: module is empty until the NAT work package lands

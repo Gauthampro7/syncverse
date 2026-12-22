@@ -21,9 +21,9 @@ pub use announcements::{
 
 pub use commands::{
     format_help, format_sync_status_report, format_who_report, parse_clear_mode, parse_delay_ms,
-    parse_time_to_ms, ActivePoll, Bookmark, ClearMode, ClipDefinition, DispatchAction,
-    ParsedCommand, ParsedSlashCommand, RoomMemberSummary, SlashCommandDispatcher,
-    SlashCommandParser, SyncDiagnostics,
+    parse_export_command, parse_time_to_ms, ActivePoll, Bookmark, ClearMode, ClipDefinition,
+    DispatchAction, ExportFormat, ParsedCommand, ParsedSlashCommand, RoomMemberSummary,
+    SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
 };
 pub use dedup::{
     content_hash_64, record_content_hash, ChatDedupKey, ChatDeduplicator, DEFAULT_DEDUP_CAPACITY,

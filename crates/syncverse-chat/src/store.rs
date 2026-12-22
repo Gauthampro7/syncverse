@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use crate::commands::{parse_clear_mode, ClearMode, DispatchAction, SlashCommandDispatcher};
+use crate::commands::{
+    parse_clear_mode, ClearMode, DispatchAction, ExportFormat, SlashCommandDispatcher,
+};
 use crate::dedup::ChatDeduplicator;
 use crate::error::ChatError;
 use crate::export::{export_history_json, export_transcript_markdown};
@@ -272,6 +274,17 @@ impl ChatStore {
         export_transcript_markdown(self.records())
     }
 
+    /// Exports stored messages directly to `path` in the requested [`ExportFormat`]
+    /// (`Markdown` or `Json`), returning the number of bytes written.
+    pub fn export_to_path(&self, path: &Path, format: ExportFormat) -> Result<usize, ChatError> {
+        let content = match format {
+            ExportFormat::Markdown => self.export_transcript_markdown(),
+            ExportFormat::Json => self.export_history_json(),
+        };
+        std::fs::write(path, content.as_bytes()).map_err(|e| ChatError::Io(e.to_string()))?;
+        Ok(content.len())
+    }
+
     /// Returns a slice of all stored records.
     pub fn records(&self) -> &[ChatRecord] {
         self.index.all_records()
@@ -409,5 +422,38 @@ mod tests {
         assert_eq!(retained, 2);
         assert_eq!(store.record_count(), 2);
         assert_eq!(store.search("sakura")[0].record_index, 1);
+    }
+
+    #[test]
+    fn test_export_to_path_markdown_and_json() {
+        let mut store = ChatStore::new_in_memory();
+        let sid = [3u8; 16];
+        store
+            .append(&ChatRecord::new_text(1000, 12_000, sid, "Alice".into(), "Great scene!"))
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_chat_export_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let md_path = dir.join("transcript.md");
+        let json_path = dir.join("transcript.json");
+
+        let md_bytes = store.export_to_path(&md_path, ExportFormat::Markdown).unwrap();
+        assert!(md_bytes > 0);
+        let md_content = std::fs::read_to_string(&md_path).unwrap();
+        assert!(md_content.contains("Alice"));
+        assert!(md_content.contains("Great scene!"));
+
+        let json_bytes = store.export_to_path(&json_path, ExportFormat::Json).unwrap();
+        assert!(json_bytes > 0);
+        let json_content = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json_content.contains("\"sender_name\": \"Alice\""));
+        assert!(json_content.contains("Great scene!"));
+
+        let _ = std::fs::remove_file(&md_path);
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

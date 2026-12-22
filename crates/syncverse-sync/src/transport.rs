@@ -3,7 +3,7 @@
 //! Provides the low-level `UdpSyncTransport` wrapper as well as the high-level
 //! `HostServer` and `ClientNode` orchestration engines for synchronized watch parties.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -276,6 +276,8 @@ pub struct ClientSession {
     pub is_buffering: bool,
     /// Last reported sync phase drift in milliseconds (positive = behind, negative = ahead).
     pub drift_ms: i32,
+    /// Classified NAT election tier (`0` = Open, `1` = EndpointIndependent, `2` = Unknown, `3` = Symmetric).
+    pub nat_tier: u8,
 }
 
 impl ClientSession {
@@ -296,9 +298,13 @@ impl ClientSession {
             hello_nonce: 0,
             is_buffering: false,
             drift_ms: 0,
+            nat_tier: 2,
         }
     }
 }
+
+/// Maximum number of recent chat messages retained by [`HostServer`] for late-joiner welcome replay.
+const CHAT_REPLAY_BUFFER_CAPACITY: usize = 32;
 
 /// Maximum age of an unanswered NTP probe before it is evicted from `pending_probes` (10 seconds).
 const PENDING_PROBE_TTL_NS: u64 = 10_000_000_000;
@@ -332,6 +338,7 @@ pub struct HostServer {
     barrier_prepare_started_at: Option<Instant>,
     scheduled_unpause_server_ms: Option<u64>,
     chat_messages: Vec<ChatMessagePayload>,
+    chat_replay_buffer: VecDeque<(Vec<u8>, u64)>,
     next_chat_seq: u32,
     reactions: Vec<ReactionPayload>,
     pending_probes: HashMap<u32, (SocketAddr, u64)>,
@@ -366,6 +373,7 @@ impl HostServer {
             barrier_prepare_started_at: None,
             scheduled_unpause_server_ms: None,
             chat_messages: Vec::new(),
+            chat_replay_buffer: VecDeque::with_capacity(CHAT_REPLAY_BUFFER_CAPACITY),
             next_chat_seq: 1,
             reactions: Vec::new(),
             pending_probes: HashMap::new(),
@@ -689,6 +697,7 @@ impl HostServer {
                 }
                 PacketPayload::ChatMessage(chat) => {
                     push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
+                    self.record_chat_replay(chat.payload.clone(), chat.media_timestamp_ms);
                     // Relay chat message to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -701,7 +710,7 @@ impl HostServer {
                     }
                 }
                 PacketPayload::PeerStatus(status) => {
-                    if let Some(client) = self.clients.get_mut(&addr) {
+                    let relayed_status = if let Some(client) = self.clients.get_mut(&addr) {
                         // Do NOT overwrite host-assigned client.client_id from peer-supplied status
                         client.has_media = status.has_media;
                         client.is_user_ready = status.is_ready;
@@ -712,7 +721,31 @@ impl HostServer {
                         client.media_hash = status.media_hash;
                         client.is_buffering = status.is_buffering;
                         client.drift_ms = status.drift_ms;
-                    }
+                        if status.observed_addr.is_some()
+                            || status.rtt_ms != 0
+                            || status.nat_tier != 0
+                        {
+                            client.nat_tier = status.nat_tier;
+                        }
+                        PeerStatusPayload {
+                            client_id: status.client_id,
+                            has_media: client.has_media,
+                            is_ready: client.is_user_ready,
+                            duration_ms: client.duration_ms,
+                            file_size_bytes: client.file_size_bytes,
+                            username: client.username.clone(),
+                            filename: client.filename.clone(),
+                            media_hash: client.media_hash,
+                            is_buffering: client.is_buffering,
+                            drift_ms: client.drift_ms,
+                            observed_addr: Some(addr),
+                            rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
+                            nat_tier: client.nat_tier,
+                        }
+                    } else {
+                        status.clone()
+                    };
+                    let relayed_pkt = WirePacket::from_peer_status(relayed_status);
                     // Relay PeerStatus packet to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -721,7 +754,7 @@ impl HostServer {
                         .copied()
                         .collect();
                     for target in targets {
-                        let _ = self.transport.send_packet(packet, target);
+                        let _ = self.transport.send_packet(&relayed_pkt, target);
                     }
                 }
                 PacketPayload::Reaction(reaction) => {
@@ -985,6 +1018,19 @@ impl HostServer {
         )
     }
 
+    fn record_chat_replay(&mut self, payload: Vec<u8>, media_timestamp_ms: u64) {
+        if self.chat_replay_buffer.len() >= CHAT_REPLAY_BUFFER_CAPACITY {
+            self.chat_replay_buffer.pop_front();
+        }
+        self.chat_replay_buffer
+            .push_back((payload, media_timestamp_ms));
+    }
+
+    /// Returns the number of recent chat messages currently buffered for welcome replay.
+    pub fn chat_replay_len(&self) -> usize {
+        self.chat_replay_buffer.len()
+    }
+
     fn send_welcome_to_peer(&self, peer_addr: SocketAddr) -> Result<usize, SyncError> {
         let mut sent_packets = 0;
 
@@ -1009,6 +1055,9 @@ impl HostServer {
                 media_hash: client.media_hash,
                 is_buffering: client.is_buffering,
                 drift_ms: client.drift_ms,
+                observed_addr: Some(client.addr),
+                rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
+                nat_tier: client.nat_tier,
             });
             self.transport.send_packet(&peer_pkt, peer_addr)?;
             sent_packets += 1;
@@ -1018,6 +1067,14 @@ impl HostServer {
         self.transport.send_packet(&room_pkt, peer_addr)?;
         sent_packets += 1;
         self.resend_barrier_prepare_to(peer_addr);
+
+        let wall_ms = self.current_server_wall_ms();
+        for (idx, (payload, media_ms)) in self.chat_replay_buffer.iter().enumerate() {
+            let replay_pkt =
+                WirePacket::chat_message((idx as u32) + 1, wall_ms, *media_ms, payload.clone());
+            self.transport.send_packet(&replay_pkt, peer_addr)?;
+            sent_packets += 1;
+        }
 
         Ok(sent_packets)
     }
@@ -1051,6 +1108,7 @@ impl HostServer {
         self.next_chat_seq = self.next_chat_seq.wrapping_add(1);
         let wall_ms = self.current_server_wall_ms();
         let media_ms = self.ref_media_pts_ms;
+        self.record_chat_replay(payload.to_vec(), media_ms);
 
         let packet = WirePacket::chat_message(seq, wall_ms, media_ms, payload.to_vec());
         let mut sent_count = 0;
@@ -1156,6 +1214,9 @@ impl HostServer {
                 media_hash: c.media_hash,
                 is_buffering: c.is_buffering,
                 drift_ms: c.drift_ms,
+                observed_addr: Some(c.addr),
+                rtt_ms: c.rtt_ms.min(u16::MAX as u64) as u16,
+                nat_tier: c.nat_tier,
             })
             .collect()
     }
@@ -1588,6 +1649,9 @@ impl ClientNode {
                 media_hash: st.media_hash,
                 is_buffering: st.is_buffering,
                 drift_ms: st.drift_ms,
+                observed_addr: None,
+                rtt_ms: 0,
+                nat_tier: 0,
             });
             let _ = self.transport.send_packet(&packet, self.host_addr);
         }
@@ -2091,6 +2155,9 @@ impl ClientNode {
             media_hash: status.media_hash,
             is_buffering: status.is_buffering,
             drift_ms: status.drift_ms,
+            observed_addr: status.observed_addr,
+            rtt_ms: status.rtt_ms,
+            nat_tier: status.nat_tier,
         };
         self.cached_status = Some(CachedPeerStatus {
             has_media: sanitized.has_media,
@@ -2129,6 +2196,9 @@ impl ClientNode {
                 media_hash: cached.media_hash,
                 is_buffering,
                 drift_ms,
+                observed_addr: None,
+                rtt_ms: 0,
+                nat_tier: 0,
             }
         } else {
             let username = self.join_username.clone();
@@ -2760,5 +2830,88 @@ mod tests {
         assert_eq!(pruned, vec![42]);
         assert!(host.clients().is_empty());
         assert!(host.are_all_clients_ready());
+    }
+
+    #[test]
+    fn test_host_relays_peer_status_with_observed_endpoint_for_migration() {
+        use crate::migration::{elect_next_host, HostCandidate};
+
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+
+        let mut c1 = ClientNode::bind("127.0.0.1:0", host_addr, 1).unwrap();
+        let mut c2 = ClientNode::bind("127.0.0.1:0", host_addr, 2).unwrap();
+        let c1_addr = c1.local_addr().unwrap();
+        let c2_addr = c2.local_addr().unwrap();
+
+        host.register_client(c1_addr, 1, 25);
+        host.register_client(c2_addr, 2, 80);
+
+        // Client 1 announces its PeerStatus with nat_tier = 1 (EndpointIndependent)
+        let st1 = PeerStatusPayload::new(1, true, true, 60_000, 1024, "Alice", "ep1.mkv")
+            .with_migration_endpoint(None, 0, 1);
+        c1.send_peer_status_payload(&st1).unwrap();
+
+        // Poll host until it processes c1's PeerStatus and relays it to c2
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut relayed = None;
+        while Instant::now() < deadline && relayed.is_none() {
+            let _ = host.poll_and_process();
+            let _ = c2.poll_and_process();
+            for st in c2.poll_peer_statuses() {
+                if st.client_id == 1 {
+                    relayed = Some(st);
+                    break;
+                }
+            }
+            if relayed.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let relayed = relayed.expect("c2 should receive relayed PeerStatus for c1");
+        assert_eq!(relayed.observed_addr, Some(c1_addr));
+        assert_eq!(relayed.rtt_ms, 25);
+        assert_eq!(relayed.nat_tier, 1);
+
+        let cand = HostCandidate::from_peer_status(&relayed);
+        assert_eq!(cand.addr, Some(c1_addr));
+        assert_eq!(cand.rtt_ms, 25);
+        assert_eq!(elect_next_host(&[cand]), Some(1));
+    }
+
+    #[test]
+    fn test_host_chat_replay_buffer_caps_at_32_and_replays_on_welcome() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+
+        // Broadcast 40 chat messages before the late joiner arrives
+        for i in 0..40u32 {
+            host.set_media_state(u64::from(i) * 1000, 1.0, false);
+            host.broadcast_chat_message(format!("msg-{}", i).as_bytes())
+                .unwrap();
+        }
+        assert_eq!(host.chat_replay_len(), CHAT_REPLAY_BUFFER_CAPACITY);
+
+        // Late-joining client requests sync snapshot (triggers send_welcome_to_peer)
+        let mut late_client = ClientNode::bind("127.0.0.1:0", host_addr, 9).unwrap();
+        late_client.request_sync_snapshot().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut received = Vec::new();
+        while Instant::now() < deadline && received.len() < CHAT_REPLAY_BUFFER_CAPACITY {
+            let _ = host.poll_and_process();
+            let _ = late_client.poll_and_process();
+            received.extend(late_client.poll_chat_messages());
+            if received.len() < CHAT_REPLAY_BUFFER_CAPACITY {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        assert_eq!(received.len(), CHAT_REPLAY_BUFFER_CAPACITY);
+        assert_eq!(received[0].payload, b"msg-8");
+        assert_eq!(received[0].media_timestamp_ms, 8_000);
+        assert_eq!(received[31].payload, b"msg-39");
+        assert_eq!(received[31].media_timestamp_ms, 39_000);
     }
 }
