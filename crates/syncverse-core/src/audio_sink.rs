@@ -1461,6 +1461,27 @@ impl AudioSink for AutoAudioSink {
     }
 }
 
+/// Enumerates the human-readable names of available CPAL audio output devices on the host.
+///
+/// Returns an empty `Vec` gracefully in headless environments or when the host audio backend
+/// reports no output devices.
+pub fn list_output_device_names() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for device in devices {
+        if let Ok(desc) = device.description() {
+            let name = desc.name().trim().to_string();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// Creates the default boxed [`AudioSink`] for runtime playback.
 ///
 /// When `headless` is `true`, returns [`NullAudioSink`] immediately without probing audio hardware.

@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,15 +21,21 @@ use syncverse_chat::{
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
-use syncverse_codecs::audio::{LinearResampler, WsolaTimeStretcher, WSOLA_MIN_SPEED};
+use syncverse_codecs::audio::{
+    compute_replay_gain_linear, LinearResampler, LoudnessNormalizerConfig, ReplayGainMetadata,
+    ReplayGainMode, WsolaTimeStretcher, WSOLA_MIN_SPEED,
+};
 use syncverse_codecs::frame::RgbaFramePool;
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
 use syncverse_codecs::{
-    apply_gain, UniversalAudioDecoder, UniversalVideoDecoder, VideoFrameRGBA,
+    apply_gain, true_peak_limit_sample, UniversalAudioDecoder, UniversalVideoDecoder,
+    VideoFrameRGBA,
 };
 use syncverse_common::subtitles::{SubtitleSource, SubtitleTrack as CommonSubtitleTrack};
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
-use syncverse_demux::{DemuxPacket, Demuxer, TrackInfo, TrackType, UniversalDemuxer};
+use syncverse_demux::{
+    DemuxPacket, Demuxer, ReplayGainTags, TrackInfo, TrackType, UniversalDemuxer,
+};
 use syncverse_sync::client::{ClientConnectionState, ConnectFailReason, ConnectionEvent};
 use syncverse_sync::migration::{
     elect_next_host, HostCandidate, HostMigrationPlan, HostMigrationReason,
@@ -63,8 +69,9 @@ use crate::subtitle_runtime::{
     process_embedded_subtitle_packet, to_ui_subtitle_tracks, EmbeddedSubtitleDecoderEntry,
 };
 use crate::sync_runtime::{
-    broadcast_chat_announcement, broadcast_local_peer_status, get_sender_name,
-    poll_host_upnp_status, send_client_peer_control, WatchPartyRole,
+    broadcast_chat_announcement, broadcast_host_room_state, broadcast_local_peer_status,
+    current_room_sequence, get_sender_name, poll_host_upnp_status, send_client_peer_control,
+    WatchPartyRole,
 };
 
 /// Capacity of the lock-free SPSC decoded video frame ring buffer (8 frames).
@@ -86,6 +93,80 @@ const MAX_RESTORED_CHAT_HISTORY: usize = 50;
 /// Duration the video ring must remain starved while playing before `PLAYBACK_STATE_BUFFERING`
 /// is emitted, avoiding transient single-frame handoff flicker.
 const VIDEO_BUFFERING_STARVATION_MS: u64 = 50;
+
+/// Bounded backtrack window (in milliseconds) scanned on the active embedded subtitle stream
+/// during random-access seeks so cues straddling the seek point appear immediately.
+const SUBTITLE_SEEK_BACKTRACK_MS: u64 = 10_000;
+
+/// Minimum interval between throttled CPAL hot-unplug reopen probes in [`run_audio_sink_worker`].
+const AUDIO_REOPEN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Computes the adaptive idle `recv_timeout` budget for the playback worker loop.
+///
+/// Replaces unconditional 250–1000 Hz `thread::sleep` polling with event-driven waits:
+/// - Active watch party: `2 ms` (keeps NTP/UDP/barrier polling sub-2 ms jitter).
+/// - Solo playing (ring full or EOF): `4 ms` (keeps frame delivery and EOF detection crisp).
+/// - Solo paused with a loaded file: `16 ms` (~60 Hz telemetry/resume tick ceiling).
+/// - Solo idle with no file loaded: `100 ms` (near-zero idle CPU/battery; instant command wakeup).
+#[inline]
+pub fn compute_playback_idle_timeout(
+    is_playing: bool,
+    has_session: bool,
+    in_party: bool,
+) -> Duration {
+    if in_party {
+        Duration::from_millis(2)
+    } else if is_playing {
+        Duration::from_millis(4)
+    } else if has_session {
+        Duration::from_millis(16)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
+/// Computes the linear ReplayGain / EBU R128 loudness normalization multiplier from optional
+/// track-level and container-level [`ReplayGainTags`].
+///
+/// Prefers track-level fields over container-level fields, applies [`compute_replay_gain_linear`]
+/// under `mode`, and returns unity (`1.0`) when no loudness tags are present or `mode` is `Off`.
+pub fn compute_session_replay_gain_linear(
+    track_tags: Option<&ReplayGainTags>,
+    container_tags: Option<&ReplayGainTags>,
+    mode: ReplayGainMode,
+) -> f32 {
+    if mode == ReplayGainMode::Off {
+        return 1.0;
+    }
+    let meta = ReplayGainMetadata {
+        track_gain_db: track_tags
+            .and_then(|t| t.track_gain_db)
+            .or_else(|| container_tags.and_then(|c| c.track_gain_db)),
+        track_peak: track_tags
+            .and_then(|t| t.track_peak)
+            .or_else(|| container_tags.and_then(|c| c.track_peak)),
+        album_gain_db: track_tags
+            .and_then(|t| t.album_gain_db)
+            .or_else(|| container_tags.and_then(|c| c.album_gain_db)),
+        album_peak: track_tags
+            .and_then(|t| t.album_peak)
+            .or_else(|| container_tags.and_then(|c| c.album_peak)),
+        r128_track_gain_db: track_tags
+            .and_then(|t| t.r128_track_gain_db)
+            .or_else(|| container_tags.and_then(|c| c.r128_track_gain_db)),
+        r128_album_gain_db: track_tags
+            .and_then(|t| t.r128_album_gain_db)
+            .or_else(|| container_tags.and_then(|c| c.r128_album_gain_db)),
+    };
+    if !meta.has_any_gain() {
+        return 1.0;
+    }
+    let cfg = LoudnessNormalizerConfig {
+        mode,
+        ..LoudnessNormalizerConfig::default()
+    };
+    compute_replay_gain_linear(&meta, &cfg)
+}
 
 /// Returns `true` when `speed` deviates enough from `1.0x` to engage pitch-preserving
 /// [`WsolaTimeStretcher`] instead of low-latency linear resampling.
@@ -318,6 +399,8 @@ pub enum AudioWorkerCommand {
     SetStereoPan(f32),
     /// Update output volume gain `[0.0, 2.0]`.
     SetVolume(f32),
+    /// Update ReplayGain / EBU R128 linear loudness normalization multiplier (`1.0` = unity).
+    SetReplayGain(f32),
     /// Update mute state non-destructively.
     SetMuted(bool),
     /// Update playback speed multiplier `[0.2, 4.0]` for real-time resampling.
@@ -363,7 +446,20 @@ pub(crate) fn build_clip_output_path(input_path: &Path, start_ms: u64, end_ms: u
     }
 }
 
-/// Dispatches a single [`AudioWorkerCommand`] inside [`run_audio_sink_worker`].
+/// Queued PCM audio chunk awaiting paced submission to the active [`AudioSink`].
+struct PendingAudioChunk {
+    /// Presentation timestamp of the first sample in milliseconds.
+    pts_ms: u64,
+    /// Interleaved `f32` PCM samples.
+    samples: Vec<f32>,
+    /// Seek generation epoch for instant stale-frame rejection.
+    generation: u64,
+    /// `true` when DSP, ReplayGain, resampling, and software gain were already applied
+    /// (used when requeuing an unwritten partial-write tail via `push_front`).
+    processed: bool,
+}
+
+/// Dispatches a single [`AudioWorkerCommand`] inside [`run_audio_sink_worker_with_sink`].
 ///
 /// Returns `false` when [`AudioWorkerCommand::Shutdown`] is received.
 #[allow(clippy::too_many_arguments)]
@@ -371,13 +467,14 @@ fn handle_audio_worker_command(
     cmd: AudioWorkerCommand,
     sink: &mut Box<dyn AudioSink>,
     local_generation: &mut u64,
-    pending_queue: &mut VecDeque<(u64, Vec<f32>, u64)>,
+    pending_queue: &mut VecDeque<PendingAudioChunk>,
     needs_fade_in: &mut bool,
     equalizer: &mut syncverse_codecs::audio::AudioEqualizer10Band,
     compressor: &mut Option<syncverse_codecs::audio::AudioDynamicsCompressor>,
     night_mode: &mut NightModeProcessor,
     stereo_pan: &mut f32,
     volume: &mut f32,
+    replay_gain: &mut f32,
     muted: &mut bool,
     speed: &mut f64,
     audio_delay_ms: &mut i64,
@@ -397,14 +494,16 @@ fn handle_audio_worker_command(
             resampler.reset();
             wsola.reset();
             // Smooth micro-fade-out of remaining front audio to eliminate DC offset clicks/pops
-            if let Some((_, ref samples, _)) = pending_queue.front() {
-                let fade_len = samples.len().min(256);
-                if fade_len > 0 {
-                    let mut fade_buf = samples[..fade_len].to_vec();
-                    for (i, s) in fade_buf.iter_mut().enumerate() {
-                        *s *= 1.0 - (i as f32 / fade_len as f32);
+            if sink.is_device_healthy() {
+                if let Some(front) = pending_queue.front() {
+                    let fade_len = front.samples.len().min(256);
+                    if fade_len > 0 {
+                        let mut fade_buf = front.samples[..fade_len].to_vec();
+                        for (i, s) in fade_buf.iter_mut().enumerate() {
+                            *s *= 1.0 - (i as f32 / fade_len as f32);
+                        }
+                        let _ = sink.write_samples(&fade_buf);
                     }
-                    let _ = sink.write_samples(&fade_buf);
                 }
             }
             let _ = sink.flush();
@@ -433,6 +532,13 @@ fn handle_audio_worker_command(
             *volume = vol.clamp(0.0, 2.0);
             let effective = if *muted { 0.0 } else { *volume };
             sink.set_volume(effective);
+        }
+        AudioWorkerCommand::SetReplayGain(gain) => {
+            *replay_gain = if gain.is_finite() && gain > 0.0 {
+                gain.clamp(0.001, 16.0)
+            } else {
+                1.0
+            };
         }
         AudioWorkerCommand::SetMuted(m) => {
             *muted = m;
@@ -465,13 +571,23 @@ fn handle_audio_worker_command(
             generation,
         } => {
             if generation >= *local_generation && !samples.is_empty() {
-                pending_queue.push_back((pts_ms, samples, generation));
+                pending_queue.push_back(PendingAudioChunk {
+                    pts_ms,
+                    samples,
+                    generation,
+                    processed: false,
+                });
             }
         }
         AudioWorkerCommand::Samples(samples) => {
             if !samples.is_empty() {
                 let now_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
-                pending_queue.push_back((now_pts, samples, *local_generation));
+                pending_queue.push_back(PendingAudioChunk {
+                    pts_ms: now_pts,
+                    samples,
+                    generation: *local_generation,
+                    processed: false,
+                });
             }
         }
     }
@@ -484,9 +600,23 @@ fn run_audio_sink_worker(
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
 ) {
-    let mut sink = create_default_audio_sink(false);
+    let sink = create_default_audio_sink(false);
+    run_audio_sink_worker_with_sink(rx, clock, running, sink);
+}
+
+/// Runs the dedicated audio sink output loop against an explicitly injected [`AudioSink`].
+///
+/// Features event-driven blocking command waits (`rx.recv_timeout`), lock-free hot-unplug
+/// auto-recovery (`is_device_healthy` + throttled `try_reopen_device`), lossless partial-write
+/// tail requeuing (`push_front` without double-DSP), and ReplayGain / DSP processing.
+pub fn run_audio_sink_worker_with_sink(
+    rx: Receiver<AudioWorkerCommand>,
+    clock: Arc<MasterClock>,
+    running: Arc<AtomicBool>,
+    mut sink: Box<dyn AudioSink>,
+) {
     let mut local_generation: u64 = 0;
-    let mut pending_queue: VecDeque<(u64, Vec<f32>, u64)> = VecDeque::with_capacity(128);
+    let mut pending_queue: VecDeque<PendingAudioChunk> = VecDeque::with_capacity(128);
     let mut needs_fade_in = false;
     let mut equalizer = syncverse_codecs::audio::AudioEqualizer10Band::default();
     let mut compressor: Option<syncverse_codecs::audio::AudioDynamicsCompressor> = None;
@@ -494,9 +624,11 @@ fn run_audio_sink_worker(
     night_mode.set_enabled(false);
     let mut stereo_pan: f32 = 0.0;
     let mut volume: f32 = 1.0;
+    let mut replay_gain: f32 = 1.0;
     let mut muted: bool = false;
     let mut speed: f64 = 1.0;
     let mut audio_delay_ms: i64 = 0;
+    let mut last_reopen_attempt: Option<Instant> = None;
     let resampler = LinearResampler::new(48_000, 48_000, 2)
         .expect("48kHz stereo LinearResampler initialization must succeed");
     let mut wsola = WsolaTimeStretcher::new(48_000, 2);
@@ -516,6 +648,7 @@ fn run_audio_sink_worker(
                 &mut night_mode,
                 &mut stereo_pan,
                 &mut volume,
+                &mut replay_gain,
                 &mut muted,
                 &mut speed,
                 &mut audio_delay_ms,
@@ -527,38 +660,102 @@ fn run_audio_sink_worker(
             }
         }
 
+        // Lock-free device health check (Acquire load): on hot-unplug, keep the sink alive and
+        // attempt throttled reopening every 500ms without permanently downgrading to NullAudioSink.
+        if !sink.is_device_healthy() {
+            let should_retry = last_reopen_attempt
+                .map(|prev| prev.elapsed() >= AUDIO_REOPEN_RETRY_INTERVAL)
+                .unwrap_or(true);
+            if should_retry {
+                last_reopen_attempt = Some(Instant::now());
+                if let Ok(true) = sink.try_reopen_device() {
+                    let effective_vol = if muted { 0.0 } else { volume };
+                    sink.set_volume(effective_vol);
+                    sink.set_muted(muted);
+                    if !clock.is_playing() {
+                        let _ = sink.pause();
+                    }
+                    needs_fade_in = true;
+                    last_reopen_attempt = None;
+                }
+            }
+        } else {
+            last_reopen_attempt = None;
+        }
+
         // Report remaining DAC hardware buffer latency excluding queued ring samples
         let dac_latency_ms = sink.latency_ms().saturating_sub(sink.queued_ms());
         clock.set_audio_latency_ms(dac_latency_ms);
 
-        // 2. If clock is not playing, sleep briefly and loop
+        // 2. If clock is not playing, wait event-driven on command channel (instant wakeup on Resume/Reset/etc.)
         if !clock.is_playing() {
-            thread::sleep(Duration::from_millis(5));
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(cmd) => {
+                    if !handle_audio_worker_command(
+                        cmd,
+                        &mut sink,
+                        &mut local_generation,
+                        &mut pending_queue,
+                        &mut needs_fade_in,
+                        &mut equalizer,
+                        &mut compressor,
+                        &mut night_mode,
+                        &mut stereo_pan,
+                        &mut volume,
+                        &mut replay_gain,
+                        &mut muted,
+                        &mut speed,
+                        &mut audio_delay_ms,
+                        &resampler,
+                        &mut wsola,
+                        &clock,
+                    ) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if !running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             continue;
         }
 
-        // 3. If pending queue is empty, wait briefly for new commands
+        // 3. If pending queue is empty, block event-driven waiting for fresh commands/samples
         if pending_queue.is_empty() {
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(5)) {
-                if !handle_audio_worker_command(
-                    cmd,
-                    &mut sink,
-                    &mut local_generation,
-                    &mut pending_queue,
-                    &mut needs_fade_in,
-                    &mut equalizer,
-                    &mut compressor,
-                    &mut night_mode,
-                    &mut stereo_pan,
-                    &mut volume,
-                    &mut muted,
-                    &mut speed,
-                    &mut audio_delay_ms,
-                    &resampler,
-                    &mut wsola,
-                    &clock,
-                ) {
-                    return;
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(cmd) => {
+                    if !handle_audio_worker_command(
+                        cmd,
+                        &mut sink,
+                        &mut local_generation,
+                        &mut pending_queue,
+                        &mut needs_fade_in,
+                        &mut equalizer,
+                        &mut compressor,
+                        &mut night_mode,
+                        &mut stereo_pan,
+                        &mut volume,
+                        &mut replay_gain,
+                        &mut muted,
+                        &mut speed,
+                        &mut audio_delay_ms,
+                        &resampler,
+                        &mut wsola,
+                        &clock,
+                    ) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if !running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
                 }
             }
             continue;
@@ -566,7 +763,7 @@ fn run_audio_sink_worker(
 
         // 4. Process candidate audio frame from front of pending queue
         let (pts_ms, generation) = match pending_queue.front() {
-            Some(&(pts, _, gen)) => (pts, gen),
+            Some(chunk) => (chunk.pts_ms, chunk.generation),
             None => continue,
         };
 
@@ -579,76 +776,204 @@ fn run_audio_sink_worker(
         let master_pts = clock.current_pts(now);
         let effective_pts_ms = (pts_ms as i64 + audio_delay_ms).max(0) as f64;
         let delta = effective_pts_ms - master_pts;
+        let healthy = sink.is_device_healthy();
 
         if delta < -500.0 {
             // Severely late frame (> 500ms behind master clock): drop to resynchronize
             pending_queue.pop_front();
             continue;
-        } else if delta > 80.0 || sink.queued_ms() >= 80 {
-            // Soundcard ring already holds >= 80ms or frame is ahead of target lead window
-            let sleep_ms = if delta > 80.0 {
+        } else if delta > 80.0 || (healthy && sink.queued_ms() >= 80) {
+            // Soundcard ring already holds >= 80ms or frame is ahead of target lead window;
+            // wait via recv_timeout so Pause/Reset/SetVolume wake instantaneously.
+            let wait_ms = if delta > 80.0 {
                 (delta - 50.0).clamp(1.0, 10.0) as u64
             } else {
                 3
             };
-            thread::sleep(Duration::from_millis(sleep_ms));
+            match rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                Ok(cmd) => {
+                    if !handle_audio_worker_command(
+                        cmd,
+                        &mut sink,
+                        &mut local_generation,
+                        &mut pending_queue,
+                        &mut needs_fade_in,
+                        &mut equalizer,
+                        &mut compressor,
+                        &mut night_mode,
+                        &mut stereo_pan,
+                        &mut volume,
+                        &mut replay_gain,
+                        &mut muted,
+                        &mut speed,
+                        &mut audio_delay_ms,
+                        &resampler,
+                        &mut wsola,
+                        &clock,
+                    ) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if !running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(wait_ms));
+                }
+            }
             continue;
         } else {
-            // Frame is within presentation window (-500ms <= delta <= 80ms) and sink queued < 80ms
-            let (_, mut samples, _) = pending_queue.pop_front().unwrap();
-            if needs_fade_in && !samples.is_empty() {
-                let fade_len = samples.len().min(256);
-                for (i, s) in samples[..fade_len].iter_mut().enumerate() {
-                    *s *= i as f32 / fade_len as f32;
+            // Frame is within presentation window (-500ms <= delta <= 80ms)
+            let chunk = pending_queue.pop_front().unwrap();
+
+            // While audio hardware is unplugged/unhealthy, silently pace and drop frames in real
+            // time so MasterClock and video playback never stall waiting for an audio device.
+            if !healthy {
+                continue;
+            }
+
+            let mut samples = chunk.samples;
+            if !chunk.processed {
+                if needs_fade_in && !samples.is_empty() {
+                    let fade_len = samples.len().min(256);
+                    for (i, s) in samples[..fade_len].iter_mut().enumerate() {
+                        *s *= i as f32 / fade_len as f32;
+                    }
+                    needs_fade_in = false;
                 }
-                needs_fade_in = false;
-            }
 
-            // Apply stereo panning, dynamic compression, 10-band equalizer, and Night Mode DSP before resampling
-            if stereo_pan.abs() > 0.01 {
-                syncverse_codecs::audio::AudioStereoPan::pan_interleaved(&mut samples, stereo_pan);
-            }
-            if let Some(ref mut c) = compressor {
-                c.process(&mut samples);
-            }
-            if equalizer.is_active() {
-                equalizer.process_interleaved(&mut samples);
-            }
-            if night_mode.is_enabled() {
-                night_mode.process(&mut samples);
-            }
+                // Apply ReplayGain / EBU R128 loudness normalization before dynamics & resampling
+                if (replay_gain - 1.0).abs() > 1e-6 {
+                    for s in samples.iter_mut() {
+                        *s = true_peak_limit_sample(*s * replay_gain);
+                    }
+                }
 
-            // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
-            // low-latency linear resampling for subtle +/-4% PLL micro-speed steering;
-            // transparent passthrough at 1.0x.
-            if should_use_wsola(speed) {
-                resampled_buf.clear();
-                wsola.process(&samples, &mut resampled_buf);
-                std::mem::swap(&mut samples, &mut resampled_buf);
-            } else if (speed - 1.0).abs() >= 1e-4
-                && resampler.resample_into(&samples, &mut resampled_buf).is_ok()
-            {
-                std::mem::swap(&mut samples, &mut resampled_buf);
+                // Apply stereo panning, dynamic compression, 10-band equalizer, and Night Mode DSP before resampling
+                if stereo_pan.abs() > 0.01 {
+                    syncverse_codecs::audio::AudioStereoPan::pan_interleaved(
+                        &mut samples,
+                        stereo_pan,
+                    );
+                }
+                if let Some(ref mut c) = compressor {
+                    c.process(&mut samples);
+                }
+                if equalizer.is_active() {
+                    equalizer.process_interleaved(&mut samples);
+                }
+                if night_mode.is_enabled() {
+                    night_mode.process(&mut samples);
+                }
+
+                // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
+                // low-latency linear resampling for subtle +/-4% PLL micro-speed steering;
+                // transparent passthrough at 1.0x.
+                if should_use_wsola(speed) {
+                    resampled_buf.clear();
+                    wsola.process(&samples, &mut resampled_buf);
+                    std::mem::swap(&mut samples, &mut resampled_buf);
+                } else if (speed - 1.0).abs() >= 1e-4
+                    && resampler.resample_into(&samples, &mut resampled_buf).is_ok()
+                {
+                    std::mem::swap(&mut samples, &mut resampled_buf);
+                }
+
+                if samples.is_empty() {
+                    continue;
+                }
+
+                // Apply software gain only if the backend does not scale gain internally in its callback
+                if !sink.handles_gain_internally() {
+                    let effective_vol = if muted { 0.0 } else { volume };
+                    if (effective_vol - 1.0).abs() > 1e-4 {
+                        apply_gain(&mut samples, effective_vol);
+                    }
+                }
             }
 
             if samples.is_empty() {
                 continue;
             }
 
-            // Apply software gain only if the backend does not scale gain internally in its callback
-            if !sink.handles_gain_internally() {
-                let effective_vol = if muted { 0.0 } else { volume };
-                if (effective_vol - 1.0).abs() > 1e-4 {
-                    apply_gain(&mut samples, effective_vol);
+            match sink.write_samples(&samples) {
+                Ok(written) => {
+                    if written < samples.len() {
+                        // Requeue the unwritten tail losslessly at the front without re-running DSP.
+                        let ch = sink.channels().max(1) as u64;
+                        let sr = sink.sample_rate().max(1) as u64;
+                        let written_frames = (written as u64) / ch;
+                        let advanced_ms =
+                            ((written_frames as f64 * 1000.0 * speed) / (sr as f64)) as u64;
+                        samples.drain(..written);
+                        pending_queue.push_front(PendingAudioChunk {
+                            pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
+                            samples,
+                            generation: chunk.generation,
+                            processed: true,
+                        });
+                        // On zero-write backpressure (e.g. 44.1 kHz resampler tail busy), yield
+                        // briefly via recv_timeout so hardware can drain without spinning CPU.
+                        if written == 0 {
+                            match rx.recv_timeout(Duration::from_millis(2)) {
+                                Ok(cmd) => {
+                                    if !handle_audio_worker_command(
+                                        cmd,
+                                        &mut sink,
+                                        &mut local_generation,
+                                        &mut pending_queue,
+                                        &mut needs_fade_in,
+                                        &mut equalizer,
+                                        &mut compressor,
+                                        &mut night_mode,
+                                        &mut stereo_pan,
+                                        &mut volume,
+                                        &mut replay_gain,
+                                        &mut muted,
+                                        &mut speed,
+                                        &mut audio_delay_ms,
+                                        &resampler,
+                                        &mut wsola,
+                                        &clock,
+                                    ) {
+                                        return;
+                                    }
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    if !running.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-
-            if sink.write_samples(&samples).is_err() {
-                sink = create_default_audio_sink(false);
-                let effective_vol = if muted { 0.0 } else { volume };
-                sink.set_volume(effective_vol);
-                sink.set_muted(muted);
-                let _ = sink.write_samples(&samples);
+                Err(_) => {
+                    if !sink.is_device_healthy() {
+                        // Health-aware sink (CpalAudioSink) reported hot-unplug: keep it alive for
+                        // throttled `try_reopen_device()` recovery instead of downgrading to NullAudioSink.
+                        continue;
+                    }
+                    // Non-CPAL backend failure (e.g., PipeAudioSink broken pipe): rebuild default sink.
+                    sink = create_default_audio_sink(false);
+                    let effective_vol = if muted { 0.0 } else { volume };
+                    sink.set_volume(effective_vol);
+                    sink.set_muted(muted);
+                    if let Ok(written) = sink.write_samples(&samples) {
+                        if written < samples.len() {
+                            samples.drain(..written);
+                            pending_queue.push_front(PendingAudioChunk {
+                                pts_ms: chunk.pts_ms,
+                                samples,
+                                generation: chunk.generation,
+                                processed: true,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -706,6 +1031,7 @@ struct PlaybackSession {
     video_fps: Option<f64>,
     video_metadata: syncverse_ui::gui::dialogs::VideoStreamMetadata,
     chapters: Vec<syncverse_demux::MediaChapter>,
+    container_replay_gain: Option<ReplayGainTags>,
     fallback_notice: Option<String>,
 }
 
@@ -859,7 +1185,8 @@ impl PlaybackSession {
             }
         });
 
-        demuxer.set_active_streams(video_track_id, audio_track_id, true);
+        demuxer.set_active_streams(video_track_id, audio_track_id, false);
+        demuxer.set_active_subtitle_track(subtitle_track_id);
 
         let video_decoder = if let Some(ref track) = vt {
             if let Some(params) = demuxer.stream_parameters(track.track_id as usize) {
@@ -913,6 +1240,7 @@ impl PlaybackSession {
             rotation_degrees: vt.as_ref().and_then(|v| v.rotation_deg),
         };
         let chapters = demuxer.chapters().to_vec();
+        let container_replay_gain = info.replay_gain.clone();
 
         Ok(Self {
             demuxer,
@@ -936,14 +1264,30 @@ impl PlaybackSession {
             video_fps: video_frame_rate,
             video_metadata,
             chapters,
+            container_replay_gain,
             fallback_notice,
         })
+    }
+
+    /// Computes the ReplayGain linear multiplier (`ReplayGainMode::Track` when tags exist,
+    /// unity `1.0` otherwise) for the currently selected audio track.
+    fn active_audio_replay_gain(&self) -> f32 {
+        let track_rg = self
+            .audio_track_id
+            .and_then(|id| self.available_audio_tracks.iter().find(|t| t.track_id == id))
+            .or_else(|| self.available_audio_tracks.first())
+            .and_then(|t| t.replay_gain.as_ref());
+        compute_session_replay_gain_linear(
+            track_rg,
+            self.container_replay_gain.as_ref(),
+            ReplayGainMode::Track,
+        )
     }
 
     /// Switches the active subtitle track to the specified index (`None` = Off/Disabled).
     /// Returns the human-readable description of the selected track or "Off".
     fn select_subtitle_track(&mut self, track_idx: Option<usize>) -> (Option<usize>, String) {
-        match track_idx {
+        let result = match track_idx {
             Some(idx) if idx < self.available_subtitle_tracks.len() => {
                 self.selected_subtitle_track_index = Some(idx);
                 let track = &self.available_subtitle_tracks[idx];
@@ -958,6 +1302,113 @@ impl PlaybackSession {
                 self.selected_subtitle_track_index = None;
                 self.subtitle_track_id = None;
                 (None, "Off".to_string())
+            }
+        };
+        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+        result
+    }
+
+    /// Non-disruptively backfills cues for a newly selected embedded subtitle track across
+    /// `[current_pts - SUBTITLE_SEEK_BACKTRACK_MS .. catchup_dts]` so cues straddling the
+    /// current playback position appear immediately even though unused subtitle streams
+    /// were discarded (`AVDISCARD_ALL`) during playback.
+    fn backfill_selected_subtitle_non_disruptive(
+        &mut self,
+        current_pts: u64,
+        ui_event_tx: Option<&Sender<UiEvent>>,
+    ) {
+        let Some(sub_id) = self.subtitle_track_id else {
+            return;
+        };
+        let catchup_dts = self.last_demuxed_video_dts;
+        let was_eof = self.eof_reached;
+        let backtrack_ms = current_pts.saturating_sub(SUBTITLE_SEEK_BACKTRACK_MS);
+        let upper_bound_ms = catchup_dts
+            .unwrap_or(current_pts)
+            .max(current_pts)
+            .saturating_add(500);
+
+        if let Some(entry) = self.subtitle_decoders.get_mut(&sub_id) {
+            entry.decoder.flush();
+        }
+
+        let pacing_video = self.video_track_id;
+        let pacing_audio = if pacing_video.is_none() {
+            self.audio_track_id
+        } else {
+            None
+        };
+        self.demuxer
+            .set_active_streams(pacing_video, pacing_audio, false);
+        self.demuxer.set_active_subtitle_track(Some(sub_id));
+        let _ = self.demuxer.seek_to(backtrack_ms);
+
+        const MAX_SUBTITLE_BACKFILL_PACKETS: usize = 1024;
+        let mut packets_read = 0usize;
+        while packets_read < MAX_SUBTITLE_BACKFILL_PACKETS {
+            match self.demuxer.read_packet() {
+                Ok(Some(packet)) => {
+                    packets_read += 1;
+                    if packet.track_id == sub_id {
+                        if let Some(entry) = self.subtitle_decoders.get_mut(&sub_id) {
+                            process_embedded_subtitle_packet(
+                                entry,
+                                &packet.data,
+                                packet.pts_ms,
+                                packet.duration_ms.unwrap_or(3000),
+                                &mut self.available_subtitle_tracks,
+                                self.selected_subtitle_track_index,
+                                ui_event_tx,
+                            );
+                        }
+                        if !was_eof && packet.pts_ms > upper_bound_ms {
+                            break;
+                        }
+                    } else if !was_eof
+                        && (Some(packet.track_id) == pacing_video
+                            || Some(packet.track_id) == pacing_audio)
+                        && packet.pts_ms >= upper_bound_ms
+                    {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        // Restore active streams and re-align demuxer position cleanly without disrupting video.
+        self.demuxer
+            .set_active_streams(self.video_track_id, self.audio_track_id, false);
+        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+
+        if was_eof {
+            self.eof_reached = true;
+            return;
+        }
+
+        if let Some(target_dts) = catchup_dts {
+            let _ = self.demuxer.seek_to(target_dts);
+            self.eof_reached = false;
+            let mut catchup_pkts = 0usize;
+            while catchup_pkts < 512 {
+                match self.demuxer.read_packet() {
+                    Ok(Some(packet)) => {
+                        catchup_pkts += 1;
+                        if Some(packet.track_id) == self.video_track_id {
+                            let pkt_dts = packet.dts_ms.unwrap_or(packet.pts_ms);
+                            if pkt_dts > target_dts {
+                                self.last_demuxed_video_dts = Some(pkt_dts);
+                                self.pending_video_packets.push_back(packet);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        self.eof_reached = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }
@@ -1003,7 +1454,8 @@ impl PlaybackSession {
         self.audio_decoder = Some(new_decoder);
         self.audio_track_id = Some(track_id);
         self.demuxer
-            .set_active_streams(self.video_track_id, Some(track_id), true);
+            .set_active_streams(self.video_track_id, Some(track_id), false);
+        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
 
         let desc = format_track_info(&track);
         Ok(desc)
@@ -1218,6 +1670,80 @@ impl PlaybackSession {
         self.pending_video_packets.clear();
         self.unsent_video_packet = None;
         self.video_eof_sent = false;
+        for entry in self.subtitle_decoders.values_mut() {
+            entry.decoder.flush();
+        }
+
+        // Bounded subtitle backtrack-on-seek: when an embedded subtitle track is active and
+        // seeking past 0 ms, scan a bounded backtrack window so cues straddling `target_ms`
+        // whose packets precede the landed video keyframe display immediately.
+        if let Some(sub_id) = self.subtitle_track_id {
+            if target_ms > 0 {
+                let backtrack_ms = target_ms.saturating_sub(SUBTITLE_SEEK_BACKTRACK_MS);
+                let pacing_video = self.video_track_id;
+                let pacing_audio = if pacing_video.is_none() {
+                    self.audio_track_id
+                } else {
+                    None
+                };
+                self.demuxer
+                    .set_active_streams(pacing_video, pacing_audio, false);
+                self.demuxer.set_active_subtitle_track(Some(sub_id));
+                let _ = self.demuxer.seek_to(backtrack_ms);
+
+                const MAX_SUBTITLE_BACKTRACK_PACKETS: usize = 1024;
+                let mut bt_packets = 0usize;
+                let mut bt_interrupt: Option<SeekPrerollOutcome> = None;
+                while bt_packets < MAX_SUBTITLE_BACKTRACK_PACKETS {
+                    if bt_packets & 15 == 0 {
+                        if let Some(interrupt) = poll_seek_interrupt(
+                            command_rx,
+                            deferred_commands.as_deref_mut(),
+                            running,
+                        ) {
+                            bt_interrupt = Some(interrupt);
+                            break;
+                        }
+                    }
+                    match self.demuxer.read_packet() {
+                        Ok(Some(packet)) => {
+                            bt_packets += 1;
+                            if packet.track_id == sub_id {
+                                if let Some(entry) = self.subtitle_decoders.get_mut(&sub_id) {
+                                    process_embedded_subtitle_packet(
+                                        entry,
+                                        &packet.data,
+                                        packet.pts_ms,
+                                        packet.duration_ms.unwrap_or(3000),
+                                        &mut self.available_subtitle_tracks,
+                                        self.selected_subtitle_track_index,
+                                        ui_event_tx,
+                                    );
+                                }
+                                if packet.pts_ms > target_ms {
+                                    break;
+                                }
+                            } else if (Some(packet.track_id) == pacing_video
+                                || Some(packet.track_id) == pacing_audio)
+                                && packet.pts_ms >= target_ms
+                            {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+
+                // Always restore normal active stream masks before main seek or interrupt return.
+                self.demuxer
+                    .set_active_streams(self.video_track_id, self.audio_track_id, false);
+                self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+                if let Some(interrupt) = bt_interrupt {
+                    return interrupt;
+                }
+            }
+        }
+
         let _ = self.demuxer.seek_to(target_ms);
         self.last_demuxed_video_dts = Some(target_ms);
         self.last_demuxed_audio_pts_ms = Some(target_ms);
@@ -1227,9 +1753,6 @@ impl PlaybackSession {
         }
         if let Some(ref mut adec) = self.audio_decoder {
             adec.flush_buffers();
-        }
-        for entry in self.subtitle_decoders.values_mut() {
-            entry.decoder.flush();
         }
         self.eof_reached = false;
 
@@ -1533,7 +2056,8 @@ fn push_video_frame_stamped(
 }
 
 /// Attempts non-blocking packet submission (`try_send_packet_with_dts`) with `EAGAIN` drain/retry,
-/// compositing active bitmap subtitles onto decoded RGBA frames before pushing to `video_ring`.
+/// compositing active bitmap subtitles onto decoded RGBA frames before pushing to `video_ring`
+/// and recording presented PTS values into `pts_hist`.
 #[allow(clippy::too_many_arguments)]
 fn feed_video_packet_with_backpressure(
     packet: DemuxPacket,
@@ -1545,9 +2069,10 @@ fn feed_video_packet_with_backpressure(
     generation: u64,
     video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
     overflow_frame: &mut Option<VideoFrameRGBA>,
+    pts_hist: &mut PtsHistory,
 ) {
-    let drain_ready = |vdec: &mut UniversalVideoDecoder,
-                       overflow_frame: &mut Option<VideoFrameRGBA>| {
+    let mut drain_ready = |vdec: &mut UniversalVideoDecoder,
+                           overflow_frame: &mut Option<VideoFrameRGBA>| {
         while overflow_frame.is_none() {
             match vdec.receive_frame_rgba_pooled(rgba_pool, generation) {
                 Ok(Some(mut rgba)) => {
@@ -1561,6 +2086,7 @@ fn feed_video_packet_with_backpressure(
                     if !push_video_frame_stamped(rgba, generation, video_ring, overflow_frame) {
                         break;
                     }
+                    pts_hist.push(pts_ms);
                 }
                 _ => break,
             }
@@ -2059,6 +2585,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     name: format_track_info(at),
                                 });
                             }
+                            let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                new_session.active_audio_replay_gain(),
+                            ));
 
                             session = Some(new_session);
                             overflow_frame = None;
@@ -2126,6 +2655,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     server,
                                     pending_commit_unpause_ms,
                                     barrier_committed,
+                                    room_sequence,
                                     ..
                                 } => {
                                     server.reset_barrier();
@@ -2138,14 +2668,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         clock.set_state(now, PlaybackState::Paused);
                                         let _ = audio_tx.send(AudioWorkerCommand::Pause);
                                         server.set_media_state(0, speed, true);
-                                        let _ = server.broadcast_room_state();
+                                        broadcast_host_room_state(server, room_sequence);
                                         (0, false)
                                     } else {
                                         clock.seek_to(0.0, now);
                                         clock.set_state(now, PlaybackState::Playing);
                                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                         server.set_media_state(0, speed, false);
-                                        let _ = server.broadcast_room_state();
+                                        broadcast_host_room_state(server, room_sequence);
                                         (0, true)
                                     }
                                 }
@@ -2227,14 +2757,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 initial_flags |= SNAPSHOT_FLAG_MUTED;
                             }
                             let snap = PlayerUiSnapshot {
-                                monotonic_timestamp: 0,
+                                monotonic_timestamp: worker_start.elapsed().as_nanos() as u64,
                                 media_position_pts: initial_pos_ms.saturating_mul(1_000_000),
                                 media_duration_pts: dur_ms.saturating_mul(1_000_000),
                                 playback_state: initial_flags,
                                 pll_speed_ratio_q16: (speed * 65536.0) as u32,
                                 peer_count: 1,
                                 peers_ready: 1,
-                                room_sequence: 1,
+                                room_sequence: current_room_sequence(&party_role),
                                 ..Default::default()
                             };
                             last_published_snapshot = snap;
@@ -2265,6 +2795,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             is_video_buffering = false;
                             clock.set_state(Instant::now(), PlaybackState::Paused);
                             clock.seek_to(0.0, Instant::now());
+                            let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
                             broadcast_local_peer_status(
                                 false,
@@ -2276,10 +2807,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 &mut party_role,
                             );
                             let snap = PlayerUiSnapshot {
-                                monotonic_timestamp: 0,
+                                monotonic_timestamp: worker_start.elapsed().as_nanos() as u64,
                                 media_position_pts: 0,
                                 media_duration_pts: 0,
                                 playback_state: PLAYBACK_STATE_PAUSED,
+                                room_sequence: current_room_sequence(&party_role),
                                 ..Default::default()
                             };
                             last_published_snapshot = snap;
@@ -2328,13 +2860,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             server,
                             pending_commit_unpause_ms,
                             barrier_committed,
+                            room_sequence,
                             ..
                         } => {
                             if server.clients().is_empty() {
                                 clock.set_state(now, PlaybackState::Playing);
                                 let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                 server.set_media_state(current_pts, speed, false);
-                                let _ = server.broadcast_room_state();
+                                broadcast_host_room_state(server, room_sequence);
                             } else {
                                 clock.set_state(now, PlaybackState::Paused);
                                 let _ = audio_tx.send(AudioWorkerCommand::Pause);
@@ -2342,7 +2875,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 *pending_commit_unpause_ms =
                                     server.prepare_barrier_unpause(50).ok();
                                 *barrier_committed = false;
-                                let _ = server.broadcast_room_state();
+                                broadcast_host_room_state(server, room_sequence);
                             }
                         }
                         WatchPartyRole::Client { .. } => {
@@ -2484,13 +3017,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     server,
                                     pending_commit_unpause_ms,
                                     barrier_committed,
+                                    room_sequence,
                                     ..
                                 } => {
                                     if server.clients().is_empty() {
                                         clock.set_state(now, PlaybackState::Playing);
                                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                         server.set_media_state(current_pts_u64, speed, false);
-                                        let _ = server.broadcast_room_state();
+                                        broadcast_host_room_state(server, room_sequence);
                                     } else {
                                         clock.set_state(now, PlaybackState::Paused);
                                         let _ = audio_tx.send(AudioWorkerCommand::Pause);
@@ -2498,7 +3032,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         *pending_commit_unpause_ms =
                                             server.prepare_barrier_unpause(50).ok();
                                         *barrier_committed = false;
-                                        let _ = server.broadcast_room_state();
+                                        broadcast_host_room_state(server, room_sequence);
                                     }
                                 }
                                 WatchPartyRole::Client { .. } => {
@@ -2537,13 +3071,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 server,
                                 pending_commit_unpause_ms,
                                 barrier_committed,
+                                room_sequence,
                                 ..
                             } => {
                                 server.reset_barrier();
                                 *pending_commit_unpause_ms = None;
                                 *barrier_committed = false;
                                 server.set_media_state(current_pts, speed, true);
-                                let _ = server.broadcast_room_state();
+                                broadcast_host_room_state(server, room_sequence);
                             }
                             WatchPartyRole::Client { .. } => {
                                 send_client_peer_control(
@@ -2630,6 +3165,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         server,
                         pending_commit_unpause_ms,
                         barrier_committed,
+                        room_sequence,
                         ..
                     } = &mut party_role
                     {
@@ -2637,7 +3173,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         *pending_commit_unpause_ms = None;
                         *barrier_committed = false;
                         server.set_media_state(0, speed, true);
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                     }
                     // Notify Host/peers immediately that media was stopped and peer is no longer ready.
                     broadcast_local_peer_status(
@@ -2694,9 +3230,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     pts_hist.push(landed_pts);
 
                     match &mut party_role {
-                        WatchPartyRole::Host { server, .. } => {
+                        WatchPartyRole::Host {
+                            server,
+                            room_sequence,
+                            ..
+                        } => {
                             server.set_media_state(landed_pts, speed, !was_playing);
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                         WatchPartyRole::Client { .. } => {
                             send_client_peer_control(
@@ -2719,9 +3259,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                     let current_pts = clock.current_pts(now).max(0.0) as u64;
                     match &mut party_role {
-                        WatchPartyRole::Host { server, .. } => {
+                        WatchPartyRole::Host {
+                            server,
+                            room_sequence,
+                            ..
+                        } => {
                             server.set_media_state(current_pts, speed, !clock.is_playing());
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                         WatchPartyRole::Client { .. } => {
                             send_client_peer_control(
@@ -2769,6 +3313,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                    sess.active_audio_replay_gain(),
+                                ));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
@@ -2810,6 +3357,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_audio_generation = current_audio_generation.wrapping_add(1);
                             let _ = audio_tx.send(AudioWorkerCommand::Reset);
                             let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                            let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                sess.active_audio_replay_gain(),
+                            ));
                             let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                             let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
@@ -2851,6 +3401,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 PlayerCommand::SelectSubtitleTrack(track_index) => {
                     if let Some(ref mut sess) = session {
                         let (idx, name) = sess.select_subtitle_track(track_index);
+                        let cur_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
+                        sess.backfill_selected_subtitle_non_disruptive(cur_pts, None);
                         let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
                         let _ = event_tx.send(UiEvent::SubtitleDataDiscovered(ui_tracks));
                         let _ = event_tx.send(UiEvent::SubtitleTrackSelected {
@@ -2871,6 +3423,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 PlayerCommand::CycleSubtitleTrack => {
                     if let Some(ref mut sess) = session {
                         let (next_idx, name) = sess.cycle_subtitle_track();
+                        let cur_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
+                        sess.backfill_selected_subtitle_non_disruptive(cur_pts, None);
                         let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
                         let _ = event_tx.send(UiEvent::SubtitleDataDiscovered(ui_tracks));
                         let _ = event_tx.send(UiEvent::SubtitleTrackSelected {
@@ -3097,9 +3651,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     pts_hist.clear();
                     pts_hist.push(landed_pts);
                             match &mut party_role {
-                                WatchPartyRole::Host { server, .. } => {
+                                WatchPartyRole::Host {
+                                    server,
+                                    room_sequence,
+                                    ..
+                                } => {
                                     server.set_media_state(landed_pts, speed, !was_playing);
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 }
                                 WatchPartyRole::Client { .. } => {
                                     send_client_peer_control(
@@ -3148,9 +3706,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                             let current_pts = clock.current_pts(now).max(0.0) as u64;
                             match &mut party_role {
-                                WatchPartyRole::Host { server, .. } => {
+                                WatchPartyRole::Host {
+                                    server,
+                                    room_sequence,
+                                    ..
+                                } => {
                                     server.set_media_state(current_pts, speed, !clock.is_playing());
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 }
                                 WatchPartyRole::Client { .. } => {
                                     send_client_peer_control(
@@ -3623,11 +4185,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 last_peer_count: 0,
                                 last_probe_sent: now,
                                 upnp_rx,
-                                _upnp_guard: None,
+                                upnp_guard: None,
+                                last_upnp_error: None,
+                                last_upnp_poll: now,
                                 upnp_port: port,
                                 _crypto: crypto,
                                 pending_commit_unpause_ms: None,
                                 barrier_committed: false,
+                                room_sequence: 1,
                             };
 
                             broadcast_local_peer_status(
@@ -3813,6 +4378,10 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     party_role = WatchPartyRole::None;
                     nat_keepalive = None;
                     nat_mux = None;
+                    // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
+                    let disconnect_now = Instant::now();
+                    clock.reanchor(disconnect_now, speed);
+                    let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                     if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
                         last_sent_barrier_active = false;
                         last_sent_buffering_peers.clear();
@@ -3972,9 +4541,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 };
 
                                 pts_hist.push(landed);
-                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                if let WatchPartyRole::Host {
+                                    server,
+                                    room_sequence,
+                                    ..
+                                } = &mut party_role
+                                {
                                     server.set_media_state(landed, speed, true);
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 }
                                 let _ = event_tx.send(UiEvent::HudNotification {
                                     text: format!("Frame @ {} ms", landed),
@@ -4003,9 +4577,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     Some(&running),
                                 );
                                 pts_hist.push(landed);
-                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                if let WatchPartyRole::Host {
+                                    server,
+                                    room_sequence,
+                                    ..
+                                } = &mut party_role
+                                {
                                     server.set_media_state(landed, speed, true);
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 }
                                 let _ = event_tx.send(UiEvent::HudNotification {
                                     text: format!("Frame @ {} ms", landed),
@@ -4237,6 +4816,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 current_gen,
                                 &video_ring,
                                 &mut overflow_frame,
+                                &mut pts_hist,
                             );
                         }
                         did_work = true;
@@ -4267,6 +4847,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 current_gen,
                                 &video_ring,
                                 &mut overflow_frame,
+                                &mut pts_hist,
                             );
                         }
                         video_decoded_this_iter += 1;
@@ -4309,6 +4890,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                 current_gen,
                                                 &video_ring,
                                                 &mut overflow_frame,
+                                                &mut pts_hist,
                                             );
                                             video_decoded_this_iter += 1;
                                         }
@@ -4394,6 +4976,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                 ) {
                                                     break;
                                                 }
+                                                pts_hist.push(pts_ms);
                                             }
                                             _ => break,
                                         }
@@ -4423,11 +5006,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 last_peer_count,
                 last_probe_sent,
                 upnp_rx: _,
-                _upnp_guard: _,
+                upnp_guard: _,
+                last_upnp_error: _,
+                last_upnp_poll: _,
                 upnp_port: _,
                 _crypto: _,
                 pending_commit_unpause_ms,
                 barrier_committed,
+                room_sequence,
             } => {
                 // Poll incoming UDP datagrams
                 while let Ok(Some((_, sender_addr))) = server.poll_and_process() {
@@ -4481,7 +5067,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 ctrl.media_pts_ms
                             };
                             server.set_media_state(landed_pts, speed, !was_playing);
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                         PeerControlAction::Pause => {
                             gate_blocked = false;
@@ -4493,7 +5079,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             *barrier_committed = false;
                             let cur_pts = clock.current_pts(ctrl_now).max(0.0) as u64;
                             server.set_media_state(cur_pts, speed, true);
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                         PeerControlAction::Play => {
                             auto_paused_for_buffering = false;
@@ -4528,7 +5114,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     clock.set_state(ctrl_now, PlaybackState::Playing);
                                     let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                     server.set_media_state(cur_pts, speed, false);
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 } else if pending_commit_unpause_ms.is_none() {
                                     clock.set_state(ctrl_now, PlaybackState::Paused);
                                     let _ = audio_tx.send(AudioWorkerCommand::Pause);
@@ -4536,7 +5122,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     *pending_commit_unpause_ms =
                                         server.prepare_barrier_unpause(50).ok();
                                     *barrier_committed = false;
-                                    let _ = server.broadcast_room_state();
+                                    broadcast_host_room_state(server, room_sequence);
                                 }
                             }
                         }
@@ -4546,7 +5132,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                             let cur_pts = clock.current_pts(ctrl_now).max(0.0) as u64;
                             server.set_media_state(cur_pts, speed, !clock.is_playing());
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                         PeerControlAction::RequestSyncSnapshot => {}
                     }
@@ -4571,7 +5157,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
                         let current_pts = clock.current_pts(unpause_now).max(0.0) as u64;
                         server.set_media_state(current_pts, speed, false);
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                         did_work = true;
                     }
                 }
@@ -4666,7 +5252,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         *barrier_committed = false;
                         let cur_pts = clock.current_pts(pause_now).max(0.0) as u64;
                         server.set_media_state(cur_pts, speed, true);
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                         auto_paused_for_buffering = true;
                         let msg = format!("⏳ Paused — waiting for {} to buffer", buffering_peer);
                         let _ = event_tx.send(UiEvent::HudNotification {
@@ -4693,14 +5279,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         clock.set_state(resume_now, PlaybackState::Playing);
                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
                         server.set_media_state(cur_pts, speed, false);
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                     } else if pending_commit_unpause_ms.is_none() {
                         clock.set_state(resume_now, PlaybackState::Paused);
                         let _ = audio_tx.send(AudioWorkerCommand::Pause);
                         server.set_media_state(cur_pts, speed, true);
                         *pending_commit_unpause_ms = server.prepare_barrier_unpause(50).ok();
                         *barrier_committed = false;
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                     }
                     did_work = true;
                 }
@@ -4723,7 +5309,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let current_pts = clock.current_pts(now).max(0.0) as u64;
                     let is_paused = !clock.is_playing();
                     server.set_media_state(current_pts, speed, is_paused);
-                    let _ = server.broadcast_room_state();
+                    broadcast_host_room_state(server, room_sequence);
                 }
 
                 // Member list update (immediate on peer count change, otherwise ~2 Hz)
@@ -4923,8 +5509,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         ConnectionEvent::StateChanged(ClientConnectionState::Reconnecting {
                             attempt,
                         }) => {
-                            clock.reanchor(now_conn, 1.0);
-                            let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(1.0));
+                            speed = 1.0;
+                            clock.reanchor(now_conn, speed);
+                            let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                             let _ = event_tx.send(UiEvent::PartyConnectionState {
                                 state: PartyConnectionState::Reconnecting { attempt },
                             });
@@ -5074,11 +5661,16 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                     last_peer_count: 0,
                                                     last_probe_sent: now_conn,
                                                     upnp_rx: None,
-                                                    _upnp_guard: None,
+                                                    upnp_guard: None,
+                                                    last_upnp_error: None,
+                                                    last_upnp_poll: now_conn,
                                                     upnp_port: bound_port,
                                                     _crypto: crypto.clone(),
                                                     pending_commit_unpause_ms: None,
                                                     barrier_committed: false,
+                                                    room_sequence: 1u64.max(
+                                                        timeline.last_room_sequence.saturating_add(1),
+                                                    ),
                                                 });
                                             }
                                             Err(bind_err) => {
@@ -5198,6 +5790,10 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     party_role = WatchPartyRole::None;
                     nat_keepalive = None;
                     nat_mux = None;
+                    // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
+                    let disconnect_now = Instant::now();
+                    clock.reanchor(disconnect_now, speed);
+                    let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                     if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
                         last_sent_barrier_active = false;
                         last_sent_buffering_peers.clear();
@@ -5604,9 +6200,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         clock.seek_to(0.0, now);
                     }
                     current_pts_ms = 0.0;
-                    if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                    if let WatchPartyRole::Host {
+                        server,
+                        room_sequence,
+                        ..
+                    } = &mut party_role
+                    {
                         server.set_media_state(0, speed, false);
-                        let _ = server.broadcast_room_state();
+                        broadcast_host_room_state(server, room_sequence);
                     }
                 } else {
                     current_pts_ms = dur_ms as f64;
@@ -5629,9 +6230,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             worker_start.elapsed().as_millis() as u64,
                         );
                         let _ = event_tx.send(UiEvent::PlaybackEofReached);
-                        if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                        if let WatchPartyRole::Host {
+                            server,
+                            room_sequence,
+                            ..
+                        } = &mut party_role
+                        {
                             server.set_media_state(dur_ms, 1.0, true);
-                            let _ = server.broadcast_room_state();
+                            broadcast_host_room_state(server, room_sequence);
                         }
                     }
                 }
@@ -5794,7 +6400,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
             }
 
             let snap = PlayerUiSnapshot {
-                monotonic_timestamp: now.elapsed().as_nanos() as u64,
+                monotonic_timestamp: worker_start.elapsed().as_nanos() as u64,
                 media_position_pts: (current_pts_ms.max(0.0) * 1_000_000.0) as u64,
                 media_duration_pts: dur_ms * 1_000_000,
                 playback_state: playback_state_flags,
@@ -5804,7 +6410,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 pll_speed_ratio_q16: pll_ratio,
                 peer_count,
                 peers_ready,
-                room_sequence: 1,
+                room_sequence: current_room_sequence(&party_role),
             };
             last_published_snapshot = snap;
             exchange.publish(snap);
@@ -5827,10 +6433,21 @@ pub fn run_playback_worker_with_hw_and_dirs(
             }
         }
 
-        // 5. Sleep only when idle so decode/network bursts run with minimum jitter
-        if !did_work {
-            let sleep_ms = if clock.is_playing() { 1 } else { 4 };
-            thread::sleep(Duration::from_millis(sleep_ms));
+        // 5. Event-driven wait when idle so CPU/battery draw drops to near zero while UI commands wake instantaneously
+        if !did_work && deferred_commands.is_empty() {
+            let in_party = !matches!(party_role, WatchPartyRole::None);
+            let idle_timeout =
+                compute_playback_idle_timeout(clock.is_playing(), session.is_some(), in_party);
+            match command_rx.recv_timeout(idle_timeout) {
+                Ok(cmd) => deferred_commands.push_back(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(idle_timeout.min(Duration::from_millis(20)));
+                }
+            }
         }
     }
 
@@ -6281,6 +6898,7 @@ mod tests {
         night_mode.set_enabled(false);
         let mut pan = 0.0f32;
         let mut vol = 1.0f32;
+        let mut replay_gain = 1.0f32;
         let mut muted = false;
         let mut speed = 1.0f64;
         let mut delay_ms = 0i64;
@@ -6299,6 +6917,7 @@ mod tests {
             &mut night_mode,
             &mut pan,
             &mut vol,
+            &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
@@ -6321,6 +6940,7 @@ mod tests {
             &mut night_mode,
             &mut pan,
             &mut vol,
+            &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
@@ -6341,6 +6961,7 @@ mod tests {
             &mut night_mode,
             &mut pan,
             &mut vol,
+            &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
@@ -6349,6 +6970,27 @@ mod tests {
             &clock,
         ));
         assert!(night_mode.is_enabled());
+
+        assert!(handle_audio_worker_command(
+            AudioWorkerCommand::SetReplayGain(0.5),
+            &mut sink,
+            &mut local_gen,
+            &mut pending,
+            &mut needs_fade_in,
+            &mut eq,
+            &mut comp,
+            &mut night_mode,
+            &mut pan,
+            &mut vol,
+            &mut replay_gain,
+            &mut muted,
+            &mut speed,
+            &mut delay_ms,
+            &resampler,
+            &mut wsola,
+            &clock,
+        ));
+        assert!((replay_gain - 0.5).abs() < 1e-6);
 
         assert!(handle_audio_worker_command(
             AudioWorkerCommand::Reset,
@@ -6361,6 +7003,7 @@ mod tests {
             &mut night_mode,
             &mut pan,
             &mut vol,
+            &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
@@ -6370,5 +7013,6 @@ mod tests {
         ));
         assert_eq!(local_gen, 1);
         assert!(needs_fade_in);
+        assert!((replay_gain - 0.5).abs() < 1e-6);
     }
 }

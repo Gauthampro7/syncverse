@@ -16,12 +16,16 @@ mod subtitle_runtime;
 mod sync_runtime;
 
 pub use aggregator::{SubsystemMetrics, TelemetryAggregator};
-pub use audio_sink::{AudioSink, AutoAudioSink, MockAudioSink, NullAudioSink, PipeAudioSink};
+pub use audio_sink::{
+    list_output_device_names, AudioSink, AutoAudioSink, MockAudioSink, NullAudioSink,
+    PipeAudioSink,
+};
 pub use coordinator::{MediaInfo, PartyRole, PlayerCoordinator};
 pub use error::CoreError;
 pub use interactive::{InteractivePlayer, PlayerInputMode};
 pub use playback_runtime::{
-    launch_desktop_player_app, run_playback_worker, AudioWorkerCommand, VIDEO_RING_CAPACITY,
+    compute_playback_idle_timeout, compute_session_replay_gain_linear, launch_desktop_player_app,
+    run_audio_sink_worker_with_sink, run_playback_worker, AudioWorkerCommand, VIDEO_RING_CAPACITY,
 };
 pub use syncverse_common::normalize_target_path;
 
