@@ -64,14 +64,12 @@ pub struct SingleInstanceIpc;
 impl SingleInstanceIpc {
     /// Returns the default per-user IPC socket / lockfile path:
     /// - Unix: `$XDG_RUNTIME_DIR/syncverse.sock`, falling back to `/tmp/syncverse-<uid>.sock`.
-    /// - Windows: `%LOCALAPPDATA%\syncverse\ipc.port`, falling back to `<temp>\syncverse\ipc.port`.
+    /// - Windows: `%LOCALAPPDATA%\syncverse\ipc.port`, falling back to
+    ///   `%USERPROFILE%\AppData\Local\syncverse\ipc.port` and then `<temp>\syncverse\ipc.port`.
     pub fn default_socket_path() -> PathBuf {
         #[cfg(windows)]
         {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            return base.join("syncverse").join("ipc.port");
+            return default_windows_socket_path_from(|k| std::env::var_os(k), std::env::temp_dir);
         }
         #[cfg(not(windows))]
         {
@@ -134,34 +132,63 @@ impl SingleInstanceIpc {
     }
 }
 
-/// Encodes paths as newline-delimited UTF-8 lines, skipping empty entries.
+/// Resolves the Windows per-user IPC port-file path, ignoring empty/whitespace env vars.
+#[cfg(any(windows, test))]
+fn default_windows_socket_path_from(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+    temp_dir: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    let non_empty = |k: &str| {
+        get(k)
+            .filter(|v| {
+                v.to_str()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| !v.is_empty())
+            })
+            .map(PathBuf::from)
+    };
+    let base = non_empty("LOCALAPPDATA")
+        .or_else(|| non_empty("USERPROFILE").map(|u| u.join("AppData").join("Local")))
+        .unwrap_or_else(temp_dir);
+    base.join("syncverse").join("ipc.port")
+}
+
+/// Encodes paths as newline-delimited UTF-8 lines, skipping empty entries or paths
+/// containing embedded line breaks while preserving spaces, Unicode, and Windows drive/UNC paths.
 #[cfg(any(unix, windows, test))]
 fn encode_paths_payload(paths: &[PathBuf]) -> String {
     let mut payload = String::new();
     for p in paths {
-        let line = p.to_string_lossy();
-        if !line.is_empty() {
-            payload.push_str(&line);
+        let raw = p.to_string_lossy();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if !line.is_empty() && !line.contains(['\r', '\n']) {
+            payload.push_str(line);
             payload.push('\n');
         }
     }
     payload
 }
 
-/// Parses a loopback TCP port number from a port lockfile.
+/// Parses a loopback TCP port number from a port lockfile (tolerating UTF-8 BOM and CRLF).
 #[cfg(any(windows, test))]
 fn read_port_from_lockfile(port_file: &Path) -> Option<u16> {
     let contents = std::fs::read_to_string(port_file).ok()?;
-    let trimmed = contents.trim();
+    let trimmed = contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&contents)
+        .trim();
     let port: u16 = trimmed.parse().ok()?;
     if port == 0 { None } else { Some(port) }
 }
 
 /// Connects to `127.0.0.1:<port>` from `port_file` and forwards newline-delimited UTF-8 paths.
+///
+/// Enforces bounded connect, read, and write timeouts so a hung peer can never freeze startup,
+/// and half-closes the write side (`Shutdown::Write`) for a clean Winsock TCP FIN handoff.
 #[cfg(any(windows, test))]
 fn try_forward_via_port_file(port_file: &Path, paths: &[PathBuf]) -> bool {
     use std::io::Write;
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::time::Duration;
 
     let Some(port) = read_port_from_lockfile(port_file) else {
@@ -171,14 +198,89 @@ fn try_forward_via_port_file(port_file: &Path, paths: &[PathBuf]) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
     };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
     let payload = encode_paths_payload(paths);
     if payload.is_empty() {
+        let _ = stream.shutdown(Shutdown::Both);
         return true;
     }
 
-    stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+    let ok = stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
+    let _ = stream.shutdown(Shutdown::Write);
+    ok
+}
+
+/// Binds a non-blocking `127.0.0.1:0` loopback TCP listener and records its port atomically
+/// in `socket_path`, recovering stale/corrupt port files and detecting live instances.
+#[cfg(any(windows, test))]
+fn bind_port_file_listener(
+    socket_path: &Path,
+) -> Result<(std::net::TcpListener, u16), IpcError> {
+    use std::io::ErrorKind;
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    if socket_path.exists() {
+        if let Some(port) = read_port_from_lockfile(socket_path) {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(IpcError::AlreadyRunning(socket_path.to_path_buf()));
+            }
+        }
+        // Stale or corrupt port lockfile from a crashed/unclean exit: remove before re-binding.
+        if let Err(err) = std::fs::remove_file(socket_path) {
+            if err.kind() != ErrorKind::NotFound {
+                return Err(IpcError::Io(err));
+            }
+        }
+    }
+
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    syncverse_common::atomic_write(socket_path, port.to_string().as_bytes()).map_err(|err| {
+        match err {
+            syncverse_common::UserDataError::Io { source, .. } => IpcError::Io(source),
+            syncverse_common::UserDataError::NoDirectory => IpcError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                "no IPC directory",
+            )),
+        }
+    })?;
+    Ok((listener, port))
+}
+
+/// Polls all pending non-blocking TCP connections on `listener` with bounded read/write timeouts.
+#[cfg(any(windows, test))]
+fn poll_tcp_listener(listener: &std::net::TcpListener) -> Vec<PathBuf> {
+    use std::io::ErrorKind;
+    use std::time::Duration;
+
+    let mut received = Vec::new();
+    loop {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                received.extend(read_bounded_paths(stream));
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+    received
 }
 
 /// Resolves a stable per-user UID string using safe standard-library APIs (zero `unsafe`).
@@ -223,6 +325,8 @@ pub struct SingleInstanceServer {
     listener: std::os::unix::net::UnixListener,
     #[cfg(windows)]
     listener: std::net::TcpListener,
+    #[cfg(windows)]
+    bound_port: u16,
 }
 
 impl SingleInstanceServer {
@@ -266,36 +370,14 @@ impl SingleInstanceServer {
     }
 
     /// Binds a new non-blocking loopback TCP single-instance server on Windows and writes
-    /// its ephemeral port to `socket_path` (`ipc.port`).
+    /// its ephemeral port atomically to `socket_path` (`ipc.port`).
     #[cfg(windows)]
     pub fn bind_at(socket_path: PathBuf) -> Result<Self, IpcError> {
-        use std::net::{SocketAddr, TcpListener, TcpStream};
-        use std::time::Duration;
-
-        if socket_path.exists() {
-            if let Some(port) = read_port_from_lockfile(&socket_path) {
-                let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-                    return Err(IpcError::AlreadyRunning(socket_path));
-                }
-            }
-            // Stale port lockfile from a crashed/unclean exit: remove before re-binding.
-            std::fs::remove_file(&socket_path)?;
-        }
-
-        if let Some(parent) = socket_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        listener.set_nonblocking(true)?;
-        std::fs::write(&socket_path, port.to_string())?;
+        let (listener, bound_port) = bind_port_file_listener(&socket_path)?;
         Ok(Self {
             socket_path,
             listener,
+            bound_port,
         })
     }
 
@@ -337,22 +419,7 @@ impl SingleInstanceServer {
     /// Polls all pending non-blocking loopback TCP connections on Windows.
     #[cfg(windows)]
     pub fn poll_incoming_paths(&self) -> Vec<PathBuf> {
-        use std::io::ErrorKind;
-        use std::time::Duration;
-
-        let mut received = Vec::new();
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _addr)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                    received.extend(read_bounded_paths(stream));
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-        received
+        poll_tcp_listener(&self.listener)
     }
 
     /// No-op stub on unsupported platforms (always returns an empty `Vec`).
@@ -362,10 +429,19 @@ impl SingleInstanceServer {
     }
 }
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 impl Drop for SingleInstanceServer {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceServer {
+    fn drop(&mut self) {
+        if read_port_from_lockfile(&self.socket_path) == Some(self.bound_port) {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -383,13 +459,62 @@ mod tests {
     }
 
     #[test]
-    fn test_default_socket_path_ends_with_sock() {
+    fn test_default_socket_path_platform_convention() {
         let path = SingleInstanceIpc::default_socket_path();
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
             .expect("socket path must have a valid filename");
-        assert!(name.starts_with("syncverse") && name.ends_with(".sock"));
+        #[cfg(windows)]
+        {
+            assert_eq!(name, "ipc.port");
+            assert_eq!(
+                path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+                Some("syncverse")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(name.starts_with("syncverse") && name.ends_with(".sock"));
+        }
+    }
+
+    #[test]
+    fn test_windows_default_socket_path_empty_env_fallbacks() {
+        let local = default_windows_socket_path_from(
+            |k| (k == "LOCALAPPDATA").then(|| "C:\\Users\\Alice\\AppData\\Local".into()),
+            || PathBuf::from("C:\\Temp"),
+        );
+        assert_eq!(
+            local,
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Local")
+                .join("syncverse")
+                .join("ipc.port")
+        );
+
+        let fallback_profile = default_windows_socket_path_from(
+            |k| match k {
+                "LOCALAPPDATA" => Some("   ".into()),
+                "USERPROFILE" => Some("C:\\Users\\Bob".into()),
+                _ => None,
+            },
+            || PathBuf::from("C:\\Temp"),
+        );
+        assert_eq!(
+            fallback_profile,
+            PathBuf::from("C:\\Users\\Bob")
+                .join("AppData")
+                .join("Local")
+                .join("syncverse")
+                .join("ipc.port")
+        );
+
+        let fallback_temp =
+            default_windows_socket_path_from(|_| Some("".into()), || PathBuf::from("C:\\Temp"));
+        assert_eq!(
+            fallback_temp,
+            PathBuf::from("C:\\Temp").join("syncverse").join("ipc.port")
+        );
     }
 
     #[cfg(unix)]
@@ -498,27 +623,131 @@ mod tests {
 
     #[test]
     fn test_ipc_port_file_forward_round_trip() {
-        use std::net::TcpListener;
-
         let port_file = temp_socket_path("portfile");
         let _ = std::fs::remove_file(&port_file);
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("local addr").port();
-        std::fs::write(&port_file, port.to_string()).expect("write port file");
-
+        let (listener, port) = bind_port_file_listener(&port_file).expect("bind port file");
         assert_eq!(read_port_from_lockfile(&port_file), Some(port));
 
-        let outgoing = vec![PathBuf::from("C:\\Movies\\Demo.mkv")];
-        let handle = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept loopback");
-            read_bounded_paths(stream)
-        });
+        // Windows paths with spaces, parentheses, brackets, UTF-8/CJK, and UNC prefixes.
+        let outgoing = vec![
+            PathBuf::from("C:\\Users\\Gautham Pro\\My Videos\\Blade Runner 2049 (2017) [HDR10].mkv"),
+            PathBuf::from("D:\\アニメ\\君の名は (2016)\\映画 01.mp4"),
+            PathBuf::from("\\\\MediaServer\\Shared Movies\\Watch Party Night.mkv"),
+        ];
 
         assert!(try_forward_via_port_file(&port_file, &outgoing));
-        let received = handle.join().expect("join receiver");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut received = Vec::new();
+        while received.is_empty() && std::time::Instant::now() < deadline {
+            received = poll_tcp_listener(&listener);
+            if received.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         assert_eq!(received, outgoing);
 
         let _ = std::fs::remove_file(&port_file);
+    }
+
+    #[test]
+    fn test_ipc_read_bounded_paths_handles_windows_crlf_spaces_and_utf8() {
+        let payload = concat!(
+            "C:\\Users\\My User\\Movies\\Film Name (2026).mkv\r\n",
+            "\r\n",
+            "D:\\Media\\日本語 テスト\\video 01.mp4\r\n",
+            "\\\\NAS\\Video Share\\Space Path\\clip.webm\r\n",
+        );
+        let parsed = read_bounded_paths(std::io::Cursor::new(payload.as_bytes()));
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("C:\\Users\\My User\\Movies\\Film Name (2026).mkv"),
+                PathBuf::from("D:\\Media\\日本語 テスト\\video 01.mp4"),
+                PathBuf::from("\\\\NAS\\Video Share\\Space Path\\clip.webm"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ipc_port_file_stale_recovery_and_already_running() {
+        let port_file = temp_socket_path("port_stale");
+        let _ = std::fs::remove_file(&port_file);
+
+        // Corrupt content + BOM/CRLF + zero port are rejected cleanly.
+        std::fs::write(&port_file, b"not-a-port").unwrap();
+        assert_eq!(read_port_from_lockfile(&port_file), None);
+        assert!(!try_forward_via_port_file(
+            &port_file,
+            &[PathBuf::from("C:\\Movies\\a.mkv")]
+        ));
+
+        std::fs::write(&port_file, "\u{feff}0\r\n").unwrap();
+        assert_eq!(read_port_from_lockfile(&port_file), None);
+
+        // Stale port pointing to a closed ephemeral port.
+        let closed_port = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        std::fs::write(&port_file, format!("\u{feff}{closed_port}\r\n")).unwrap();
+        assert_eq!(read_port_from_lockfile(&port_file), Some(closed_port));
+        assert!(!try_forward_via_port_file(
+            &port_file,
+            &[PathBuf::from("C:\\Movies\\a.mkv")]
+        ));
+
+        // Binding recovers from the stale file and detects a live duplicate.
+        let (_listener, live_port) =
+            bind_port_file_listener(&port_file).expect("must recover stale port file");
+        assert_eq!(read_port_from_lockfile(&port_file), Some(live_port));
+
+        let dup = bind_port_file_listener(&port_file);
+        assert!(
+            matches!(dup, Err(IpcError::AlreadyRunning(ref p)) if p == &port_file),
+            "live port-file listener must return AlreadyRunning, got: {dup:?}"
+        );
+
+        let _ = std::fs::remove_file(&port_file);
+    }
+
+    #[test]
+    fn test_ipc_port_file_hung_peer_respects_read_timeout() {
+        use std::net::TcpStream;
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let port_file = temp_socket_path("port_hung");
+        let _ = std::fs::remove_file(&port_file);
+
+        let (listener, port) = bind_port_file_listener(&port_file).expect("bind port file");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let connected = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let c_bg = Arc::clone(&connected);
+        let r_bg = Arc::clone(&release);
+
+        // Hold an open connection that never sends bytes or closes until released.
+        let peer = std::thread::spawn(move || {
+            let _stream = TcpStream::connect(addr).expect("connect hung peer");
+            c_bg.wait();
+            r_bg.wait();
+        });
+
+        connected.wait();
+        let start = Instant::now();
+        let received = poll_tcp_listener(&listener);
+        let elapsed = start.elapsed();
+
+        release.wait();
+        peer.join().expect("join hung peer");
+        let _ = std::fs::remove_file(&port_file);
+
+        assert!(received.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "poll_tcp_listener must not hang on silent peer (took {elapsed:?})"
+        );
     }
 }

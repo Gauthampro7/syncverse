@@ -3,10 +3,11 @@
 //! Everything here is a tiny in-tree text format; there is no external dependency.
 //!
 //! * [`UserDirs`] resolves the config (`$XDG_CONFIG_HOME`, `%APPDATA%`) and state
-//!   (`$XDG_STATE_HOME`) directories.
-//! * [`atomic_write`] replaces a file crash-safely: write `<file>.tmp`, `fsync`,
-//!   `rename`, then `fsync` the directory. A crash at any point leaves either the
-//!   old or the new content, and a leftover `.tmp` is ignored by every reader.
+//!   (`$XDG_STATE_HOME`, `%LOCALAPPDATA%`) directories.
+//! * [`atomic_write`] replaces a file crash-safely: write a PID+nonce temporary file,
+//!   `fsync`, atomically replace the target (`rename` on Unix, backup-swap with rollback
+//!   on Windows), then `fsync` the directory on Unix. A crash at any point leaves either
+//!   the old or the new content, and a leftover `.tmp` is ignored by every reader.
 //! * [`Settings`] is a versioned `key=value` file. Unknown keys are preserved on
 //!   rewrite; corrupt lines, a UTF-8 BOM and CRLF endings are tolerated.
 //! * [`FileKey`] identifies a media file by `size + CRC32(first 64 KiB) +
@@ -18,6 +19,7 @@ use crate::crc::Crc32;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 /// Current settings file format version, written as `settings_version=1`.
@@ -71,27 +73,48 @@ pub struct UserDirs {
 impl UserDirs {
     /// Resolves directories from the process environment.
     ///
-    /// Config: `XDG_CONFIG_HOME` → `APPDATA` → `USERPROFILE\AppData\Roaming` → `~/.config`.
-    /// State: `XDG_STATE_HOME` → `LOCALAPPDATA` → `APPDATA` → `~/.local/state`.
+    /// Config: `XDG_CONFIG_HOME` → `APPDATA` → `USERPROFILE\AppData\Roaming`
+    ///         → `HOMEDRIVE+HOMEPATH\AppData\Roaming` → `~/.config`.
+    /// State:  `XDG_STATE_HOME` → `LOCALAPPDATA` → `USERPROFILE\AppData\Local`
+    ///         → `HOMEDRIVE+HOMEPATH\AppData\Local` → `APPDATA` → `~/.local/state`.
     pub fn from_env() -> Result<Self, UserDataError> {
-        Self::from_lookup(|k| std::env::var_os(k).filter(|v| !v.is_empty()))
+        Self::from_lookup(|k| std::env::var_os(k))
     }
 
     /// Resolves directories using a custom variable lookup (used by tests).
+    ///
+    /// Missing, empty, or whitespace-only environment variables are treated as unset.
     pub fn from_lookup(
         get: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self, UserDataError> {
-        let p = |k: &str| get(k).map(PathBuf::from);
+        let non_empty = |k: &str| {
+            get(k).filter(|v| {
+                v.to_str()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| !v.is_empty())
+            })
+        };
+        let p = |k: &str| non_empty(k).map(PathBuf::from);
         let home = p("HOME");
+        let win_profile = p("USERPROFILE").or_else(|| {
+            let mut drive = non_empty("HOMEDRIVE")?;
+            let home_path = non_empty("HOMEPATH")?;
+            drive.push(home_path);
+            Some(PathBuf::from(drive))
+        });
         let config = p("XDG_CONFIG_HOME")
             .or_else(|| p("APPDATA"))
-            .or_else(|| p("USERPROFILE").map(|u| u.join("AppData").join("Roaming")))
+            .or_else(|| {
+                win_profile
+                    .clone()
+                    .map(|u| u.join("AppData").join("Roaming"))
+            })
             .or_else(|| home.clone().map(|h| h.join(".config")))
             .ok_or(UserDataError::NoDirectory)?;
         let state = p("XDG_STATE_HOME")
             .or_else(|| p("LOCALAPPDATA"))
+            .or_else(|| win_profile.map(|u| u.join("AppData").join("Local")))
             .or_else(|| p("APPDATA"))
-            .or_else(|| p("USERPROFILE").map(|u| u.join("AppData").join("Local")))
             .or_else(|| home.map(|h| h.join(".local").join("state")))
             .ok_or(UserDataError::NoDirectory)?;
         Ok(Self {
@@ -131,6 +154,8 @@ impl UserDirs {
 
 // ─────────────────────────── atomic write ───────────────────────────
 
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
 fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
@@ -140,43 +165,129 @@ fn tmp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// First half of [`atomic_write`]: writes and `fsync`s `<path>.tmp` without touching `path`.
-///
-/// Exposed so tests can simulate a crash between staging and commit.
-pub fn stage_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, UserDataError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+fn unique_sidecar_path(path: &Path, ext: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{pid}.{nonce}.{ext}"));
+    path.with_file_name(name)
+}
+
+fn write_and_sync_file(dst: &Path, target: &Path, bytes: &[u8]) -> Result<(), UserDataError> {
+    if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(io_err("create_dir", parent))?;
     }
-    let tmp = tmp_path(path);
     let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&tmp)
-        .map_err(io_err("create", &tmp))?;
-    f.write_all(bytes).map_err(io_err("write", &tmp))?;
-    f.sync_all().map_err(io_err("fsync", &tmp))?;
-    Ok(tmp)
-}
-
-/// Second half of [`atomic_write`]: renames the staged `.tmp` over `path`, then syncs the directory.
-pub fn commit_tmp(path: &Path) -> Result<(), UserDataError> {
-    let tmp = tmp_path(path);
-    fs::rename(&tmp, path).map_err(io_err("rename", &tmp))?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(dir) = File::open(parent) {
-            // Best effort: some filesystems refuse directory fsync.
-            let _ = dir.sync_all();
-        }
-    }
+        .open(target)
+        .map_err(io_err("create", target))?;
+    f.write_all(bytes).map_err(io_err("write", target))?;
+    f.sync_all().map_err(io_err("fsync", target))?;
     Ok(())
 }
 
-/// Atomically replaces `path` with `bytes` (tmp + fsync + rename).
+/// Replaces `dst` with `src` using a pure-Rust backup-swap sequence with rollback:
+/// `rename(dst, bak)` → `rename(src, dst)` → `remove(bak)`.
+///
+/// On Windows, `std::fs::rename(src, dst)` can fail with `AlreadyExists` or
+/// `PermissionDenied` when `dst` already exists. Moving `dst` aside into a unique
+/// `.bak` file first guarantees that either the new file lands intact or the original
+/// `dst` is restored on error, with zero `unsafe` code.
+#[cfg(any(windows, test))]
+fn swap_with_backup(src: &Path, dst: &Path) -> Result<(), UserDataError> {
+    // Ensure `src` exists before touching `dst` so a missing staged file leaves `dst` intact.
+    fs::metadata(src).map_err(io_err("rename", src))?;
+
+    if !dst.exists() {
+        return fs::rename(src, dst).map_err(io_err("rename", src));
+    }
+
+    let bak = unique_sidecar_path(dst, "bak");
+    let _ = fs::remove_file(&bak);
+    fs::rename(dst, &bak).map_err(io_err("rename", dst))?;
+
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(err) => {
+            // Roll back the original file so the destination is never left missing.
+            let _ = fs::rename(&bak, dst);
+            Err(io_err("rename", src)(err))
+        }
+    }
+}
+
+fn commit_staged_file(src: &Path, dst: &Path) -> Result<(), UserDataError> {
+    #[cfg(windows)]
+    {
+        // Retry briefly only on transient Windows sharing/AV locks (`PermissionDenied`).
+        let mut backoff_ms = 5u64;
+        for attempt in 0..4 {
+            match swap_with_backup(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(UserDataError::Io { ref source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied && attempt < 3 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                    backoff_ms *= 2;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on final attempt");
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).map_err(io_err("rename", src))?;
+        #[cfg(unix)]
+        if let Some(parent) = dst.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = File::open(parent) {
+                // Best effort: some filesystems refuse directory fsync.
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// First half of [`atomic_write`]: writes and `fsync`s `<path>.tmp` without touching `path`.
+///
+/// Exposed so tests can simulate a crash between staging and commit.
+pub fn stage_tmp(path: &Path, bytes: &[u8]) -> Result<PathBuf, UserDataError> {
+    let tmp = tmp_path(path);
+    write_and_sync_file(path, &tmp, bytes)?;
+    Ok(tmp)
+}
+
+/// Second half of [`atomic_write`]: replaces `path` with the staged `<path>.tmp`, then syncs the directory on Unix.
+pub fn commit_tmp(path: &Path) -> Result<(), UserDataError> {
+    let tmp = tmp_path(path);
+    commit_staged_file(&tmp, path)
+}
+
+/// Atomically replaces `path` with `bytes` using a unique PID+nonce temporary file,
+/// `fsync`, and platform-native crash-safe replacement.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), UserDataError> {
-    stage_tmp(path, bytes)?;
-    commit_tmp(path)
+    let staged = unique_sidecar_path(path, "tmp");
+    if let Err(err) = write_and_sync_file(path, &staged, bytes) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    if let Err(err) = commit_staged_file(&staged, path) {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    // Clean up any leftover legacy `<path>.tmp` from an interrupted earlier run.
+    let _ = fs::remove_file(tmp_path(path));
+    Ok(())
 }
 
 /// Reads a text file, returning `None` if absent/unreadable; strips a UTF-8 BOM, lossy-decodes.
@@ -646,5 +757,151 @@ mod tests {
 
         s.set(keys::REPLAY_GAIN_MODE, "invalid_value");
         assert_eq!(s.replay_gain_mode(), "track");
+    }
+
+    #[test]
+    fn dirs_windows_env_resolution_and_empty_var_fallbacks() {
+        // Normal Windows environment: %APPDATA% for config, %LOCALAPPDATA% for state.
+        let win = UserDirs::from_lookup(|k| match k {
+            "APPDATA" => Some("C:\\Users\\Alice\\AppData\\Roaming".into()),
+            "LOCALAPPDATA" => Some("C:\\Users\\Alice\\AppData\\Local".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            win.config,
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Roaming").join("syncverse")
+        );
+        assert_eq!(
+            win.state,
+            PathBuf::from("C:\\Users\\Alice\\AppData\\Local").join("syncverse")
+        );
+
+        // Empty / whitespace APPDATA & LOCALAPPDATA must fall back cleanly to USERPROFILE.
+        let fallback = UserDirs::from_lookup(|k| match k {
+            "APPDATA" => Some("".into()),
+            "LOCALAPPDATA" => Some("   ".into()),
+            "USERPROFILE" => Some("C:\\Users\\Bob".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            fallback.config,
+            PathBuf::from("C:\\Users\\Bob")
+                .join("AppData")
+                .join("Roaming")
+                .join("syncverse")
+        );
+        assert_eq!(
+            fallback.state,
+            PathBuf::from("C:\\Users\\Bob")
+                .join("AppData")
+                .join("Local")
+                .join("syncverse")
+        );
+
+        // Missing APPDATA/LOCALAPPDATA/USERPROFILE falls back to HOMEDRIVE + HOMEPATH.
+        let drive_fallback = UserDirs::from_lookup(|k| match k {
+            "HOMEDRIVE" => Some("D:".into()),
+            "HOMEPATH" => Some("\\Users\\Carol".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            drive_fallback.config,
+            PathBuf::from("D:\\Users\\Carol")
+                .join("AppData")
+                .join("Roaming")
+                .join("syncverse")
+        );
+        assert_eq!(
+            drive_fallback.state,
+            PathBuf::from("D:\\Users\\Carol")
+                .join("AppData")
+                .join("Local")
+                .join("syncverse")
+        );
+
+        // All whitespace/empty env vars -> NoDirectory.
+        assert!(matches!(
+            UserDirs::from_lookup(|k| match k {
+                "APPDATA" | "LOCALAPPDATA" | "USERPROFILE" | "HOME" => Some("  ".into()),
+                _ => None,
+            }),
+            Err(UserDataError::NoDirectory)
+        ));
+    }
+
+    #[test]
+    fn swap_with_backup_replaces_existing_and_preserves_on_missing_src() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv_ud_swap_{}_{}",
+            std::process::id(),
+            TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dst = dir.join("settings.conf");
+        let src1 = dir.join("stage1.tmp");
+        fs::write(&src1, b"v1").unwrap();
+
+        // Fresh destination (does not exist yet).
+        swap_with_backup(&src1, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"v1");
+        assert!(!src1.exists());
+
+        // Overwrite existing destination via backup-swap; no .bak files left behind.
+        let src2 = dir.join("stage2.tmp");
+        fs::write(&src2, b"v2-updated").unwrap();
+        swap_with_backup(&src2, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"v2-updated");
+        assert!(!src2.exists());
+        let leftover_bak = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".bak"));
+        assert!(!leftover_bak, "backup file must be removed after swap");
+
+        // Missing source must return error and leave existing destination untouched.
+        let missing = dir.join("does_not_exist.tmp");
+        assert!(matches!(
+            swap_with_backup(&missing, &dst),
+            Err(UserDataError::Io { .. })
+        ));
+        assert_eq!(fs::read(&dst).unwrap(), b"v2-updated");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_overwrites_repeatedly_with_unique_tmp_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv_ud_repeat_{}_{}",
+            std::process::id(),
+            TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("state.tsv");
+        for i in 0..8u32 {
+            let body = format!("revision={i}\n");
+            atomic_write(&p, body.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        }
+
+        // Verify no orphan .tmp or .bak files remain.
+        let orphans: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.ends_with(".tmp") || n.ends_with(".bak")
+            })
+            .collect();
+        assert!(orphans.is_empty(), "unexpected orphan files: {orphans:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
