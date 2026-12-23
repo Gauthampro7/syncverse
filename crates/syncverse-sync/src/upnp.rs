@@ -91,6 +91,14 @@ pub enum UpnpError {
     /// Could not find the local address facing the router.
     #[error("could not determine the local address facing the router")]
     NoLocalAddress,
+    /// Router WAN interface holds a non-routable private (RFC 1918) or CGNAT (RFC 6598) address.
+    #[error("CGNAT or double-NAT detected: router reported non-routable WAN IP {ip} ({range}); incoming WAN connections cannot reach this port")]
+    NonRoutableExternalIp {
+        /// Non-routable external IP address reported by the router.
+        ip: String,
+        /// Human-readable classification of the non-routable range.
+        range: &'static str,
+    },
 }
 
 /// Errors of the NAT-PMP client.
@@ -111,6 +119,14 @@ pub enum NatPmpError {
     /// Gateway answered with a non-zero result code.
     #[error("NAT-PMP gateway refused the request: {0}")]
     ResultCode(NatPmpResultCode),
+    /// Gateway WAN interface holds a non-routable private (RFC 1918) or CGNAT (RFC 6598) address.
+    #[error("CGNAT or double-NAT detected: gateway reported non-routable WAN IP {ip} ({range}); incoming WAN connections cannot reach this port")]
+    NonRoutableExternalIp {
+        /// Non-routable external IP address reported by the gateway.
+        ip: String,
+        /// Human-readable classification of the non-routable range.
+        range: &'static str,
+    },
     /// Network I/O failed.
     #[error("network error ({0:?})")]
     Io(io::ErrorKind),
@@ -436,7 +452,15 @@ impl UpnpMappingGuard {
             Err(e) => return Err(e),
         }
         let verified = verify_mapping(&service, port, &local_ip, timeout)?;
-        let external_ip = get_external_ip(&service, timeout).ok();
+        let external_ip = match get_external_ip(&service, timeout) {
+            Ok(ip) => Some(ip),
+            Err(err @ UpnpError::NonRoutableExternalIp { .. }) => {
+                // Avoid leaving a misleading port mapping behind a CGNAT/double-NAT gateway.
+                let _ = delete_port_mapping(&service, port, timeout);
+                return Err(err);
+            }
+            Err(_) => None,
+        };
 
         let shared = Self::new_shared(port, lease);
         let backend = Backend::Igd { service, local_ip };
@@ -457,7 +481,17 @@ impl UpnpMappingGuard {
             None => SocketAddr::from((default_gateway()?, NATPMP_PORT)),
         };
         let client = NatPmpClient::new(gateway, cfg.natpmp_initial_timeout, cfg.natpmp_attempts);
-        let external_ip = client.external_address().ok().map(|ip| ip.to_string());
+        let external_ip = match client.external_address() {
+            Ok(ip) => {
+                if let Err(UpnpError::NonRoutableExternalIp { ip: ip_str, range }) =
+                    validate_public_external_ipv4(ip)
+                {
+                    return Err(NatPmpError::NonRoutableExternalIp { ip: ip_str, range });
+                }
+                Some(ip.to_string())
+            }
+            Err(_) => None,
+        };
         let granted = client.map_udp(port, port, cfg.lease_secs)?;
         let shared = Self::new_shared(granted.external_port, granted.lifetime_secs);
         let backend = Backend::NatPmp { client };
@@ -911,12 +945,75 @@ fn verify_mapping(
     }
 }
 
-/// Queries the router's external public WAN IP address.
+/// Returns `true` if `ip` falls inside the RFC 6598 Carrier-Grade NAT (CGNAT) shared address
+/// space (`100.64.0.0/10`, i.e., `100.64.0.0` – `100.127.255.255`).
+#[inline]
+pub fn is_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0xC0) == 64
+}
+
+/// Returns `true` if `ip` falls inside an RFC 1918 private network (`10.0.0.0/8`,
+/// `172.16.0.0/12`, or `192.168.0.0/16`).
+#[inline]
+pub fn is_rfc1918_private_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+}
+
+/// Validates that a router-reported external IPv4 address is publicly routable (not RFC 6598
+/// CGNAT, RFC 1918 private/double-NAT, loopback, link-local, or unspecified).
+pub fn validate_public_external_ipv4(ip: Ipv4Addr) -> Result<Ipv4Addr, UpnpError> {
+    if is_cgnat_ipv4(ip) {
+        return Err(UpnpError::NonRoutableExternalIp {
+            ip: ip.to_string(),
+            range: "RFC 6598 CGNAT 100.64.0.0/10",
+        });
+    }
+    if is_rfc1918_private_ipv4(ip) {
+        return Err(UpnpError::NonRoutableExternalIp {
+            ip: ip.to_string(),
+            range: "RFC 1918 private / double-NAT",
+        });
+    }
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() || ip.is_broadcast() {
+        return Err(UpnpError::NonRoutableExternalIp {
+            ip: ip.to_string(),
+            range: "non-routable local address",
+        });
+    }
+    Ok(ip)
+}
+
+/// Queries the router's external public WAN IP address and rejects RFC 1918 / RFC 6598 CGNAT IPs.
 fn get_external_ip(service: &IgdService, timeout: Duration) -> Result<String, UpnpError> {
     let resp = soap_call(service, "GetExternalIPAddress", "", timeout)?;
-    match xml_tag(&resp, "NewExternalIPAddress") {
-        Some(ip) if !ip.is_empty() && ip != "0.0.0.0" => Ok(ip),
-        _ => Err(UpnpError::InvalidResponse("no usable external IP address")),
+    let raw = xml_tag(&resp, "NewExternalIPAddress")
+        .filter(|ip| !ip.is_empty() && ip != "0.0.0.0")
+        .ok_or(UpnpError::InvalidResponse("no usable external IP address"))?;
+    let parsed: std::net::IpAddr = raw
+        .parse()
+        .map_err(|_| UpnpError::InvalidResponse("external IP address is malformed"))?;
+    match parsed {
+        std::net::IpAddr::V4(v4) => {
+            validate_public_external_ipv4(v4)?;
+            Ok(v4.to_string())
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                validate_public_external_ipv4(v4)?;
+                return Ok(v4.to_string());
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xFE00) == 0xFC00;
+            let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
+            if v6.is_unspecified() || v6.is_loopback() || is_ula || is_link_local {
+                return Err(UpnpError::NonRoutableExternalIp {
+                    ip: v6.to_string(),
+                    range: "non-routable IPv6 address",
+                });
+            }
+            Ok(v6.to_string())
+        }
     }
 }
 
@@ -1237,5 +1334,61 @@ mod tests {
             assert_eq!(parse_proc_net_route(text), Some(Ipv4Addr::new(10, 0, 0, 1)));
         }
         assert_eq!(parse_proc_net_route("Iface\n"), None);
+    }
+
+    #[test]
+    fn test_cgnat_and_rfc1918_external_ip_validation() {
+        // RFC 6598 CGNAT (100.64.0.0/10) must be rejected with explicit CGNAT warning.
+        for ip in [
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 100, 50, 25),
+            Ipv4Addr::new(100, 127, 255, 254),
+        ] {
+            assert!(is_cgnat_ipv4(ip), "{ip} must be classified as CGNAT");
+            let err = validate_public_external_ipv4(ip).unwrap_err();
+            assert!(matches!(err, UpnpError::NonRoutableExternalIp { .. }));
+            assert!(err.to_string().contains("CGNAT"), "{err}");
+        }
+
+        // Boundaries adjacent to 100.64.0.0/10 are public, not CGNAT.
+        assert!(!is_cgnat_ipv4(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(!is_cgnat_ipv4(Ipv4Addr::new(100, 128, 0, 0)));
+        assert!(validate_public_external_ipv4(Ipv4Addr::new(100, 63, 255, 255)).is_ok());
+        assert!(validate_public_external_ipv4(Ipv4Addr::new(100, 128, 0, 0)).is_ok());
+
+        // RFC 1918 private ranges (10/8, 172.16/12, 192.168/16) must be rejected.
+        for ip in [
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(172, 16, 0, 1),
+            Ipv4Addr::new(172, 31, 255, 254),
+            Ipv4Addr::new(192, 168, 1, 1),
+        ] {
+            assert!(is_rfc1918_private_ipv4(ip), "{ip} must be RFC 1918 private");
+            let err = validate_public_external_ipv4(ip).unwrap_err();
+            assert!(matches!(err, UpnpError::NonRoutableExternalIp { .. }));
+            assert!(err.to_string().contains("RFC 1918"), "{err}");
+        }
+
+        // Loopback, unspecified, and link-local are also rejected.
+        for ip in [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 1, 1),
+        ] {
+            assert!(matches!(
+                validate_public_external_ipv4(ip),
+                Err(UpnpError::NonRoutableExternalIp { .. })
+            ));
+        }
+
+        // Routable public IPv4 addresses pass validation.
+        for ip in [
+            Ipv4Addr::new(172, 15, 255, 255),
+            Ipv4Addr::new(172, 32, 0, 1),
+            Ipv4Addr::new(203, 0, 113, 5),
+            Ipv4Addr::new(1, 1, 1, 1),
+        ] {
+            assert_eq!(validate_public_external_ipv4(ip), Ok(ip));
+        }
     }
 }

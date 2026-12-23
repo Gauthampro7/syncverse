@@ -290,7 +290,9 @@ impl LinkMachine {
 
     /// Starts (or restarts) the join handshake.
     pub(crate) fn begin_join(&mut self, now: Instant) -> Vec<LinkAction> {
-        self.nonce = random_u32().max(1);
+        self.nonce = random_u32()
+            .unwrap_or_else(|_| self.nonce.wrapping_add(1))
+            .max(1);
         self.phase_started = now;
         self.last_hello = Some(now);
         self.last_legacy_probe = None;
@@ -320,7 +322,9 @@ impl LinkMachine {
     }
 
     fn enter_reconnecting(&mut self, now: Instant) -> Vec<LinkAction> {
-        self.nonce = random_u32().max(1);
+        self.nonce = random_u32()
+            .unwrap_or_else(|_| self.nonce.wrapping_add(1))
+            .max(1);
         self.phase_started = now;
         self.attempt = 1;
         self.last_hello = Some(now);

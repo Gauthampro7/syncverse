@@ -25,27 +25,32 @@ fn test_live_watch_party_transport_integration() {
     host.register_client(addr2, 102, 120);
     assert_eq!(host.max_rtt_ms(), 300);
 
-    // 2. Real NTP probe exchanges between Client 1 and Host
+    // 2. Real NTP probe exchanges between both clients and Host (cold-start clock guard requires NTP offset)
     for _ in 0..8 {
         let _ = client1.send_ntp_probe().expect("send probe");
+        let _ = client2.send_ntp_probe().expect("send probe 2");
         thread::sleep(Duration::from_millis(5));
 
-        // Host processes probe and replies
+        // Host processes probes and replies
         for _ in 0..10 {
-            if host.poll_and_process().unwrap().is_some() {
+            if host.poll_and_process().unwrap().is_none() {
                 break;
             }
-            thread::sleep(Duration::from_millis(1));
         }
 
-        // Client 1 processes response
+        // Clients process responses
         for _ in 0..10 {
-            if client1.poll_and_process().unwrap().is_some() {
+            let r1 = client1.poll_and_process().unwrap();
+            let r2 = client2.poll_and_process().unwrap();
+            if r1.is_none() && r2.is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
     }
+    // Re-seed simulated transatlantic RTTs on host after loopback probes
+    host.register_client(addr1, 101, 300);
+    host.register_client(addr2, 102, 120);
 
     assert!(
         client1.filtered_offset_nanos().is_some(),
@@ -211,6 +216,25 @@ fn test_multi_peer_live_socket_simulation_diverse_preroll_and_margins() {
         let addr = clients[i].local_addr().expect("client addr");
         host.register_client(addr, client_rtts[i].0, rtt);
     }
+
+    // Establish initial NTP clock offset on every client (required by cold-start clock guard)
+    for client in &mut clients {
+        client.send_ntp_probe().expect("send initial NTP probe");
+    }
+    for _ in 0..50 {
+        while host.poll_and_process().unwrap().is_some() {}
+        for client in &mut clients {
+            while client.poll_and_process().unwrap().is_some() {}
+        }
+        if clients.iter().all(|c| c.filtered_offset_nanos().is_some()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        clients.iter().all(|c| c.filtered_offset_nanos().is_some()),
+        "All 5 clients must establish NTP clock offset before barrier tests"
+    );
 
     assert_eq!(host.max_rtt_ms(), 400, "Max RTT across peers must be 400ms");
 

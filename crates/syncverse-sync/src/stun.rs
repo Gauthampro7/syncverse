@@ -22,7 +22,7 @@
 //! through the transport's datagram interceptor.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -323,13 +323,111 @@ pub fn encode_binding_success(txid: &TransactionId, mapped: SocketAddr) -> Vec<u
     out
 }
 
-/// Resolves a `host:port` STUN server name to an address of the same family as `local`
-/// (an IPv4-bound socket cannot reach an IPv6 server and vice versa).
-pub fn resolve_server(server: &str, local: &SocketAddr) -> Result<SocketAddr, StunError> {
-    server
+/// Returns `true` if `local` is the IPv6 unspecified wildcard (`[::]:port`), which operates
+/// as a dual-stack socket on Linux and can reach IPv4 targets via IPv4-mapped IPv6 addresses
+/// (`[::ffff:a.b.c.d]:port`).
+#[inline]
+pub fn is_dual_stack_unspecified(local: &SocketAddr) -> bool {
+    matches!(local, SocketAddr::V6(v6) if v6.ip().is_unspecified())
+}
+
+/// Converts an IPv4-mapped IPv6 address (`[::ffff:a.b.c.d]:port`) into its canonical IPv4
+/// `SocketAddr`, leaving native IPv6 and IPv4 addresses unchanged.
+#[inline]
+pub fn normalize_mapped_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+/// Adapts a target socket address so it can be sent from a socket bound to `local`.
+///
+/// * An IPv4-bound socket accepts IPv4 (and unmaps IPv4-mapped IPv6) targets.
+/// * A dual-stack `[::]:port` socket accepts native IPv6 targets and maps IPv4 targets to
+///   IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port`).
+/// * A specific IPv6 socket (e.g. `[::1]:port`) accepts only IPv6 targets.
+pub fn map_target_for_local(target: SocketAddr, local: &SocketAddr) -> Option<SocketAddr> {
+    if local.is_ipv4() {
+        let norm = normalize_mapped_addr(target);
+        norm.is_ipv4().then_some(norm)
+    } else {
+        match target {
+            SocketAddr::V6(_) => Some(target),
+            SocketAddr::V4(v4) if is_dual_stack_unspecified(local) => Some(SocketAddr::V6(
+                SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
+            )),
+            SocketAddr::V4(_) => None,
+        }
+    }
+}
+
+/// Resolves a `host:port` STUN server name into all candidate socket addresses usable from `local`.
+///
+/// When `local` is a dual-stack `[::]:port` socket, both IPv6 (`AAAA`) records and IPv4 (`A`)
+/// records are returned (native IPv6 first, followed by IPv4-mapped IPv6 `[::ffff:a.b.c.d]:port`),
+/// allowing callers to fall back seamlessly to IPv4 on IPv4-only ISPs.
+pub fn resolve_server_candidates(
+    server: &str,
+    local: &SocketAddr,
+) -> Result<Vec<SocketAddr>, StunError> {
+    let resolved: Vec<SocketAddr> = server
         .to_socket_addrs()
         .map_err(|_| StunError::Resolve)?
-        .find(|a| a.is_ipv4() == local.is_ipv4())
+        .collect();
+    let mut candidates = Vec::new();
+    let mut push_unique = |addr: SocketAddr| {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    };
+
+    if local.is_ipv4() {
+        for addr in resolved {
+            if addr.is_ipv4() {
+                push_unique(addr);
+            }
+        }
+    } else {
+        // Prefer native IPv6 candidates first when available.
+        for addr in &resolved {
+            if addr.is_ipv6() {
+                push_unique(*addr);
+            }
+        }
+        // On dual-stack `[::]:port`, also include IPv4 records as IPv4-mapped IPv6 fallback.
+        if is_dual_stack_unspecified(local) {
+            for addr in &resolved {
+                if let SocketAddr::V4(v4) = *addr {
+                    push_unique(SocketAddr::V6(SocketAddrV6::new(
+                        v4.ip().to_ipv6_mapped(),
+                        v4.port(),
+                        0,
+                        0,
+                    )));
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        Err(StunError::Resolve)
+    } else {
+        Ok(candidates)
+    }
+}
+
+/// Resolves a `host:port` STUN server name to an address usable from `local`.
+///
+/// For dual-stack `[::]:port` sockets, native IPv6 (`AAAA`) is preferred with automatic
+/// fallback to IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port`) when only IPv4 (`A`) records exist.
+pub fn resolve_server(server: &str, local: &SocketAddr) -> Result<SocketAddr, StunError> {
+    resolve_server_candidates(server, local)?
+        .into_iter()
+        .next()
         .ok_or(StunError::Resolve)
 }
 
@@ -348,13 +446,18 @@ pub fn binding_request(
     server: SocketAddr,
     cfg: &StunConfig,
 ) -> Result<SocketAddr, StunError> {
+    let target = socket
+        .local_addr()
+        .ok()
+        .and_then(|local| map_target_for_local(server, &local))
+        .unwrap_or(server);
     let txid = TransactionId::random()?;
     let request = encode_binding_request(&txid);
     let previous = socket.read_timeout()?;
-    let result = binding_exchange(socket, server, cfg, &txid, &request);
+    let result = binding_exchange(socket, target, cfg, &txid, &request);
     // Best effort: failing to restore must not mask the real result.
     let _ = socket.set_read_timeout(previous);
-    result
+    result.map(normalize_mapped_addr)
 }
 
 fn binding_exchange(
@@ -366,6 +469,7 @@ fn binding_exchange(
 ) -> Result<SocketAddr, StunError> {
     let mut buf = [0u8; 1500];
     let mut wait = cfg.rto;
+    let normalized_server = normalize_mapped_addr(server);
     for _ in 0..cfg.attempts.max(1) {
         socket.send_to(request, server)?;
         let deadline = Instant::now() + wait;
@@ -377,7 +481,7 @@ fn binding_exchange(
             socket.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))?;
             match socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    if from != server {
+                    if normalize_mapped_addr(from) != normalized_server {
                         continue;
                     }
                     match decode_binding_response(&buf[..n], Some(txid)) {
@@ -433,5 +537,40 @@ mod tests {
             TransactionId::random().unwrap(),
             TransactionId::random().unwrap()
         );
+    }
+
+    #[test]
+    fn dual_stack_target_mapping_and_candidate_resolution() {
+        let dual: SocketAddr = "[::]:7000".parse().unwrap();
+        let v6_lo: SocketAddr = "[::1]:7000".parse().unwrap();
+        let v4_lo: SocketAddr = "0.0.0.0:7000".parse().unwrap();
+        let v4_target: SocketAddr = "127.0.0.1:3478".parse().unwrap();
+        let mapped_v6: SocketAddr = "[::ffff:127.0.0.1]:3478".parse().unwrap();
+        let v6_target: SocketAddr = "[2001:db8::1]:3478".parse().unwrap();
+
+        assert!(is_dual_stack_unspecified(&dual));
+        assert!(!is_dual_stack_unspecified(&v6_lo));
+        assert!(!is_dual_stack_unspecified(&v4_lo));
+
+        // Dual-stack `[::]:port` maps IPv4 to `[::ffff:a.b.c.d]:port` and keeps IPv6 as-is.
+        assert_eq!(map_target_for_local(v4_target, &dual), Some(mapped_v6));
+        assert_eq!(map_target_for_local(v6_target, &dual), Some(v6_target));
+
+        // Non-unspecified IPv6 `[::1]:port` rejects raw IPv4 targets.
+        assert_eq!(map_target_for_local(v4_target, &v6_lo), None);
+        assert_eq!(map_target_for_local(v6_target, &v6_lo), Some(v6_target));
+
+        // IPv4 socket accepts IPv4 and unmaps IPv4-mapped IPv6, rejects native IPv6.
+        assert_eq!(map_target_for_local(v4_target, &v4_lo), Some(v4_target));
+        assert_eq!(map_target_for_local(mapped_v6, &v4_lo), Some(v4_target));
+        assert_eq!(map_target_for_local(v6_target, &v4_lo), None);
+
+        assert_eq!(normalize_mapped_addr(mapped_v6), v4_target);
+        assert_eq!(normalize_mapped_addr(v6_target), v6_target);
+
+        // Numeric IPv4 literal resolves to IPv4-mapped IPv6 candidate for dual-stack `[::]:port`.
+        let cands = resolve_server_candidates("127.0.0.1:3478", &dual).unwrap();
+        assert_eq!(cands, vec![mapped_v6]);
+        assert_eq!(resolve_server("127.0.0.1:3478", &dual), Ok(mapped_v6));
     }
 }

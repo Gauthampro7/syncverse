@@ -13,7 +13,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::digest::{digest, SHA256};
 use ring::pbkdf2;
 
-use crate::error::{CryptoErrorKind, SyncError};
+use crate::error::{CryptoError, CryptoErrorKind, SyncError};
 
 /// Tag length in bytes for Poly1305 authentication (16 bytes).
 pub const AEAD_TAG_LEN: usize = 16;
@@ -22,7 +22,7 @@ pub const AEAD_TAG_LEN: usize = 16;
 pub const AEAD_NONCE_LEN: usize = 12;
 
 /// Number of PBKDF2-HMAC-SHA256 iterations used for room password key stretching.
-pub const PBKDF2_ITERATIONS: u32 = 10_000;
+pub const PBKDF2_ITERATIONS: u32 = 100_000;
 
 /// Width of the per-sender sliding anti-replay window in packets.
 pub const REPLAY_WINDOW_SIZE: u32 = 64;
@@ -30,23 +30,19 @@ pub const REPLAY_WINDOW_SIZE: u32 = 64;
 /// Maximum number of distinct authenticated sender epochs tracked in the replay table.
 const MAX_TRACKED_EPOCHS: usize = 256;
 
-/// Returns 8 random bytes from the OS CSPRNG, falling back to clock jitter if unavailable.
-fn random_u64() -> u64 {
+/// Returns 8 random bytes from the OS CSPRNG, failing closed if the CSPRNG is unavailable.
+pub fn random_u64() -> Result<u64, CryptoError> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0u8; 8];
-    if SystemRandom::new().fill(&mut bytes).is_ok() {
-        u64::from_le_bytes(bytes)
-    } else {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9E37_79B9_7F4A_7C15)
-    }
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| CryptoErrorKind::CsprngFailed)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
-/// Returns a random `u32` (join nonces, host epochs).
-pub(crate) fn random_u32() -> u32 {
-    (random_u64() >> 16) as u32
+/// Returns a random `u32` from the OS CSPRNG (join nonces, host epochs, sender epochs).
+pub(crate) fn random_u32() -> Result<u32, CryptoError> {
+    Ok((random_u64()? >> 16) as u32)
 }
 
 /// 64-packet sliding-window replay detector for a single sender sequence space.
@@ -156,7 +152,7 @@ impl RoomCryptoSession {
         // Use a random 32-bit sender epoch in the upper half and start the low 32-bit sequence
         // counter at 1. This guarantees unique nonces across host and all clients sharing the
         // room key while enabling per-sender 64-packet sliding-window anti-replay tracking.
-        let sender_epoch = random_u32();
+        let sender_epoch = random_u32()?;
         let initial_counter = ((sender_epoch as u64) << 32) | 1;
 
         Ok(Self {
@@ -374,5 +370,13 @@ mod tests {
         );
         // Legitimate packet with that counter must still succeed
         assert_eq!(receiver.decrypt(ctr, &valid_ct, aad).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn test_pbkdf2_iterations_and_csprng_random_u64() {
+        assert_eq!(PBKDF2_ITERATIONS, 100_000);
+        let a = random_u64().expect("CSPRNG must succeed on host OS");
+        let b = random_u64().expect("CSPRNG must succeed on host OS");
+        assert_ne!(a, b, "consecutive CSPRNG draws must differ");
     }
 }
