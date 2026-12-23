@@ -7,7 +7,8 @@
 //!   belongs to something else is never touched. Routers that accept only permanent leases
 //!   (error 725) get a permanent mapping that is removed when the guard is dropped.
 //! * NAT-PMP: UDP port mapping request to the default gateway on port 5351. The gateway is
-//!   read from `/proc/net/route` on Linux; on other systems [`NatPmpError::Unsupported`] is
+//!   read from `/proc/net/route` on Linux and `route print -4 0.0.0.0` (with
+//!   `CREATE_NO_WINDOW`) on Windows; on other systems [`NatPmpError::Unsupported`] is
 //!   returned and UPnP remains the only method.
 //!
 //! [`UpnpMappingGuard::map_port`] tries UPnP first, then NAT-PMP. Dropping the guard stops the
@@ -104,7 +105,7 @@ pub enum UpnpError {
 /// Errors of the NAT-PMP client.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 pub enum NatPmpError {
-    /// NAT-PMP gateway lookup is only implemented for Linux.
+    /// NAT-PMP gateway lookup is not implemented for this operating system.
     #[error("NAT-PMP gateway discovery is not supported on this operating system")]
     Unsupported,
     /// No default IPv4 gateway is configured.
@@ -1134,7 +1135,7 @@ impl NatPmpClient {
     /// Creates a client for the default IPv4 gateway with RFC timing.
     ///
     /// # Errors
-    /// [`NatPmpError::Unsupported`] off Linux, [`NatPmpError::NoGateway`] without a route.
+    /// [`NatPmpError::Unsupported`] on unsupported operating systems, [`NatPmpError::NoGateway`] without a route.
     pub fn for_default_gateway() -> Result<Self, NatPmpError> {
         Ok(Self::new(
             SocketAddr::from((default_gateway()?, NATPMP_PORT)),
@@ -1226,23 +1227,89 @@ impl NatPmpClient {
     }
 }
 
-/// Finds the default IPv4 gateway. Implemented for Linux (`/proc/net/route`).
+/// Finds the default IPv4 gateway. Implemented for Linux (`/proc/net/route`) and
+/// Windows (`route print -4 0.0.0.0` with `CREATE_NO_WINDOW`).
 ///
 /// # Errors
-/// [`NatPmpError::Unsupported`] on other operating systems.
+/// [`NatPmpError::NoGateway`] without a default route, [`NatPmpError::Io`] on OS query failure.
 #[cfg(target_os = "linux")]
 pub fn default_gateway() -> Result<Ipv4Addr, NatPmpError> {
     let text = std::fs::read_to_string("/proc/net/route").map_err(|e| NatPmpError::Io(e.kind()))?;
     parse_proc_net_route(&text).ok_or(NatPmpError::NoGateway)
 }
 
+/// Finds the default IPv4 gateway on Windows by querying the IPv4 active routing table
+/// (`route print -4 0.0.0.0`) with `CREATE_NO_WINDOW` so no console window flashes.
+///
+/// # Errors
+/// [`NatPmpError::NoGateway`] without an active default IPv4 route, or [`NatPmpError::Io`]
+/// if `route.exe` could not be executed.
+#[cfg(target_os = "windows")]
+pub fn default_gateway() -> Result<Ipv4Addr, NatPmpError> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let route_exe = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("route.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("route"));
+
+    let output = Command::new(route_exe)
+        .args(["print", "-4", "0.0.0.0"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| NatPmpError::Io(e.kind()))?;
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_windows_route_print(&text).ok_or(NatPmpError::NoGateway)
+}
+
 /// Finds the default IPv4 gateway. Not implemented on this operating system.
 ///
 /// # Errors
 /// Always [`NatPmpError::Unsupported`].
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn default_gateway() -> Result<Ipv4Addr, NatPmpError> {
     Err(NatPmpError::Unsupported)
+}
+
+/// Parses the text of Windows `route print -4 0.0.0.0` (locale-independent) and returns the
+/// active IPv4 default gateway with the lowest route metric.
+///
+/// Active IPv4 default route rows always contain 5 whitespace-separated fields:
+/// `0.0.0.0  0.0.0.0  <gateway_ipv4>  <interface_ipv4>  <metric_u32>`.
+/// Persistent routes (4 fields) and on-link entries (non-IPv4 gateway text) are ignored.
+pub fn parse_windows_route_print(text: &str) -> Option<Ipv4Addr> {
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() != 5 || cols[0] != "0.0.0.0" || cols[1] != "0.0.0.0" {
+            continue;
+        }
+        let (Ok(gw), Ok(_iface), Ok(metric)) = (
+            cols[2].parse::<Ipv4Addr>(),
+            cols[3].parse::<Ipv4Addr>(),
+            cols[4].parse::<u32>(),
+        ) else {
+            continue;
+        };
+        if gw.is_unspecified() || gw.is_loopback() {
+            continue;
+        }
+        if best.is_none_or(|(m, _)| metric < m) {
+            best = Some((metric, gw));
+        }
+    }
+    best.map(|(_, ip)| ip)
 }
 
 /// Parses the text of `/proc/net/route` and returns the gateway of the default route with
@@ -1334,6 +1401,46 @@ mod tests {
             assert_eq!(parse_proc_net_route(text), Some(Ipv4Addr::new(10, 0, 0, 1)));
         }
         assert_eq!(parse_proc_net_route("Iface\n"), None);
+    }
+
+    #[test]
+    fn windows_route_print_gateway_picks_lowest_metric_and_is_locale_independent() {
+        let english_output = "\
+===========================================================================\r\n\
+IPv4 Route Table\r\n\
+===========================================================================\r\n\
+Active Routes:\r\n\
+Network Destination        Netmask          Gateway       Interface  Metric\r\n\
+          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.42     55\r\n\
+          0.0.0.0          0.0.0.0         10.0.0.1       10.0.0.15     20\r\n\
+          0.0.0.0          0.0.0.0          On-link       10.99.0.2      5\r\n\
+===========================================================================\r\n\
+Persistent Routes:\r\n\
+  Network Address          Netmask  Gateway Address  Metric\r\n\
+          0.0.0.0          0.0.0.0      172.16.0.1        1\r\n\
+===========================================================================\r\n";
+        assert_eq!(
+            parse_windows_route_print(english_output),
+            Some(Ipv4Addr::new(10, 0, 0, 1))
+        );
+
+        // Localized (e.g. German) headers and "Auf Verbindung" on-link text must parse cleanly.
+        let localized_output = "\
+Aktive Routen:\r\n\
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik\r\n\
+          0.0.0.0          0.0.0.0   Auf Verbindung      192.168.56.1    10\r\n\
+          0.0.0.0          0.0.0.0    192.168.178.1    192.168.178.22    35\r\n";
+        assert_eq!(
+            parse_windows_route_print(localized_output),
+            Some(Ipv4Addr::new(192, 168, 178, 1))
+        );
+
+        // Persistent-only or empty table returns None.
+        let persistent_only = "\
+Persistent Routes:\r\n\
+          0.0.0.0          0.0.0.0      192.168.1.1  Default\r\n";
+        assert_eq!(parse_windows_route_print(persistent_only), None);
+        assert_eq!(parse_windows_route_print(""), None);
     }
 
     #[test]

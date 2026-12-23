@@ -204,9 +204,77 @@ fn execute_play_options(opts: PlayCliOptions) {
     }
 }
 
+/// Returns `true` when the CLI arguments indicate a console-oriented invocation where
+/// attaching to the parent Windows console (under `windows_subsystem = "windows"`) allows
+/// CLI output to appear in PowerShell or `cmd.exe` without spawning a window on GUI launches.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_attach_parent_console(args: &[String]) -> bool {
+    if args.len() < 2 {
+        return false;
+    }
+    match args[1].as_str() {
+        "--help" | "-h" | "help" | "version" | "--version" | "-v" | "-V" | "verify"
+        | "inspect" | "play" | "party" | "chat" => true,
+        first if !first.starts_with('-') || is_play_option_flag(first) => {
+            match parse_play_args(&args[1..]) {
+                Ok(opts) => opts.ticks.is_some() || opts.force_terminal,
+                Err(_) => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Attaches to the parent console on Windows release builds (`windows_subsystem = "windows"`)
+/// when running CLI commands interactively from PowerShell or `cmd.exe` and stdout/stderr
+/// handles are not already attached or redirected.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn attach_parent_console_if_needed(args: &[String]) {
+    if !should_attach_parent_console(args) {
+        return;
+    }
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+    }
+
+    // SAFETY: `GetStdHandle` is a standard kernel32 API taking only DWORD constants and
+    // returning an opaque handle value (0 or `INVALID_HANDLE_VALUE` when detached/absent).
+    // No pointers are dereferenced and it is safe to call from `main`.
+    let (stdout_handle, stderr_handle) = unsafe {
+        (
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+        )
+    };
+    let stdout_valid = stdout_handle != 0 && stdout_handle != INVALID_HANDLE_VALUE;
+    let stderr_valid = stderr_handle != 0 && stderr_handle != INVALID_HANDLE_VALUE;
+    if stdout_valid && stderr_valid {
+        return;
+    }
+
+    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` takes no pointers; it attaches to
+    // the parent console if present, or returns 0 harmlessly when launched without a
+    // console (e.g., from Explorer) without ever creating a new console window.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 /// Main entry point for the Syncverse standalone executable.
 fn main() {
     let args: Vec<String> = env::args().collect();
+
+    #[cfg(windows)]
+    attach_parent_console_if_needed(&args);
 
     // 1. DEFAULT LAUNCH: Running `syncverse` without arguments opens the graphical player window
     if args.len() < 2 {
@@ -928,7 +996,9 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            let sender_name = std::env::var("USER").unwrap_or_else(|_| "User".to_string());
+            let sender_name = std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "User".to_string());
             let record = ChatRecord::new_text(
                 now_ms,
                 syncverse_chat::UNANCHORED_MEDIA_PTS,
@@ -1116,5 +1186,43 @@ mod tests {
         assert_eq!(restored.current_index, Some(0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_should_attach_parent_console_classifies_gui_vs_cli() {
+        // Pure GUI launches (Explorer double-click or file association) must NOT attach console.
+        assert!(!should_attach_parent_console(&s(&["syncverse.exe"])));
+        assert!(!should_attach_parent_console(&s(&[
+            "syncverse.exe",
+            "C:\\Movies\\Blade Runner 2049.mkv",
+        ])));
+        assert!(!should_attach_parent_console(&s(&[
+            "syncverse.exe",
+            "ep1.mkv",
+            "ep2.mkv",
+            "--hwdec=auto",
+        ])));
+
+        // CLI subcommands, headless/terminal flags, and invalid flags must attach parent console.
+        for cli_args in [
+            &["syncverse.exe", "--version"][..],
+            &["syncverse.exe", "-V"][..],
+            &["syncverse.exe", "--help"][..],
+            &["syncverse.exe", "help"][..],
+            &["syncverse.exe", "verify"][..],
+            &["syncverse.exe", "inspect", "synthetic-mkv"][..],
+            &["syncverse.exe", "play", "movie.mkv"][..],
+            &["syncverse.exe", "party", "host"][..],
+            &["syncverse.exe", "chat", "demo"][..],
+            &["syncverse.exe", "movie.mkv", "--headless"][..],
+            &["syncverse.exe", "--ticks", "5"][..],
+            &["syncverse.exe", "movie.mkv", "--terminal"][..],
+            &["syncverse.exe", "--unknown-flag"][..],
+        ] {
+            assert!(
+                should_attach_parent_console(&s(cli_args)),
+                "expected CLI args {cli_args:?} to request parent console attachment"
+            );
+        }
     }
 }
