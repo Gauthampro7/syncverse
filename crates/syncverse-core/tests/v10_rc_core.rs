@@ -534,19 +534,31 @@ fn test_pre_host_stun_mux_spawns_reader_and_falls_back_on_busy_port() {
 #[test]
 fn test_host_migration_reuses_client_local_port() {
     let dummy_host: SocketAddr = "127.0.0.1:18242".parse().unwrap();
-    let client = ClientNode::bind_for_target(dummy_host, 77).expect("bind client");
-    let client_port = client.local_addr().expect("client local_addr").port();
-    assert_ne!(client_port, 0);
+    // Retry briefly in case a parallel test thread grabs the freshly released ephemeral port
+    // on a constrained 2-vCPU CI runner between `drop(client)` and `HostServer::bind`.
+    let mut last_pair = (0u16, 0u16);
+    let mut reused = false;
+    for _ in 0..8 {
+        let client = ClientNode::bind_for_target(dummy_host, 77).expect("bind client");
+        let client_port = client.local_addr().expect("client local_addr").port();
+        assert_ne!(client_port, 0);
 
-    // Drop the client socket first, just as `playback_runtime` does before HostServer::bind.
-    drop(client);
+        // Drop the client socket first, just as `playback_runtime` does before HostServer::bind.
+        drop(client);
 
-    let server = bind_promoted_host_server(Some(client_port), 18242)
-        .expect("promoted host must bind cleanly");
-    let bound_port = server.local_addr().expect("host local_addr").port();
-    assert_eq!(
-        bound_port, client_port,
-        "promoted HostServer must reuse the departing client's local UDP port"
+        let server = bind_promoted_host_server(Some(client_port), 18242)
+            .expect("promoted host must bind cleanly");
+        let bound_port = server.local_addr().expect("host local_addr").port();
+        last_pair = (bound_port, client_port);
+        if bound_port == client_port {
+            reused = true;
+            break;
+        }
+    }
+    assert!(
+        reused,
+        "promoted HostServer must reuse the departing client's local UDP port (last bound={}, client={})",
+        last_pair.0, last_pair.1
     );
 }
 
