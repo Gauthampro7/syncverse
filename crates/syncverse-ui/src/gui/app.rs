@@ -691,18 +691,43 @@ impl SyncverseApp {
                 .unwrap_or_else(|| egui::vec2(1280.0, 720.0));
             self.pre_mini_window_size = Some(prev_size);
             self.is_mini_player = true;
+            self.controls_state.is_mini_player = true;
+            self.controls_state.on_user_activity(now);
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(440.0, 248.0)));
             self.osd_overlay
                 .show_notification("Mini-Player (On Top) — Ctrl+Shift+M to exit".to_string(), now);
         } else {
             self.is_mini_player = false;
+            self.controls_state.is_mini_player = false;
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             if let Some(prev_size) = self.pre_mini_window_size.take() {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(prev_size));
             }
             self.osd_overlay
                 .show_notification("Standard Window".to_string(), now);
+        }
+    }
+
+    /// Opens the Connect Watch-Party dialog and populates it from a pasted `syncverse://` invite link.
+    pub fn open_connect_with_invite(&mut self, uri: &str, now: Instant) {
+        let trimmed = uri.trim();
+        self.connect_dialog.invite_link_input = trimmed.to_string();
+        let res = self.connect_dialog.try_apply_invite(trimmed);
+        self.connect_dialog.open();
+        match res {
+            Ok(invite) => {
+                self.osd_overlay.show_notification(
+                    format!("Invite loaded: {}:{} ({})", invite.host, invite.port, invite.room),
+                    now,
+                );
+            }
+            Err(_) => {
+                self.osd_overlay.show_notification(
+                    "Opened Join dialog — check invite link format".to_string(),
+                    now,
+                );
+            }
         }
     }
 
@@ -2222,6 +2247,23 @@ impl SyncverseApp {
                     } else {
                         format!("UPnP: {}", message)
                     };
+                    if is_mapped {
+                        if let Some(ref ip) = external_ip {
+                            let trimmed_ip = ip.trim();
+                            if !trimmed_ip.is_empty() {
+                                let formatted = if trimmed_ip.parse::<std::net::SocketAddr>().is_ok() {
+                                    trimmed_ip.to_string()
+                                } else {
+                                    format!("{trimmed_ip}:{port}")
+                                };
+                                self.host_dialog.public_addr = Some(formatted);
+                                if self.sidebar_state.members.iter().any(|m| m.is_local && m.is_host) {
+                                    self.sidebar_state.active_invite_link =
+                                        Some(self.host_dialog.invite_link());
+                                }
+                            }
+                        }
+                    }
                     self.host_dialog.is_upnp_mapping = false;
                     self.host_dialog.upnp_status_text = Some(toast.clone());
                     self.osd_overlay.show_notification(toast, now);
@@ -2510,19 +2552,20 @@ impl SyncverseApp {
             self.controls_state.hovered_seek_pts_ms = None;
         }
 
-        // 3. User activity tracking for fullscreen auto-hide & cursor visibility
+        // 3. User activity tracking for fullscreen / mini-player auto-hide & cursor visibility
+        self.controls_state.is_mini_player = self.is_mini_player;
         let any_modal = self.is_any_modal_open();
         let is_dragging = self.controls_state.drag_pts_ms.is_some()
             || ctx.input(|i| i.pointer.is_decidedly_dragging());
         let screen_rect = ctx.content_rect();
-        let is_in_controls_zone = if self.controls_state.is_fullscreen {
+        let is_in_controls_zone = if self.controls_state.is_fullscreen || self.is_mini_player {
             ctx.input(|i| i.pointer.hover_pos())
                 .map(|p| p.y >= screen_rect.bottom() - 90.0 || p.y <= screen_rect.top() + 45.0)
                 .unwrap_or(false)
         } else {
             false
         };
-        // Only block fullscreen auto-hide while a text input actually wants keyboard input;
+        // Only block auto-hide while a text input actually wants keyboard input;
         // clicking Play/Pause or volume leaves non-text widget focus in memory and must not stall auto-hide.
         let has_focus = ctx.egui_wants_keyboard_input();
 
@@ -2538,9 +2581,11 @@ impl SyncverseApp {
         {
             self.controls_state.on_user_activity(now);
         }
-        if self.controls_state.is_fullscreen && !any_modal {
+        if (self.controls_state.is_fullscreen || self.is_mini_player) && !any_modal {
             if !self.controls_state.is_visible(now) {
-                ctx.set_cursor_icon(egui::CursorIcon::None);
+                if self.controls_state.is_fullscreen {
+                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                }
             } else {
                 let remaining = Duration::from_secs_f64(self.controls_state.autohide_delay_secs)
                     .saturating_sub(now.saturating_duration_since(self.controls_state.last_mouse_activity));
@@ -2592,8 +2637,8 @@ impl SyncverseApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
-        // 4. Global keyboard shortcuts (suppressed if typing in any TextEdit or any modal dialog is open)
-        let has_text_focus = ctx.egui_wants_keyboard_input() || ctx.memory(|m| m.focused().is_some());
+        // 4. Global keyboard shortcuts (suppressed only when a TextEdit wants keyboard input or a modal dialog is open)
+        let has_text_focus = ctx.egui_wants_keyboard_input();
         if !has_text_focus && !self.is_any_modal_open() {
             if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M)) {
                 self.toggle_mini_player(&ctx);
@@ -2747,7 +2792,9 @@ impl SyncverseApp {
                 }).or_else(|| self.cached_clipboard.clone());
                 if let Some(text) = clipboard_text {
                     let trimmed = text.trim().trim_matches('"').trim_matches('\'');
-                    if !trimmed.is_empty() {
+                    if trimmed.starts_with("syncverse://") {
+                        self.open_connect_with_invite(trimmed, now);
+                    } else if !trimmed.is_empty() {
                         let unescaped = if let Some(after) = trimmed.strip_prefix("file://") {
                             let path_part = after.strip_prefix("localhost").unwrap_or(after);
                             let mut decoded = crate::gui::playlist::decode_percent_encoded(path_part);
@@ -3242,6 +3289,41 @@ impl SyncverseApp {
             self.sidebar_state.request_open_connect_dialog = false;
             self.connect_dialog.open();
         }
+        if self.sidebar_state.request_rejoin {
+            self.sidebar_state.request_rejoin = false;
+            let addr = self.connect_dialog.host_addr.trim().to_string();
+            if !addr.is_empty() {
+                let room = {
+                    let r = self.connect_dialog.room_name.trim();
+                    if r.is_empty() { "default".to_string() } else { r.to_string() }
+                };
+                let username = self.connect_dialog.username.trim().to_string();
+                let password = if self.connect_dialog.password.is_empty() {
+                    None
+                } else {
+                    Some(self.connect_dialog.password.clone())
+                };
+                self.sidebar_state.party_connection_state =
+                    Some(crate::event::PartyConnectionState::Connecting);
+                let _ = self.command_tx.send(PlayerCommand::ConnectParty {
+                    addr: addr.clone(),
+                    room,
+                    username,
+                    password,
+                });
+                self.osd_overlay
+                    .show_notification(format!("Rejoining {}...", addr), now);
+            } else {
+                self.connect_dialog.open();
+            }
+        }
+        if self.sidebar_state.members.iter().any(|m| m.is_local && m.is_host) {
+            if self.sidebar_state.active_invite_link.is_none() {
+                self.sidebar_state.active_invite_link = Some(self.host_dialog.invite_link());
+            }
+        } else if self.sidebar_state.active_invite_link.is_some() {
+            self.sidebar_state.active_invite_link = None;
+        }
 
         // 7. Update video frames from SPSC ring against presentation clock
         self.viewport
@@ -3490,7 +3572,9 @@ impl SyncverseApp {
                             }).or_else(|| self.cached_clipboard.clone());
                             if let Some(text) = clipboard_text {
                                 let trimmed = text.trim().trim_matches('"').trim_matches('\'');
-                                if !trimmed.is_empty() {
+                                if trimmed.starts_with("syncverse://") {
+                                    self.open_connect_with_invite(trimmed, now);
+                                } else if !trimmed.is_empty() {
                                     let unescaped = if let Some(after) = trimmed.strip_prefix("file://") {
                                         let path_part = after.strip_prefix("localhost").unwrap_or(after);
                                         let mut decoded = crate::gui::playlist::decode_percent_encoded(path_part);
@@ -4247,6 +4331,36 @@ impl SyncverseApp {
         }
 
         // 9. Bottom Docked Playback Controls Bar
+        if self.is_mini_player && self.controls_state.is_visible(now) {
+            let mut exit_pip = false;
+            egui::Area::new(egui::Id::unique("pip_exit_button_overlay"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new("↗ Exit PiP")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgba_unmultiplied(15, 23, 42, 210))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        egui::Color32::from_rgba_unmultiplied(148, 163, 184, 140),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(6));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Return to standard window (Ctrl+Shift+M / Esc)")
+                        .clicked()
+                    {
+                        exit_pip = true;
+                    }
+                });
+            if exit_pip {
+                self.toggle_mini_player(&ctx);
+            }
+        }
         if self.controls_state.is_visible(now) {
             self.poll_seekbar_thumbnail(&ctx);
             egui::Panel::bottom("playback_controls_bar").show(ui, |ui| {
@@ -5062,6 +5176,15 @@ impl SyncverseApp {
                     self.audio_delay_ms = delay_ms;
                     let _ = self.command_tx.send(PlayerCommand::SetAudioDelay(delay_ms));
                 }
+                crate::gui::AudioConfigAction::SelectOutputDevice(device) => {
+                    let label = device.as_deref().unwrap_or("System Default");
+                    self.osd_overlay
+                        .show_notification(format!("Audio Output: {label}"), now);
+                }
+                crate::gui::AudioConfigAction::SetReplayGainMode(mode) => {
+                    self.osd_overlay
+                        .show_notification(format!("ReplayGain: {mode}"), now);
+                }
             }
         }
 
@@ -5647,4 +5770,152 @@ pub fn run_desktop_gui(initial_file: Option<PathBuf>) -> Result<(), eframe::Erro
         command_tx,
         event_rx,
     )
+}
+
+#[cfg(test)]
+mod v10_ux_tests {
+    use super::*;
+
+    fn test_app() -> (SyncverseApp, Receiver<PlayerCommand>, Sender<UiEvent>) {
+        let exchange = Arc::new(TripleBufferSnapshotExchange::new());
+        let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 4>::new());
+        let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
+        let (command_tx, command_rx) = channel();
+        let (event_tx, event_rx) = channel();
+        let app = SyncverseApp::with_headless_subsystems(exchange, video_ring, clock, command_tx, event_rx);
+        (app, command_rx, event_tx)
+    }
+
+    #[test]
+    fn test_pip_mode_autohides_controls_on_idle() {
+        let mut state = ControlsBarState::new();
+        let t0 = Instant::now();
+        state.on_user_activity(t0);
+        assert!(state.is_visible(t0 + Duration::from_secs(10)));
+
+        state.is_mini_player = true;
+        assert!(state.is_visible(t0 + Duration::from_millis(500)));
+        assert!(!state.is_visible(t0 + Duration::from_secs(3)));
+
+        state.on_user_activity(t0 + Duration::from_secs(3));
+        assert!(state.is_visible(t0 + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn test_open_connect_with_invite_populates_dialog() {
+        let (mut app, _cmd_rx, _ev_tx) = test_app();
+        assert!(!app.connect_dialog.is_open);
+        app.open_connect_with_invite(
+            "syncverse://203.0.113.10:19000/movie-night?pw=secret",
+            Instant::now(),
+        );
+        assert!(app.connect_dialog.is_open);
+        assert_eq!(app.connect_dialog.host_addr, "203.0.113.10:19000");
+        assert_eq!(app.connect_dialog.room_name, "movie-night");
+        assert_eq!(app.connect_dialog.password, "secret");
+    }
+
+    #[test]
+    fn test_upnp_external_ip_populates_host_dialog_public_addr() {
+        let (mut app, _cmd_rx, ev_tx) = test_app();
+        app.sidebar_state.members = vec![crate::gui::sidebar::RoomMember::new(
+            "host".to_string(),
+            true,
+            true,
+            0.0,
+        )];
+        let ctx = egui::Context::default();
+        ev_tx
+            .send(UiEvent::UpnpStatusUpdated {
+                is_mapped: true,
+                external_ip: Some("198.51.100.42".to_string()),
+                port: 18242,
+                message: "Mapped".to_string(),
+            })
+            .unwrap();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            app.render_ui(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            app.host_dialog.public_addr.as_deref(),
+            Some("198.51.100.42:18242")
+        );
+        assert!(
+            app.sidebar_state
+                .active_invite_link
+                .as_deref()
+                .is_some_and(|s| s.contains("198.51.100.42:18242")),
+            "host invite link should default to UPnP external IP:port"
+        );
+    }
+
+    #[test]
+    fn test_audio_config_dialog_device_and_replay_gain_defaults() {
+        let dlg = crate::gui::dialogs::AudioConfigDialog::new();
+        assert!(dlg.available_output_devices.is_empty());
+        assert_eq!(dlg.selected_output_device, None);
+        assert_eq!(dlg.replay_gain_mode, "off");
+    }
+
+    #[test]
+    fn test_bitmap_subtitle_overlay_as_view_normalizes_coords() {
+        let rgba: Arc<[u8]> = Arc::from(vec![255u8; 4 * 2 * 2]);
+        let bmp = crate::gui::subtitle_overlay::BitmapSubtitleOverlay {
+            rgba,
+            width: 2,
+            height: 2,
+            x: 960,
+            y: 864,
+            canvas_w: 1920,
+            canvas_h: 1080,
+        };
+        let view = bmp.as_view(42);
+        assert_eq!(view.cache_key, 42);
+        assert_eq!(view.norm_x, Some(0.5));
+        assert_eq!(view.norm_y, Some(0.8));
+        assert_eq!(view.canvas_width, Some(1920));
+        assert_eq!(view.canvas_height, Some(1080));
+    }
+
+    #[test]
+    fn test_hotkey_focus_gate_ignores_non_text_widget_focus() {
+        let ctx = egui::Context::default();
+        let mut button_pos = egui::Pos2::ZERO;
+        let mut out1 = ctx.run_ui(Default::default(), |ui| {
+            let resp = ui.button("Play");
+            button_pos = resp.rect.center();
+        });
+        out1.textures_delta.clear();
+
+        // Simulate clicking the transport button
+        let click_input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(button_pos),
+                egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut wants_kbd_after_click = true;
+        let mut out2 = ctx.run_ui(click_input, |ui| {
+            let _ = ui.button("Play");
+            wants_kbd_after_click = ctx.egui_wants_keyboard_input();
+        });
+        out2.textures_delta.clear();
+        assert!(
+            !wants_kbd_after_click,
+            "clicking a transport button must not suppress global playback hotkeys"
+        );
+    }
 }

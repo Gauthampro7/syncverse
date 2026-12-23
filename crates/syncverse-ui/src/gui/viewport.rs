@@ -408,6 +408,9 @@ pub struct VideoViewport {
     last_double_click: Option<Instant>,
     video_adjustments: VideoColorAdjustments,
     recent_upload_times: VecDeque<Instant>,
+    bitmap_subtitle: Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>,
+    bitmap_subtitle_generation: u64,
+    bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay,
 }
 
 impl Default for VideoViewport {
@@ -441,7 +444,32 @@ impl VideoViewport {
             last_double_click: None,
             video_adjustments: VideoColorAdjustments::default(),
             recent_upload_times: VecDeque::with_capacity(64),
+            bitmap_subtitle: None,
+            bitmap_subtitle_generation: 0,
+            bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay::default(),
         }
+    }
+
+    /// Sets or replaces the active bitmap subtitle overlay (PGS / VobSub / DVB) rendered over the video rect.
+    pub fn set_bitmap_subtitle(
+        &mut self,
+        overlay: Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>,
+    ) {
+        self.bitmap_subtitle = overlay;
+        self.bitmap_subtitle_generation = self.bitmap_subtitle_generation.wrapping_add(1);
+    }
+
+    /// Clears the active bitmap subtitle overlay.
+    pub fn clear_bitmap_subtitle(&mut self) {
+        if self.bitmap_subtitle.is_some() {
+            self.bitmap_subtitle = None;
+            self.bitmap_subtitle_generation = self.bitmap_subtitle_generation.wrapping_add(1);
+        }
+    }
+
+    /// Returns a reference to the currently staged bitmap subtitle overlay, if any.
+    pub fn bitmap_subtitle(&self) -> Option<&crate::gui::subtitle_overlay::BitmapSubtitleOverlay> {
+        self.bitmap_subtitle.as_ref()
     }
 
     /// Enables or disables the `wgpu` custom shader paint path for planar video frames.
@@ -1217,6 +1245,10 @@ impl VideoViewport {
                 } else if let Some(ref texture) = self.texture {
                     let painter = ui.painter().with_clip_rect(rect);
                     paint_rotated_texture(&painter, texture.id(), v_rect, self.rotation_degrees);
+                }
+                if let Some(ref bmp) = self.bitmap_subtitle {
+                    let view = bmp.as_view(self.bitmap_subtitle_generation);
+                    self.bitmap_subtitle_renderer.render_bitmap(ui, v_rect, view);
                 }
             }
             // Grab / Grabbing cursor cue when zoomed and panning

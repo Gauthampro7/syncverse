@@ -347,6 +347,51 @@ pub struct SubtitleBitmapView<'a> {
     pub cache_key: u64,
 }
 
+/// Owned RGBA8888 bitmap subtitle cue (PGS, VobSub, DVB) anchored relative to a video canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitmapSubtitleOverlay {
+    /// Tightly packed RGBA8888 pixel buffer (`width * height * 4` bytes).
+    pub rgba: std::sync::Arc<[u8]>,
+    /// Bitmap width in pixels.
+    pub width: u32,
+    /// Bitmap height in pixels.
+    pub height: u32,
+    /// Horizontal offset in pixels inside the reference canvas.
+    pub x: i32,
+    /// Vertical offset in pixels inside the reference canvas.
+    pub y: i32,
+    /// Reference video canvas width in pixels.
+    pub canvas_w: u32,
+    /// Reference video canvas height in pixels.
+    pub canvas_h: u32,
+}
+
+impl BitmapSubtitleOverlay {
+    /// Borrows this owned overlay as a [`SubtitleBitmapView`] for [`SubtitleOverlay::render_bitmap`].
+    pub fn as_view(&self, cache_key: u64) -> SubtitleBitmapView<'_> {
+        let norm_x = if self.canvas_w > 0 {
+            Some((self.x.max(0) as f32 / self.canvas_w as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let norm_y = if self.canvas_h > 0 {
+            Some((self.y.max(0) as f32 / self.canvas_h as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        SubtitleBitmapView {
+            rgba: &self.rgba,
+            width: self.width,
+            height: self.height,
+            norm_x,
+            norm_y,
+            canvas_width: (self.canvas_w > 0).then_some(self.canvas_w),
+            canvas_height: (self.canvas_h > 0).then_some(self.canvas_h),
+            cache_key,
+        }
+    }
+}
+
 /// Subtitle overlay rendering engine anchored strictly within the active video frame.
 #[derive(Default)]
 pub struct SubtitleOverlay {

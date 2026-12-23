@@ -1264,9 +1264,13 @@ pub enum AudioConfigAction {
     ToggleMute,
     /// Set audio delay sync offset in milliseconds [-5000, 5000].
     SetDelayMs(i64),
+    /// Select audio output device (`None` = system default).
+    SelectOutputDevice(Option<String>),
+    /// Set ReplayGain normalization mode (`"off"`, `"track"`, or `"album"`).
+    SetReplayGainMode(String),
 }
 
-/// Modal dialog for configuring audio tracks, volume/mute, and audio delay sync offset.
+/// Modal dialog for configuring audio tracks, volume/mute, output device, ReplayGain, and audio delay sync offset.
 #[derive(Debug, Clone)]
 pub struct AudioConfigDialog {
     /// Whether the dialog window is open.
@@ -1281,6 +1285,12 @@ pub struct AudioConfigDialog {
     pub is_muted: bool,
     /// Audio synchronization delay / offset in milliseconds [-5000, 5000].
     pub delay_ms: i64,
+    /// Enumerated audio output devices available on the host system.
+    pub available_output_devices: Vec<String>,
+    /// Currently selected audio output device (`None` = system default).
+    pub selected_output_device: Option<String>,
+    /// ReplayGain mode (`"off"`, `"track"`, or `"album"`).
+    pub replay_gain_mode: String,
 }
 
 impl Default for AudioConfigDialog {
@@ -1292,6 +1302,9 @@ impl Default for AudioConfigDialog {
             volume: 1.0,
             is_muted: false,
             delay_ms: 0,
+            available_output_devices: Vec::new(),
+            selected_output_device: None,
+            replay_gain_mode: "off".to_string(),
         }
     }
 }
@@ -1531,6 +1544,61 @@ impl AudioConfigDialog {
                 if self.delay_ms != prev_delay && !actions.iter().any(|a| matches!(a, AudioConfigAction::SetDelayMs(_))) {
                     actions.push(AudioConfigAction::SetDelayMs(self.delay_ms));
                 }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.label(egui::RichText::new("Output Device & ReplayGain").strong());
+                ui.add_space(4.0);
+
+                let current_device_label = self
+                    .selected_output_device
+                    .as_deref()
+                    .unwrap_or("System Default");
+                egui::ComboBox::from_id_salt("audio_output_device_combo")
+                    .selected_text(current_device_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(self.selected_output_device.is_none(), "System Default")
+                            .clicked()
+                            && self.selected_output_device.is_some()
+                        {
+                            self.selected_output_device = None;
+                            actions.push(AudioConfigAction::SelectOutputDevice(None));
+                        }
+                        for dev in &self.available_output_devices {
+                            let is_sel = self.selected_output_device.as_deref() == Some(dev.as_str());
+                            if ui.selectable_label(is_sel, dev).clicked() && !is_sel {
+                                self.selected_output_device = Some(dev.clone());
+                                actions.push(AudioConfigAction::SelectOutputDevice(Some(dev.clone())));
+                            }
+                        }
+                    });
+
+                ui.add_space(4.0);
+                let current_rg_label = match self.replay_gain_mode.as_str() {
+                    "track" => "ReplayGain: Track",
+                    "album" => "ReplayGain: Album",
+                    _ => "ReplayGain: Off",
+                };
+                egui::ComboBox::from_id_salt("audio_replay_gain_combo")
+                    .selected_text(current_rg_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (mode, label) in [
+                            ("off", "Off"),
+                            ("track", "Track"),
+                            ("album", "Album"),
+                        ] {
+                            let is_sel = self.replay_gain_mode == mode;
+                            if ui.selectable_label(is_sel, label).clicked() && !is_sel {
+                                self.replay_gain_mode = mode.to_string();
+                                actions.push(AudioConfigAction::SetReplayGainMode(mode.to_string()));
+                            }
+                        }
+                    });
 
                 ui.add_space(10.0);
                 ui.separator();

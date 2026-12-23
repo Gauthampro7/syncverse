@@ -1,7 +1,7 @@
 //! Lock-free triple-buffered atomic snapshot exchange adhering to SPSC thread topology.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const CLEAN_INDEX_MASK: u8 = 0x03;
 const HAS_NEW_BIT: u8 = 0x04;
@@ -108,20 +108,50 @@ impl PlayerUiSnapshot {
     }
 }
 
+struct AtomicGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AtomicGuard<'a> {
+    #[inline]
+    fn acquire(flag: &'a AtomicBool) -> Self {
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        Self { flag }
+    }
+}
+
+impl Drop for AtomicGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Lock-free Single-Producer Single-Consumer (SPSC) triple-buffered snapshot exchange.
 ///
-/// Designed exclusively for publication by the central Telemetry Aggregator thread
-/// and consumption by the native UI presentation thread.
+/// Designed for publication by the central Telemetry Aggregator thread
+/// and consumption by the native UI presentation thread. Hardened with atomic
+/// RAII exclusivity guards so accidental concurrent multi-producer or multi-consumer
+/// calls cannot trigger data races or undefined behavior while remaining uncontended
+/// in the normal SPSC fast path.
 pub struct TripleBufferSnapshotExchange {
     buffers: [UnsafeCell<PlayerUiSnapshot>; 3],
     clean_flags: AtomicU8,
-    // Accessed strictly by producer thread
+    // Accessed strictly while `publishing` guard is held
     write_idx: UnsafeCell<u8>,
-    // Accessed strictly by consumer thread
+    // Accessed strictly while `reading` guard is held
     read_idx: UnsafeCell<u8>,
+    publishing: AtomicBool,
+    reading: AtomicBool,
 }
 
-// SAFETY: SPSC invariant: Only one producer calls publish(), and only one consumer calls poll_latest_snapshot().
+// SAFETY: Access to `write_idx` is serialized by `publishing`, access to `read_idx` is
+// serialized by `reading`, and slot ownership transfers atomically via `clean_flags`.
 unsafe impl Send for TripleBufferSnapshotExchange {}
 unsafe impl Sync for TripleBufferSnapshotExchange {}
 
@@ -143,15 +173,16 @@ impl TripleBufferSnapshotExchange {
             clean_flags: AtomicU8::new(1),
             write_idx: UnsafeCell::new(2),
             read_idx: UnsafeCell::new(0),
+            publishing: AtomicBool::new(false),
+            reading: AtomicBool::new(false),
         }
     }
 
     /// Publishes a unified telemetry snapshot from the central Telemetry Aggregator thread.
-    ///
-    /// # Safety Invariant
-    /// MUST be called only by the sole producer thread (Telemetry Aggregator).
     pub fn publish(&self, snapshot: PlayerUiSnapshot) {
-        // SAFETY: Only producer accesses `write_idx` in single-producer topology.
+        let _guard = AtomicGuard::acquire(&self.publishing);
+
+        // SAFETY: `publishing` guard guarantees exclusive access to `write_idx`.
         let write_slot = unsafe { *self.write_idx.get() } as usize;
 
         // SAFETY: Writer has exclusive access to `buffers[write_slot]` because
@@ -171,7 +202,7 @@ impl TripleBufferSnapshotExchange {
                 Ordering::Acquire,
             ) {
                 Ok(prev) => {
-                    // SAFETY: Only producer accesses `write_idx`, updating it to the retired clean slot.
+                    // SAFETY: `publishing` guard guarantees exclusive access to `write_idx`.
                     unsafe {
                         *self.write_idx.get() = prev & CLEAN_INDEX_MASK;
                     }
@@ -184,10 +215,13 @@ impl TripleBufferSnapshotExchange {
         }
     }
 
-    /// Polls the latest available snapshot by the UI consumer thread without blocking.
+    /// Polls the latest available snapshot by the UI consumer thread without blocking
+    /// in SPSC topology.
     ///
-    /// Completes in O(1) time (< 50 ns) with zero locking or system calls.
+    /// Completes in O(1) time (< 50 ns) with zero mutexes or system calls.
     pub fn poll_latest_snapshot(&self) -> PlayerUiSnapshot {
+        let _guard = AtomicGuard::acquire(&self.reading);
+
         let mut curr = self.clean_flags.load(Ordering::Acquire);
         loop {
             // If HAS_NEW_BIT is not set, no new snapshot has been published since last read
@@ -195,7 +229,7 @@ impl TripleBufferSnapshotExchange {
                 break;
             }
 
-            // SAFETY: Only consumer accesses `read_idx` in single-consumer topology.
+            // SAFETY: `reading` guard guarantees exclusive access to `read_idx`.
             let curr_read = unsafe { *self.read_idx.get() };
             let new_flags = curr_read & CLEAN_INDEX_MASK; // Clears HAS_NEW_BIT atomically
 
@@ -206,7 +240,7 @@ impl TripleBufferSnapshotExchange {
                 Ordering::Acquire,
             ) {
                 Ok(prev) => {
-                    // SAFETY: Only consumer accesses `read_idx`, updating it to the acquired clean slot.
+                    // SAFETY: `reading` guard guarantees exclusive access to `read_idx`.
                     unsafe {
                         *self.read_idx.get() = prev & CLEAN_INDEX_MASK;
                     }
@@ -218,7 +252,7 @@ impl TripleBufferSnapshotExchange {
             }
         }
 
-        // SAFETY: Only consumer accesses `read_idx`.
+        // SAFETY: `reading` guard guarantees exclusive access to `read_idx`.
         let read_slot = unsafe { *self.read_idx.get() } as usize;
 
         // SAFETY: Reader has exclusive immutable read access to `buffers[read_slot]`
@@ -320,5 +354,67 @@ mod tests {
         snap.playback_state &= !SNAPSHOT_FLAG_MUTED;
         assert!(!snap.is_muted());
         assert!(snap.is_loop_enabled());
+    }
+
+    #[test]
+    fn test_triple_buffer_multi_producer_multi_consumer_guard() {
+        use std::sync::Barrier;
+
+        let exchange = Arc::new(TripleBufferSnapshotExchange::new());
+        let barrier = Arc::new(Barrier::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        for p_id in 0..2u64 {
+            let ex = Arc::clone(&exchange);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                for i in 0..5_000u64 {
+                    let seq = (p_id + 1) * 100_000 + i;
+                    ex.publish(PlayerUiSnapshot {
+                        monotonic_timestamp: seq,
+                        media_position_pts: seq.wrapping_mul(1000),
+                        room_sequence: seq,
+                        ..Default::default()
+                    });
+                }
+            }));
+        }
+
+        let mut consumer_handles = Vec::new();
+        for _ in 0..2 {
+            let ex = Arc::clone(&exchange);
+            let bar = Arc::clone(&barrier);
+            let stop_c = Arc::clone(&stop);
+            consumer_handles.push(thread::spawn(move || {
+                let mut reads = 0usize;
+                let mut bad = 0usize;
+                bar.wait();
+                while reads == 0 || !stop_c.load(Ordering::Acquire) {
+                    let snap = ex.poll_latest_snapshot();
+                    reads += 1;
+                    if !snap.is_internally_consistent() {
+                        bad += 1;
+                    }
+                }
+                (reads, bad)
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+
+        let mut total_reads = 0usize;
+        let mut total_bad = 0usize;
+        for h in consumer_handles {
+            let (reads, bad) = h.join().unwrap();
+            total_reads += reads;
+            total_bad += bad;
+        }
+        assert!(total_reads >= 2);
+        assert_eq!(total_bad, 0, "multi-producer/consumer must see zero torn reads");
     }
 }
