@@ -127,7 +127,11 @@ impl PllSpeedController {
 
         if e.abs() < self.deadband_secs {
             // Zone 1: Deadband In-Sync (|e| < 15ms)
-            // Integral accumulator held constant to prevent hunting oscillations
+            // Gently decay residual integral toward zero so prior slews cannot cause later overshoot.
+            self.integral *= 0.9;
+            if self.integral.abs() < 1e-9 {
+                self.integral = 0.0;
+            }
             PllCorrection {
                 speed_multiplier: safe_r_target,
                 hard_seek_target: None,
@@ -136,8 +140,17 @@ impl PllSpeedController {
             }
         } else if e.abs() <= self.hard_seek_threshold_secs {
             // Zone 2: Discrete PI controller (15ms <= |e| <= 1500ms)
-            let i_candidate = self.integral + e * safe_dt;
-            self.integral = i_candidate.clamp(-self.i_max, self.i_max);
+            // Conditional integration anti-windup: freeze the integral accumulator when the
+            // candidate control output saturates in the same direction as `e`.
+            let i_candidate = (self.integral + e * safe_dt).clamp(-self.i_max, self.i_max);
+            let delta_r_candidate = self.kp * e + self.ki * i_candidate;
+            let delta_min = self.r_min - 1.0;
+            let delta_max = self.r_max - 1.0;
+            let saturated_same_sign = (delta_r_candidate > delta_max && e > 0.0)
+                || (delta_r_candidate < delta_min && e < 0.0);
+            if !saturated_same_sign {
+                self.integral = i_candidate;
+            }
 
             let delta_r = self.kp * e + self.ki * self.integral;
             let speed = (safe_r_target * (1.0 + delta_r))
@@ -281,9 +294,9 @@ mod tests {
     fn test_pll_reset_integrator_and_huge_dt_gap_protection() {
         let mut controller = PllSpeedController::new();
 
-        // Accumulate substantial integral windup over several Zone 2 ticks
-        for _ in 0..20 {
-            let corr = controller.update_with_target_rate(10_500, 10_000, 0.2, 1.25);
+        // Accumulate substantial integral over unsaturated Zone 2 ticks (+150ms: kp * 0.15 = 0.0255 < 0.04)
+        for _ in 0..40 {
+            let corr = controller.update_with_target_rate(10_150, 10_000, 0.2, 1.25);
             assert_eq!(corr.zone, PllZone::MicroSpeed);
         }
         assert!(
@@ -298,9 +311,9 @@ mod tests {
         assert_eq!(controller.integral(), 0.0);
         assert!((controller.r_target - 1.25).abs() < 1e-9);
 
-        // Re-accumulate integral windup, then simulate a 60-second system suspend gap (dt > 5.0)
-        for _ in 0..20 {
-            let _ = controller.update(10_500, 10_000, 0.2);
+        // Re-accumulate integral, then simulate a 60-second system suspend gap (dt > 5.0)
+        for _ in 0..40 {
+            let _ = controller.update(10_150, 10_000, 0.2);
         }
         assert!(controller.integral() > 1.0);
 
@@ -320,5 +333,83 @@ mod tests {
             expected_p_only,
             wake_corr.speed_multiplier
         );
+    }
+
+    #[test]
+    fn test_pll_conditional_anti_windup_large_drift_zero_overshoot() {
+        let dt = 0.2;
+        for initial_error in [1.400f64, -1.400f64] {
+            let mut controller = PllSpeedController::new();
+            let mut e = initial_error;
+            let mut entered_deadband = false;
+
+            // On the very first saturated ticks (|e| = 1.4s -> kp*|e| = 0.238 >> 0.04),
+            // conditional anti-windup MUST keep the integral frozen at 0.0.
+            let first_target = (100_000.0 + e * 1000.0) as u64;
+            let first_corr = controller.update(first_target, 100_000, dt);
+            assert_eq!(first_corr.zone, PllZone::MicroSpeed);
+            assert_eq!(
+                controller.integral(),
+                0.0,
+                "integral must remain frozen while output is saturated in the same sign as e"
+            );
+
+            // Simulate 80 seconds of closed-loop slewing from +-1400ms into deadband.
+            for _ in 0..400 {
+                let target_ms = (100_000.0 + e * 1000.0).round() as u64;
+                let corr = controller.update(target_ms, 100_000, dt);
+                if e.abs() < 0.015 {
+                    entered_deadband = true;
+                }
+                let delta_phase = (corr.speed_multiplier - 1.0) * dt;
+                e -= delta_phase;
+
+                if initial_error > 0.0 {
+                    assert!(
+                        e >= -0.015,
+                        "positive large drift (+1400ms) must not overshoot past -15ms, got {:.2}ms",
+                        e * 1000.0
+                    );
+                } else {
+                    assert!(
+                        e <= 0.015,
+                        "negative large drift (-1400ms) must not overshoot past +15ms, got {:.2}ms",
+                        e * 1000.0
+                    );
+                }
+            }
+
+            assert!(
+                entered_deadband,
+                "large drift ({}ms) must converge into deadband",
+                initial_error * 1000.0
+            );
+            assert!(
+                controller.integral().abs() < 1e-3,
+                "deadband decay must bleed residual integral toward zero, got {}",
+                controller.integral()
+            );
+        }
+    }
+
+    #[test]
+    fn test_pll_zone1_deadband_integral_decay() {
+        let mut controller = PllSpeedController::new();
+        // Accumulate unsaturated integral in Zone 2
+        for _ in 0..10 {
+            let _ = controller.update(10_100, 10_000, 0.2);
+        }
+        let before = controller.integral();
+        assert!(before > 0.1, "expected positive integral, got {before}");
+
+        // Each Zone 1 deadband tick decays integral by 0.9x
+        let corr = controller.update(10_005, 10_000, 0.2);
+        assert_eq!(corr.zone, PllZone::Deadband);
+        assert!((controller.integral() - before * 0.9).abs() < 1e-12);
+
+        for _ in 0..200 {
+            let _ = controller.update(10_000, 10_000, 0.2);
+        }
+        assert_eq!(controller.integral(), 0.0);
     }
 }

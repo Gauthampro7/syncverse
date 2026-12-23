@@ -220,12 +220,13 @@ impl ChatLogStorage {
             let hdr = make_file_header(0);
             file.write_all(&hdr).map_err(|e| ChatError::Io(e.to_string()))?;
             file.flush().map_err(|e| ChatError::Io(e.to_string()))?;
+            file.sync_data().map_err(|e| ChatError::Io(e.to_string()))?;
         }
 
         Ok(Self { path, file })
     }
 
-    /// Appends a new chat record to the log.
+    /// Appends a new chat record to the log and calls `sync_data()` for crash durability.
     pub fn append(&mut self, record: &ChatRecord) -> Result<u64, ChatError> {
         let bytes = record.serialize_record();
         let pos = self
@@ -236,6 +237,9 @@ impl ChatLogStorage {
             .write_all(&bytes)
             .map_err(|e| ChatError::Io(e.to_string()))?;
         self.file.flush().map_err(|e| ChatError::Io(e.to_string()))?;
+        self.file
+            .sync_data()
+            .map_err(|e| ChatError::Io(e.to_string()))?;
         Ok(pos)
     }
 
@@ -282,6 +286,19 @@ impl ChatLogStorage {
         }
 
         std::fs::rename(&tmp_path, &self.path).map_err(|e| ChatError::Io(e.to_string()))?;
+
+        // Persist the directory entry update on Unix so atomic rename survives power loss.
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
 
         let mut reopened = OpenOptions::new()
             .read(true)
@@ -353,5 +370,58 @@ mod tests {
         let (records_attack, stats_attack) = scanner_attack.recover().unwrap();
         assert_eq!(records_attack.len(), 3); // All 3 valid records recovered!
         assert!(stats_attack.corrupted_chunks >= 1);
+    }
+
+    #[test]
+    fn test_storage_durable_append_and_rewrite_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_chat_durable_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("syncplay_chat.bin");
+        let sender = [0x42u8; 16];
+
+        let mut initial_records = Vec::new();
+        {
+            let mut storage = ChatLogStorage::open(&path).expect("open storage");
+            for i in 0..5u64 {
+                let rec = ChatRecord::new_text(
+                    1_700_000_000_000 + i * 100,
+                    i * 1000,
+                    sender,
+                    "Gautham".into(),
+                    &format!("durable message #{i}"),
+                );
+                storage.append(&rec).expect("durable append");
+                initial_records.push(rec);
+            }
+        }
+
+        // Reopen and verify all synced records survive cleanly with zero torn writes.
+        {
+            let mut reopened = ChatLogStorage::open(&path).expect("reopen storage");
+            let (recovered, stats) = reopened.recover().expect("recover");
+            assert_eq!(stats.valid_records, 5);
+            assert_eq!(stats.torn_writes, 0);
+            assert_eq!(stats.corrupted_chunks, 0);
+            assert_eq!(recovered, initial_records);
+
+            // Rewrite with a compacted subset and verify durability after atomic rename.
+            let compacted = &initial_records[2..];
+            reopened.rewrite(compacted).expect("atomic rewrite");
+        }
+
+        let (final_records, final_stats) =
+            ChatRecoveryScanner::recover_from_file(&path).expect("recover compacted");
+        assert_eq!(final_stats.valid_records, 3);
+        assert_eq!(final_stats.torn_writes, 0);
+        assert_eq!(final_records, &initial_records[2..]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

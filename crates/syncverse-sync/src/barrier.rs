@@ -1,5 +1,12 @@
 //! Two-phase scheduled barrier unpause state machine.
 
+/// Total number of transmissions (1 initial + 2 spaced retransmissions) for barrier control
+/// packets (`BarrierPrepare`, `BarrierReady`, `BarrierCommit`) to survive UDP packet loss.
+pub const BARRIER_TRANSMISSION_ATTEMPTS: u8 = 3;
+
+/// Spacing between spaced barrier retransmissions in milliseconds.
+pub const BARRIER_RETRANSMIT_INTERVAL_MS: u64 = 35;
+
 /// Live progress snapshot of an active scheduled barrier unpause countdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BarrierCountdown {

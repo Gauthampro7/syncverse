@@ -44,8 +44,9 @@ use std::time::{Duration, Instant};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::stun::{
-    decode_binding_response, encode_binding_request, looks_like_stun, peek_transaction_id,
-    resolve_server, StunConfig, StunError, TransactionId,
+    decode_binding_response, encode_binding_request, looks_like_stun, map_target_for_local,
+    normalize_mapped_addr, peek_transaction_id, resolve_server_candidates, StunConfig, StunError,
+    TransactionId,
 };
 
 /// Magic prefix of punch datagrams.
@@ -318,9 +319,10 @@ impl NatMux {
         let Some(txid) = peek_transaction_id(data) else {
             return;
         };
+        let norm_from = normalize_mapped_addr(from);
         let state = self.inner.state();
         if let Some(wait) = state.stun.get(&txid) {
-            if wait.server == from {
+            if normalize_mapped_addr(wait.server) == norm_from {
                 let _ = wait.tx.send(decode_binding_response(data, Some(&txid)));
             }
         }
@@ -372,23 +374,33 @@ impl NatMux {
 
     /// Sends one Binding request to `server` from the room socket and waits for the answer.
     ///
+    /// When the room socket is bound on dual-stack `[::]:port`, IPv4 `server` targets are
+    /// transparently mapped to IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port`).
+    ///
     /// Contacts `server`: the caller must only call this on a user action.
     pub fn stun_binding(
         &self,
         server: SocketAddr,
         cfg: &StunConfig,
     ) -> Result<SocketAddr, StunError> {
+        let target = self
+            .inner
+            .socket
+            .local_addr()
+            .ok()
+            .and_then(|local| map_target_for_local(server, &local))
+            .unwrap_or(server);
         let txid = TransactionId::random()?;
         let (tx, rx) = mpsc::channel();
         self.inner
             .state()
             .stun
-            .insert(txid, StunWait { server, tx });
+            .insert(txid, StunWait { server: target, tx });
         let request = encode_binding_request(&txid);
         let mut result = Err(StunError::Timeout);
         let mut wait = cfg.rto;
         for _ in 0..cfg.attempts.max(1) {
-            if let Err(e) = self.inner.socket.send_to(&request, server) {
+            if let Err(e) = self.inner.socket.send_to(&request, target) {
                 // ICMP errors of earlier datagrams can surface here; retry on those.
                 if e.kind() != io::ErrorKind::ConnectionRefused {
                     result = Err(e.into());
@@ -397,7 +409,7 @@ impl NatMux {
             }
             match rx.recv_timeout(wait) {
                 Ok(answer) => {
-                    result = answer;
+                    result = answer.map(normalize_mapped_addr);
                     break;
                 }
                 Err(_) => {
@@ -411,28 +423,77 @@ impl NatMux {
         result
     }
 
-    /// Resolves STUN server names and runs [`NatMux::detect`]. Contacts the servers.
+    /// Resolves STUN server names and classifies the NAT mapping. Contacts the servers.
+    ///
+    /// On dual-stack `[::]:port` sockets, resolves both IPv6 (`AAAA`) and IPv4 (`A`) records per
+    /// server and falls back to IPv4-mapped IPv6 (`[::ffff:a.b.c.d]:port`) when IPv6 is
+    /// unreachable (e.g. IPv4-only ISPs). At most one successful binding is accepted per named
+    /// server so dual-stack servers never compare an IPv6 answer against an IPv4 answer.
     pub fn detect_named(&self, servers: &[&str], cfg: &StunConfig) -> NatReport {
         let local = self
             .inner
             .socket
             .local_addr()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let mut addrs = Vec::new();
-        let mut first_err = None;
+        let mut answers: Vec<SocketAddr> = Vec::new();
+        let mut first_answering_server: Option<SocketAddr> = None;
+        let mut error = None;
+
         for s in servers {
-            match resolve_server(s, &local) {
-                Ok(a) => addrs.push(a),
+            if answers.len() >= 2 {
+                break;
+            }
+            let mut candidates = match resolve_server_candidates(s, &local) {
+                Ok(c) => c,
                 Err(e) => {
-                    first_err.get_or_insert(e);
+                    error.get_or_insert(e);
+                    continue;
+                }
+            };
+            // Once we have a first answer, prioritize candidates matching that answer's effective
+            // IP family (IPv4 vs native IPv6) so we compare apples to apples and avoid re-probing
+            // an unreachable IPv6 path on subsequent servers.
+            if let Some(first_mapped) = answers.first() {
+                let want_v4 = first_mapped.is_ipv4();
+                candidates.sort_by_key(|c| usize::from(normalize_mapped_addr(*c).is_ipv4() != want_v4));
+            }
+            for cand in candidates {
+                match self.stun_binding(cand, cfg) {
+                    Ok(mapped) => {
+                        if first_answering_server.is_none() {
+                            first_answering_server = Some(cand);
+                        }
+                        answers.push(mapped);
+                        break;
+                    }
+                    Err(e) => {
+                        error.get_or_insert(e);
+                    }
                 }
             }
         }
-        let mut report = self.detect(&addrs, cfg);
-        if report.error.is_none() {
-            report.error = first_err;
+
+        let local_ep = self.local_endpoint(first_answering_server);
+        match answers.as_slice() {
+            [a, b] => NatReport {
+                mapping: classify_mapping(local_ep, *a, *b),
+                public_addr: Some(*a),
+                second_addr: Some(*b),
+                error: None,
+            },
+            [a] => NatReport {
+                mapping: NatMapping::Unknown,
+                public_addr: Some(*a),
+                second_addr: None,
+                error,
+            },
+            _ => NatReport {
+                mapping: NatMapping::Unknown,
+                public_addr: None,
+                second_addr: None,
+                error: error.or(Some(StunError::Timeout)),
+            },
         }
-        report
     }
 
     /// Queries STUN servers from this socket until two succeed (falling back to 3rd+ servers)
@@ -441,19 +502,25 @@ impl NatMux {
     /// Contacts the servers: the caller must only call this on a user action.
     pub fn detect(&self, servers: &[SocketAddr], cfg: &StunConfig) -> NatReport {
         let mut answers: Vec<SocketAddr> = Vec::new();
+        let mut first_answering_server: Option<SocketAddr> = None;
         let mut error = None;
         for server in servers {
             if answers.len() >= 2 {
                 break;
             }
             match self.stun_binding(*server, cfg) {
-                Ok(a) => answers.push(a),
+                Ok(a) => {
+                    if first_answering_server.is_none() {
+                        first_answering_server = Some(*server);
+                    }
+                    answers.push(a);
+                }
                 Err(e) => {
                     error.get_or_insert(e);
                 }
             }
         }
-        let local = self.local_endpoint(servers.first().copied());
+        let local = self.local_endpoint(first_answering_server.or_else(|| servers.first().copied()));
         match answers.as_slice() {
             [a, b] => NatReport {
                 mapping: classify_mapping(local, *a, *b),
@@ -480,9 +547,9 @@ impl NatMux {
     fn local_endpoint(&self, toward: Option<SocketAddr>) -> Option<SocketAddr> {
         let local = self.inner.socket.local_addr().ok()?;
         if !local.ip().is_unspecified() {
-            return Some(local);
+            return Some(normalize_mapped_addr(local));
         }
-        let target = toward?;
+        let target = normalize_mapped_addr(toward?);
         let probe = UdpSocket::bind(if target.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -491,7 +558,7 @@ impl NatMux {
         .ok()?;
         // connect() on UDP only selects a route; no packet is sent.
         probe.connect(target).ok()?;
-        let ip: IpAddr = probe.local_addr().ok()?.ip();
+        let ip: IpAddr = normalize_mapped_addr(probe.local_addr().ok()?).ip();
         Some(SocketAddr::new(ip, local.port()))
     }
 

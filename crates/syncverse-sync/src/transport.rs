@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::barrier::{
     compute_target_unpause_server, BarrierCountdown, BarrierPhase, BarrierStateMachine,
+    BARRIER_RETRANSMIT_INTERVAL_MS, BARRIER_TRANSMISSION_ATTEMPTS,
 };
 use crate::client::{
     ClientConnectionState, ConnectionEvent, DepartedPeer, LinkAction, LinkMachine,
@@ -34,6 +35,21 @@ const BYE_TOMBSTONE: Duration = Duration::from_secs(1);
 
 /// Minimum spacing of plaintext auth-failure replies to one address.
 const REJECT_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Maximum number of tracked source addresses in `reject_cooldown`.
+const MAX_REJECT_COOLDOWN_ENTRIES: usize = 256;
+
+/// Maximum number of tracked recently-departed peer tombstones.
+const MAX_TOMBSTONE_ENTRIES: usize = 256;
+
+/// Sliding window size for host-side per-client RTT smoothing.
+const HOST_RTT_WINDOW_SIZE: usize = 8;
+
+/// Exponential moving average smoothing factor for host-side per-client RTT.
+const HOST_RTT_EMA_ALPHA: f64 = 0.25;
+
+/// Spacing between spaced retransmissions of barrier control packets.
+const BARRIER_RETRANSMIT_INTERVAL: Duration = Duration::from_millis(BARRIER_RETRANSMIT_INTERVAL_MS);
 
 /// Default cap on simultaneously registered peers.
 const DEFAULT_MAX_CLIENTS: usize = 64;
@@ -278,10 +294,18 @@ pub struct ClientSession {
     pub drift_ms: i32,
     /// Classified NAT election tier (`0` = Open, `1` = EndpointIndependent, `2` = Unknown, `3` = Symmetric).
     pub nat_tier: u8,
+    /// Sliding window of recent RTT probe samples in milliseconds for jitter smoothing.
+    rtt_samples: VecDeque<u64>,
+    /// Exponential moving average of recent RTT probe samples in milliseconds.
+    rtt_ema_ms: f64,
 }
 
 impl ClientSession {
     fn new(addr: SocketAddr, client_id: u32, rtt_ms: u64) -> Self {
+        let mut rtt_samples = VecDeque::with_capacity(HOST_RTT_WINDOW_SIZE);
+        if rtt_ms > 0 {
+            rtt_samples.push_back(rtt_ms);
+        }
         Self {
             client_id,
             addr,
@@ -299,7 +323,38 @@ impl ClientSession {
             is_buffering: false,
             drift_ms: 0,
             nat_tier: 2,
+            rtt_samples,
+            rtt_ema_ms: rtt_ms as f64,
         }
+    }
+
+    /// Incorporates a new measured RTT sample into the per-client EMA and sliding window,
+    /// updating `self.rtt_ms` to a jitter-resilient conservative estimate so `max_rtt_ms()`
+    /// neither collapses on a momentary low sample nor latches forever onto a single outlier.
+    fn record_rtt_sample(&mut self, sample_ms: u64) {
+        if self.rtt_samples.len() >= HOST_RTT_WINDOW_SIZE {
+            self.rtt_samples.pop_front();
+        }
+        self.rtt_samples.push_back(sample_ms);
+
+        if self.rtt_samples.len() == 1 {
+            self.rtt_ema_ms = sample_ms as f64;
+        } else {
+            self.rtt_ema_ms = HOST_RTT_EMA_ALPHA * (sample_ms as f64)
+                + (1.0 - HOST_RTT_EMA_ALPHA) * self.rtt_ema_ms;
+        }
+
+        let mut sorted = [0u64; HOST_RTT_WINDOW_SIZE];
+        let n = self.rtt_samples.len();
+        for (idx, &val) in self.rtt_samples.iter().enumerate() {
+            sorted[idx] = val;
+        }
+        sorted[..n].sort_unstable();
+        // Trimmed windowed max: when >= 4 samples are available, discard the single highest
+        // extreme outlier while preserving the true upper jitter envelope for barrier budgeting.
+        let windowed_conservative = if n >= 4 { sorted[n - 2] } else { sorted[n - 1] };
+        let ema_rounded = self.rtt_ema_ms.round().max(0.0) as u64;
+        self.rtt_ms = windowed_conservative.max(ema_rounded);
     }
 }
 
@@ -336,6 +391,10 @@ pub struct HostServer {
     barrier: BarrierStateMachine,
     barrier_session_id: u32,
     barrier_prepare_started_at: Option<Instant>,
+    barrier_prepare_retransmits_left: u8,
+    barrier_prepare_next_retransmit: Option<Instant>,
+    barrier_commit_retransmits_left: u8,
+    barrier_commit_next_retransmit: Option<Instant>,
     scheduled_unpause_server_ms: Option<u64>,
     chat_messages: Vec<ChatMessagePayload>,
     chat_replay_buffer: VecDeque<(Vec<u8>, u64)>,
@@ -357,6 +416,7 @@ impl HostServer {
     /// Binds a new `HostServer` to the specified local socket address.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self, SyncError> {
         let transport = UdpSyncTransport::bind(addr)?;
+        let host_epoch = random_u32()?;
         Ok(Self {
             transport,
             start_instant: Instant::now(),
@@ -371,6 +431,10 @@ impl HostServer {
             barrier: BarrierStateMachine::default(),
             barrier_session_id: 0,
             barrier_prepare_started_at: None,
+            barrier_prepare_retransmits_left: 0,
+            barrier_prepare_next_retransmit: None,
+            barrier_commit_retransmits_left: 0,
+            barrier_commit_next_retransmit: None,
             scheduled_unpause_server_ms: None,
             chat_messages: Vec::new(),
             chat_replay_buffer: VecDeque::with_capacity(CHAT_REPLAY_BUFFER_CAPACITY),
@@ -380,7 +444,7 @@ impl HostServer {
             next_probe_id: 1,
             barrier_preroll_budget_ms: 0,
             resilience: ResilienceConfig::default(),
-            host_epoch: random_u32(),
+            host_epoch,
             next_client_id: 1,
             max_clients: DEFAULT_MAX_CLIENTS,
             departed: Vec::new(),
@@ -498,10 +562,10 @@ impl HostServer {
             .insert(addr, ClientSession::new(addr, client_id, rtt_ms));
     }
 
-    /// Updates the measured RTT for a connected client address.
+    /// Updates the measured RTT for a connected client address using EMA and sliding-window smoothing.
     pub fn update_client_rtt(&mut self, addr: SocketAddr, rtt_ms: u64) {
         if let Some(client) = self.clients.get_mut(&addr) {
-            client.rtt_ms = rtt_ms;
+            client.record_rtt_sample(rtt_ms);
             client.last_seen = Instant::now();
         }
     }
@@ -581,6 +645,7 @@ impl HostServer {
 
     /// Polls for incoming UDP datagrams, automatically handling NTP probes, barrier acks, and seeks.
     pub fn poll_and_process(&mut self) -> Result<Option<(WirePacket, SocketAddr)>, SyncError> {
+        self.tick_barrier();
         let res = self.transport.poll_packet()?;
         self.flush_auth_rejects();
         if let Some((ref packet, addr)) = res {
@@ -710,40 +775,41 @@ impl HostServer {
                     }
                 }
                 PacketPayload::PeerStatus(status) => {
-                    let relayed_status = if let Some(client) = self.clients.get_mut(&addr) {
-                        // Do NOT overwrite host-assigned client.client_id from peer-supplied status
-                        client.has_media = status.has_media;
-                        client.is_user_ready = status.is_ready;
-                        client.duration_ms = status.duration_ms;
-                        client.file_size_bytes = status.file_size_bytes;
-                        client.username = status.username.clone();
-                        client.filename = status.filename.clone();
-                        client.media_hash = status.media_hash;
-                        client.is_buffering = status.is_buffering;
-                        client.drift_ms = status.drift_ms;
-                        if status.observed_addr.is_some()
-                            || status.rtt_ms != 0
-                            || status.nat_tier != 0
-                        {
-                            client.nat_tier = status.nat_tier;
-                        }
-                        PeerStatusPayload {
-                            client_id: status.client_id,
-                            has_media: client.has_media,
-                            is_ready: client.is_user_ready,
-                            duration_ms: client.duration_ms,
-                            file_size_bytes: client.file_size_bytes,
-                            username: client.username.clone(),
-                            filename: client.filename.clone(),
-                            media_hash: client.media_hash,
-                            is_buffering: client.is_buffering,
-                            drift_ms: client.drift_ms,
-                            observed_addr: Some(addr),
-                            rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
-                            nat_tier: client.nat_tier,
-                        }
-                    } else {
-                        status.clone()
+                    let Some(client) = self.clients.get_mut(&addr) else {
+                        return Ok(res);
+                    };
+                    // Do NOT overwrite host-assigned client.client_id from peer-supplied status
+                    client.has_media = status.has_media;
+                    client.is_user_ready = status.is_ready;
+                    client.duration_ms = status.duration_ms;
+                    client.file_size_bytes = status.file_size_bytes;
+                    client.username = status.username.clone();
+                    client.filename = status.filename.clone();
+                    client.media_hash = status.media_hash;
+                    client.is_buffering = status.is_buffering;
+                    client.drift_ms = status.drift_ms;
+                    if status.observed_addr.is_some()
+                        || status.rtt_ms != 0
+                        || status.nat_tier != 0
+                    {
+                        client.nat_tier = status.nat_tier;
+                    }
+                    // Always relay the authoritative host-assigned `client.client_id`
+                    // (never untrusted peer-supplied `status.client_id`, preventing host impersonation).
+                    let relayed_status = PeerStatusPayload {
+                        client_id: client.client_id,
+                        has_media: client.has_media,
+                        is_ready: client.is_user_ready,
+                        duration_ms: client.duration_ms,
+                        file_size_bytes: client.file_size_bytes,
+                        username: client.username.clone(),
+                        filename: client.filename.clone(),
+                        media_hash: client.media_hash,
+                        is_buffering: client.is_buffering,
+                        drift_ms: client.drift_ms,
+                        observed_addr: Some(addr),
+                        rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
+                        nat_tier: client.nat_tier,
                     };
                     let relayed_pkt = WirePacket::from_peer_status(relayed_status);
                     // Relay PeerStatus packet to all other connected peers except sender
@@ -776,20 +842,44 @@ impl HostServer {
         Ok(res)
     }
 
+    /// Inserts a timestamp into a bounded map, first pruning expired entries and then evicting
+    /// only the single oldest entry if still at capacity (preventing flood-induced resets).
+    fn insert_bounded_timestamp(
+        map: &mut HashMap<SocketAddr, Instant>,
+        addr: SocketAddr,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) {
+        if !map.contains_key(&addr) && map.len() >= max_entries {
+            map.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
+            if map.len() >= max_entries {
+                if let Some(oldest) = map.iter().min_by_key(|(_, ts)| *ts).map(|(a, _)| *a) {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(addr, now);
+    }
+
     /// Sends plaintext `AuthFailed` rejections to peers whose `Hello` failed encryption checks.
     fn flush_auth_rejects(&mut self) {
+        let now = Instant::now();
         for addr in self.transport.take_pending_auth_rejects() {
             let recently = self
                 .reject_cooldown
                 .get(&addr)
-                .is_some_and(|t| t.elapsed() < REJECT_COOLDOWN);
+                .is_some_and(|t| now.saturating_duration_since(*t) < REJECT_COOLDOWN);
             if recently {
                 continue;
             }
-            if self.reject_cooldown.len() > 256 {
-                self.reject_cooldown.clear();
-            }
-            self.reject_cooldown.insert(addr, Instant::now());
+            Self::insert_bounded_timestamp(
+                &mut self.reject_cooldown,
+                addr,
+                now,
+                REJECT_COOLDOWN,
+                MAX_REJECT_COOLDOWN_ENTRIES,
+            );
             let reject = WirePacket::hello_ack(0, HelloStatus::AuthFailed, 0, self.host_epoch);
             let _ = self.transport.send_packet_plain(&reject, addr);
         }
@@ -838,10 +928,13 @@ impl HostServer {
                     .map(|(&existing_addr, _)| existing_addr)
                 {
                     let _ = self.remove_client(old_addr, ByeReason::Timeout);
-                    if self.tombstones.len() > 256 {
-                        self.tombstones.clear();
-                    }
-                    self.tombstones.insert(old_addr, now);
+                    Self::insert_bounded_timestamp(
+                        &mut self.tombstones,
+                        old_addr,
+                        now,
+                        BYE_TOMBSTONE,
+                        MAX_TOMBSTONE_ENTRIES,
+                    );
                 }
             }
             if self.clients.len() >= self.max_clients {
@@ -890,10 +983,13 @@ impl HostServer {
         self.newly_joined_peers.retain(|a| *a != addr);
         self.pending_probes.retain(|_, (a, _)| *a != addr);
         if reason == ByeReason::Leave {
-            if self.tombstones.len() > 256 {
-                self.tombstones.clear();
-            }
-            self.tombstones.insert(addr, Instant::now());
+            Self::insert_bounded_timestamp(
+                &mut self.tombstones,
+                addr,
+                Instant::now(),
+                BYE_TOMBSTONE,
+                MAX_TOMBSTONE_ENTRIES,
+            );
         }
         let notice = WirePacket::bye(ByeReason::Leave, client.client_id);
         let others: Vec<SocketAddr> = self.clients.keys().copied().collect();
@@ -1140,16 +1236,29 @@ impl HostServer {
     ///
     /// Schedules:
     /// `T_target_server = t_server_now + 1.5 * max_i(RTT_i) + t_preroll_budget + 100ms`
+    ///
+    /// Transmits `BarrierPrepare` immediately and arms spaced retransmissions (up to
+    /// [`BARRIER_TRANSMISSION_ATTEMPTS`] total attempts) driven by [`HostServer::tick_barrier`] /
+    /// [`HostServer::poll_and_process`] so UDP packet loss cannot stall the barrier.
     pub fn prepare_barrier_unpause(&mut self, preroll_budget_ms: u32) -> Result<u64, SyncError> {
         let max_rtt = self.max_rtt_ms();
         let now_ms = self.current_server_wall_ms();
         let target_unpause_server_ms =
             compute_target_unpause_server(now_ms, max_rtt, preroll_budget_ms as u64);
 
+        let now = Instant::now();
         self.barrier_session_id = self.barrier_session_id.wrapping_add(1);
         self.barrier_preroll_budget_ms = preroll_budget_ms;
-        self.barrier_prepare_started_at = Some(Instant::now());
+        self.barrier_prepare_started_at = Some(now);
         self.scheduled_unpause_server_ms = Some(target_unpause_server_ms);
+        self.barrier_prepare_retransmits_left = BARRIER_TRANSMISSION_ATTEMPTS.saturating_sub(1);
+        self.barrier_prepare_next_retransmit = if self.barrier_prepare_retransmits_left > 0 {
+            Some(now + BARRIER_RETRANSMIT_INTERVAL)
+        } else {
+            None
+        };
+        self.barrier_commit_retransmits_left = 0;
+        self.barrier_commit_next_retransmit = None;
 
         // Reset barrier preroll readiness on all clients
         for client in self.clients.values_mut() {
@@ -1172,6 +1281,78 @@ impl HostServer {
         }
 
         Ok(target_unpause_server_ms)
+    }
+
+    /// Drives scheduled spaced retransmissions of `BarrierPrepare` (to still-unready clients)
+    /// and `BarrierCommit` (to all clients before the target unpause deadline).
+    ///
+    /// Called automatically by [`HostServer::poll_and_process`].
+    pub fn tick_barrier(&mut self) {
+        let now = Instant::now();
+
+        if self.barrier_prepare_retransmits_left > 0
+            && self
+                .barrier_prepare_next_retransmit
+                .is_some_and(|next| now >= next)
+        {
+            if self.are_all_clients_ready() || self.scheduled_unpause_server_ms.is_none() {
+                self.barrier_prepare_retransmits_left = 0;
+                self.barrier_prepare_next_retransmit = None;
+            } else if let Some(target_ms) = self.scheduled_unpause_server_ms {
+                let packet = WirePacket::barrier_prepare(
+                    self.barrier_session_id,
+                    target_ms,
+                    self.barrier_preroll_budget_ms,
+                    false,
+                );
+                let unready_targets: Vec<SocketAddr> = self
+                    .clients
+                    .iter()
+                    .filter(|(_, c)| !c.barrier_preroll_ready)
+                    .map(|(a, _)| *a)
+                    .collect();
+                for addr in unready_targets {
+                    let _ = self.transport.send_packet(&packet, addr);
+                }
+                self.barrier_prepare_retransmits_left -= 1;
+                self.barrier_prepare_next_retransmit = if self.barrier_prepare_retransmits_left > 0
+                {
+                    Some(now + BARRIER_RETRANSMIT_INTERVAL)
+                } else {
+                    None
+                };
+            }
+        }
+
+        if self.barrier_commit_retransmits_left > 0
+            && self
+                .barrier_commit_next_retransmit
+                .is_some_and(|next| now >= next)
+        {
+            if let Some(target_ms) = self.scheduled_unpause_server_ms {
+                if self.current_server_wall_ms() < target_ms {
+                    let packet =
+                        WirePacket::barrier_prepare(self.barrier_session_id, target_ms, 0, true);
+                    let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+                    for addr in targets {
+                        let _ = self.transport.send_packet(&packet, addr);
+                    }
+                    self.barrier_commit_retransmits_left -= 1;
+                    self.barrier_commit_next_retransmit =
+                        if self.barrier_commit_retransmits_left > 0 {
+                            Some(now + BARRIER_RETRANSMIT_INTERVAL)
+                        } else {
+                            None
+                        };
+                } else {
+                    self.barrier_commit_retransmits_left = 0;
+                    self.barrier_commit_next_retransmit = None;
+                }
+            } else {
+                self.barrier_commit_retransmits_left = 0;
+                self.barrier_commit_next_retransmit = None;
+            }
+        }
     }
 
     /// Returns true if all registered clients have reported readiness for the current barrier session.
@@ -1302,7 +1483,8 @@ impl HostServer {
         Ok(sent_count)
     }
 
-    /// Commits the unpause barrier sequence, broadcasting commit confirmation to all peers.
+    /// Commits the unpause barrier sequence, broadcasting commit confirmation to all peers
+    /// and arming spaced retransmissions against UDP loss.
     pub fn commit_barrier_unpause(
         &mut self,
         target_unpause_server_ms: u64,
@@ -1322,8 +1504,17 @@ impl HostServer {
             }
         }
 
+        let now = Instant::now();
         self.is_paused = false;
         self.barrier_prepare_started_at = None;
+        self.barrier_prepare_retransmits_left = 0;
+        self.barrier_prepare_next_retransmit = None;
+        self.barrier_commit_retransmits_left = BARRIER_TRANSMISSION_ATTEMPTS.saturating_sub(1);
+        self.barrier_commit_next_retransmit = if self.barrier_commit_retransmits_left > 0 {
+            Some(now + BARRIER_RETRANSMIT_INTERVAL)
+        } else {
+            None
+        };
         self.scheduled_unpause_server_ms = Some(target_unpause_server_ms);
         self.barrier.commit(target_unpause_server_ms);
 
@@ -1333,6 +1524,10 @@ impl HostServer {
     /// Resets any active barrier prepare/commit state so dead or cancelled unpauses do not linger.
     pub fn reset_barrier(&mut self) {
         self.barrier_prepare_started_at = None;
+        self.barrier_prepare_retransmits_left = 0;
+        self.barrier_prepare_next_retransmit = None;
+        self.barrier_commit_retransmits_left = 0;
+        self.barrier_commit_next_retransmit = None;
         self.scheduled_unpause_server_ms = None;
         self.barrier = BarrierStateMachine::default();
         for client in self.clients.values_mut() {
@@ -1351,6 +1546,10 @@ impl HostServer {
         if let Some(target_ms) = self.scheduled_unpause_server_ms {
             if self.current_server_wall_ms() >= target_ms {
                 self.scheduled_unpause_server_ms = None;
+                self.barrier_prepare_retransmits_left = 0;
+                self.barrier_prepare_next_retransmit = None;
+                self.barrier_commit_retransmits_left = 0;
+                self.barrier_commit_next_retransmit = None;
                 self.is_paused = false;
                 return true;
             }
@@ -1397,6 +1596,10 @@ pub struct ClientNode {
     pll: PllSpeedController,
     barrier: BarrierStateMachine,
     barrier_session_id: Option<u32>,
+    last_completed_barrier_session_id: Option<u32>,
+    barrier_ready_retransmits_left: u8,
+    barrier_ready_next_retransmit: Option<Instant>,
+    barrier_ready_preroll_ms: u32,
     pending_probes: HashMap<u32, u64>,
     next_probe_id: u32,
     latest_room_state: Option<RoomState>,
@@ -1469,6 +1672,10 @@ impl ClientNode {
             pll: PllSpeedController::new(),
             barrier: BarrierStateMachine::default(),
             barrier_session_id: None,
+            last_completed_barrier_session_id: None,
+            barrier_ready_retransmits_left: 0,
+            barrier_ready_next_retransmit: None,
+            barrier_ready_preroll_ms: 0,
             pending_probes: HashMap::new(),
             next_probe_id: 1,
             latest_room_state: None,
@@ -1582,12 +1789,50 @@ impl ClientNode {
         self.link.leave();
     }
 
-    /// Advances connection timers (heartbeat, retransmit, silence, back-off).
+    /// Advances connection timers (heartbeat, retransmit, silence, back-off) and spaced
+    /// `BarrierReady` retransmissions.
     ///
     /// Called automatically at the end of every [`ClientNode::poll_and_process`].
     pub fn tick(&mut self) {
-        let actions = self.link.tick(Instant::now());
+        let now = Instant::now();
+        let actions = self.link.tick(now);
         self.run_link_actions(actions);
+        self.tick_barrier_ready(now);
+    }
+
+    fn tick_barrier_ready(&mut self, now: Instant) {
+        if self.barrier_ready_retransmits_left == 0 {
+            return;
+        }
+        if !matches!(self.barrier.phase(), BarrierPhase::Ready { .. })
+            || self.is_barrier_blocked_by_no_media()
+        {
+            self.barrier_ready_retransmits_left = 0;
+            self.barrier_ready_next_retransmit = None;
+            return;
+        }
+        if self
+            .barrier_ready_next_retransmit
+            .is_some_and(|next| now >= next)
+        {
+            if let Some(session_id) = self.barrier_session_id {
+                let ready_pkt = WirePacket::barrier_ready(
+                    session_id,
+                    self.client_id,
+                    self.barrier_ready_preroll_ms,
+                );
+                let _ = self.transport.send_packet(&ready_pkt, self.host_addr);
+                self.barrier_ready_retransmits_left -= 1;
+                self.barrier_ready_next_retransmit = if self.barrier_ready_retransmits_left > 0 {
+                    Some(now + BARRIER_RETRANSMIT_INTERVAL)
+                } else {
+                    None
+                };
+            } else {
+                self.barrier_ready_retransmits_left = 0;
+                self.barrier_ready_next_retransmit = None;
+            }
+        }
     }
 
     fn run_link_actions(&mut self, actions: Vec<LinkAction>) {
@@ -1629,6 +1874,10 @@ impl ClientNode {
         self.last_applied_seek_event_id = None;
         self.pll.reset();
         self.barrier = BarrierStateMachine::default();
+        self.barrier_session_id = None;
+        self.last_completed_barrier_session_id = None;
+        self.barrier_ready_retransmits_left = 0;
+        self.barrier_ready_next_retransmit = None;
         self.scheduled_unpause_local_ms = None;
         self.pending_probes.clear();
         self.peer_statuses.clear();
@@ -1745,6 +1994,9 @@ impl ClientNode {
         self.pll.reset();
         self.barrier = BarrierStateMachine::default();
         self.barrier_session_id = None;
+        self.last_completed_barrier_session_id = None;
+        self.barrier_ready_retransmits_left = 0;
+        self.barrier_ready_next_retransmit = None;
         self.scheduled_unpause_local_ms = None;
         self.pending_probes.clear();
         self.peer_statuses.clear();
@@ -1889,6 +2141,8 @@ impl ClientNode {
         if !has_media {
             self.scheduled_unpause_local_ms = None;
             self.barrier_session_id = None;
+            self.barrier_ready_retransmits_left = 0;
+            self.barrier_ready_next_retransmit = None;
             self.barrier = BarrierStateMachine::default();
         }
     }
@@ -1974,46 +2228,95 @@ impl ClientNode {
                         if self.is_barrier_blocked_by_no_media() {
                             // No-media client barrier guard: refuse to send BarrierReady and
                             // never arm or commit a scheduled unpause without loaded media.
+                        } else if self.last_completed_barrier_session_id == Some(prep.session_id) {
+                            // Idempotent duplicate handling: ignore late retransmissions of an
+                            // already-completed barrier session so playback cannot re-arm.
                         } else if (packet.flags & FLAG_BARRIER_COMMIT) != 0 {
                             // Phase 3: Server commit confirmation (must match active barrier session if armed)
                             let session_matches = self
                                 .barrier_session_id
                                 .is_none_or(|sid| sid == prep.session_id);
                             if session_matches {
-                                self.barrier_session_id = Some(prep.session_id);
-                                if self.scheduled_unpause_local_ms.is_none() {
-                                    let theta_hat_ms =
-                                        self.filter.get_filtered_offset().unwrap_or(0.0)
-                                            / 1_000_000.0;
-                                    let target_local_ms = ((prep.target_unpause_server_ms as f64)
-                                        - theta_hat_ms)
-                                        .max(0.0)
-                                        as u64;
-                                    self.scheduled_unpause_local_ms = Some(target_local_ms);
+                                // Idempotent duplicate BarrierCommit: preserve existing armed schedule.
+                                if self.barrier_session_id == Some(prep.session_id)
+                                    && matches!(self.barrier.phase(), BarrierPhase::Committed { .. })
+                                {
+                                    self.barrier_ready_retransmits_left = 0;
+                                    self.barrier_ready_next_retransmit = None;
+                                } else {
+                                    if self.scheduled_unpause_local_ms.is_none() {
+                                        // Cold-start clock guard: never unwrap a missing NTP offset to 0.0.
+                                        if let Some(theta_hat_ns) = self.filter.get_filtered_offset() {
+                                            let theta_hat_ms = theta_hat_ns / 1_000_000.0;
+                                            let target_local_ms = ((prep.target_unpause_server_ms
+                                                as f64)
+                                                - theta_hat_ms)
+                                                .max(0.0)
+                                                as u64;
+                                            self.scheduled_unpause_local_ms = Some(target_local_ms);
+                                        } else {
+                                            let _ = self.send_ntp_probe();
+                                        }
+                                    }
+                                    if self.scheduled_unpause_local_ms.is_some() {
+                                        self.barrier_session_id = Some(prep.session_id);
+                                        self.barrier_ready_retransmits_left = 0;
+                                        self.barrier_ready_next_retransmit = None;
+                                        self.barrier.commit(prep.target_unpause_server_ms);
+                                    }
                                 }
-                                self.barrier.commit(prep.target_unpause_server_ms);
                             }
                         } else {
                             // Phase 1: Server prepare broadcast
-                            // Translate target server timestamp to local wall time:
-                            // T_local = T_target_server - theta_hat
-                            let theta_hat_ms =
-                                self.filter.get_filtered_offset().unwrap_or(0.0) / 1_000_000.0;
-                            let target_local_ms =
-                                ((prep.target_unpause_server_ms as f64) - theta_hat_ms).max(0.0)
-                                    as u64;
+                            // Cold-start clock guard: require a valid filtered NTP offset before
+                            // translating target server time to local wall time (`T_local = T_target - theta_hat`).
+                            let Some(theta_hat_ns) = self.filter.get_filtered_offset() else {
+                                let _ = self.send_ntp_probe();
+                                self.tick();
+                                return Ok(res.map(|(p, _)| p));
+                            };
 
-                            self.barrier_session_id = Some(prep.session_id);
-                            self.scheduled_unpause_local_ms = Some(target_local_ms);
-                            self.barrier.client_ready(self.client_id as u64);
+                            if self.barrier_session_id == Some(prep.session_id) {
+                                // Idempotent duplicate BarrierPrepare for the active session:
+                                // if already Committed, ignore; if still Ready, preserve target
+                                // timestamp and re-acknowledge in case the host missed BarrierReady.
+                                if !matches!(self.barrier.phase(), BarrierPhase::Committed { .. }) {
+                                    let ready_pkt = WirePacket::barrier_ready(
+                                        prep.session_id,
+                                        self.client_id,
+                                        self.barrier_ready_preroll_ms,
+                                    );
+                                    let _ = self.transport.send_packet(&ready_pkt, self.host_addr);
+                                }
+                            } else {
+                                let theta_hat_ms = theta_hat_ns / 1_000_000.0;
+                                let target_local_ms =
+                                    ((prep.target_unpause_server_ms as f64) - theta_hat_ms)
+                                        .max(0.0) as u64;
+                                let preroll_ms = prep.preroll_budget_ms.min(200);
 
-                            // Send BarrierReady (Phase 2)
-                            let ready_pkt = WirePacket::barrier_ready(
-                                prep.session_id,
-                                self.client_id,
-                                prep.preroll_budget_ms.min(200),
-                            );
-                            let _ = self.transport.send_packet(&ready_pkt, self.host_addr);
+                                self.barrier_session_id = Some(prep.session_id);
+                                self.scheduled_unpause_local_ms = Some(target_local_ms);
+                                self.barrier_ready_preroll_ms = preroll_ms;
+                                self.barrier.client_ready(self.client_id as u64);
+
+                                // Send BarrierReady (Phase 2) immediately and schedule spaced retransmits.
+                                let ready_pkt = WirePacket::barrier_ready(
+                                    prep.session_id,
+                                    self.client_id,
+                                    preroll_ms,
+                                );
+                                let _ = self.transport.send_packet(&ready_pkt, self.host_addr);
+                                let now = Instant::now();
+                                self.barrier_ready_retransmits_left =
+                                    BARRIER_TRANSMISSION_ATTEMPTS.saturating_sub(1);
+                                self.barrier_ready_next_retransmit =
+                                    if self.barrier_ready_retransmits_left > 0 {
+                                        Some(now + BARRIER_RETRANSMIT_INTERVAL)
+                                    } else {
+                                        None
+                                    };
+                            }
                         }
                     }
                     PacketPayload::SeekCommand(seek) => {
@@ -2369,7 +2672,8 @@ impl ClientNode {
             });
         }
 
-        let theta_hat = self.filter.get_filtered_offset().unwrap_or(0.0);
+        // Cold-start clock guard: do not steer or hard-seek until an NTP offset is available.
+        let theta_hat = self.filter.get_filtered_offset()?;
         let now_nanos = self.current_local_nanos();
         let target_pts = room.compute_target_media_pts(now_nanos, theta_hat);
 
@@ -2398,7 +2702,9 @@ impl ClientNode {
         if let Some(target_ms) = self.scheduled_unpause_local_ms {
             if self.current_local_wall_ms() >= target_ms {
                 self.scheduled_unpause_local_ms = None;
-                self.barrier_session_id = None;
+                self.last_completed_barrier_session_id = self.barrier_session_id.take();
+                self.barrier_ready_retransmits_left = 0;
+                self.barrier_ready_next_retransmit = None;
                 self.barrier = BarrierStateMachine::default();
                 self.is_playing = true;
                 return true;
@@ -2913,5 +3219,329 @@ mod tests {
         assert_eq!(received[0].media_timestamp_ms, 8_000);
         assert_eq!(received[31].payload, b"msg-39");
         assert_eq!(received[31].media_timestamp_ms, 39_000);
+    }
+
+    #[test]
+    fn test_cold_start_clock_guard_gates_pll_and_barrier() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut client = ClientNode::bind("127.0.0.1:0", host_addr, 7).unwrap();
+        let client_addr = client.local_addr().unwrap();
+        host.register_client(client_addr, 7, 20);
+
+        // Broadcast playing room state BEFORE client has any NTP offset.
+        host.set_media_state(30_000, 1.0, false);
+        host.broadcast_room_state().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && client.latest_room_state().is_none() {
+            let _ = client.poll_and_process();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.latest_room_state().is_some());
+        assert!(client.filtered_offset_nanos().is_none());
+
+        // Cold-start guard: update_pll MUST return None when NTP offset is missing.
+        assert_eq!(client.update_pll(0.2), None);
+
+        // Cold-start guard: BarrierPrepare without NTP offset MUST NOT arm scheduled_unpause_local_ms.
+        let target_ms = host.prepare_barrier_unpause(100).unwrap();
+        let mut saw_prepare = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && !saw_prepare {
+            if let Ok(Some(pkt)) = client.poll_and_process() {
+                if pkt.packet_type == PacketType::BarrierPrepare {
+                    saw_prepare = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_prepare);
+        assert!(
+            client.scheduled_unpause_local_ms().is_none(),
+            "BarrierPrepare must not arm unpause with a 0.0 fallback offset"
+        );
+
+        // Even a direct BarrierCommit without NTP offset must not arm scheduled_unpause_local_ms.
+        host.commit_barrier_unpause(target_ms).unwrap();
+        let mut saw_commit = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && !saw_commit {
+            if let Ok(Some(pkt)) = client.poll_and_process() {
+                if pkt.packet_type == PacketType::BarrierPrepare
+                    && (pkt.flags & FLAG_BARRIER_COMMIT) != 0
+                {
+                    saw_commit = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_commit);
+        assert!(
+            client.scheduled_unpause_local_ms().is_none(),
+            "BarrierCommit must not arm unpause without an NTP offset"
+        );
+
+        // Once an NTP probe succeeds, both update_pll and barrier work normally.
+        client.send_ntp_probe().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && client.filtered_offset_nanos().is_none() {
+            let _ = host.poll_and_process();
+            let _ = client.poll_and_process();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.filtered_offset_nanos().is_some());
+        assert!(client.update_pll(0.2).is_some());
+    }
+
+    #[test]
+    fn test_barrier_resilient_to_udp_loss_and_idempotent_duplicates() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut client = ClientNode::bind("127.0.0.1:0", host_addr, 11).unwrap();
+        let client_addr = client.local_addr().unwrap();
+        host.register_client(client_addr, 11, 40);
+
+        // Establish NTP offset first.
+        client.send_ntp_probe().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && client.filtered_offset_nanos().is_none() {
+            let _ = host.poll_and_process();
+            let _ = client.poll_and_process();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(client.filtered_offset_nanos().is_some());
+        // Keep RTT budget comfortable so retransmissions finish well ahead of T_target.
+        host.register_client(client_addr, 11, 200);
+
+        // Deterministically drop the FIRST BarrierPrepare, FIRST BarrierReady, and FIRST BarrierCommit.
+        let prep_drops = Arc::new(AtomicU64::new(0));
+        let commit_drops = Arc::new(AtomicU64::new(0));
+        let ready_drops = Arc::new(AtomicU64::new(0));
+
+        {
+            let pd = Arc::clone(&prep_drops);
+            let cd = Arc::clone(&commit_drops);
+            client.set_datagram_interceptor(Some(Box::new(move |data, _| {
+                if data.len() >= 6 && data[0..4] == crate::wire::WIRE_MAGIC {
+                    let pkt_type = data[4];
+                    let flags = data[5];
+                    if pkt_type == PacketType::BarrierPrepare as u8 {
+                        if (flags & FLAG_BARRIER_COMMIT) == 0 {
+                            if pd.fetch_add(1, Ordering::SeqCst) == 0 {
+                                return true; // Drop 1st BarrierPrepare
+                            }
+                        } else if cd.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return true; // Drop 1st BarrierCommit
+                        }
+                    }
+                }
+                false
+            })));
+        }
+        {
+            let rd = Arc::clone(&ready_drops);
+            host.set_datagram_interceptor(Some(Box::new(move |data, _| {
+                if data.len() >= 5
+                    && data[0..4] == crate::wire::WIRE_MAGIC
+                    && data[4] == PacketType::BarrierReady as u8
+                    && rd.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return true; // Drop 1st BarrierReady
+                }
+                false
+            })));
+        }
+
+        let target_ms = host.prepare_barrier_unpause(150).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !host.are_all_clients_ready() {
+            let _ = host.poll_and_process();
+            let _ = client.poll_and_process();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            host.are_all_clients_ready(),
+            "spaced retransmissions must recover dropped BarrierPrepare and BarrierReady"
+        );
+        assert!(prep_drops.load(Ordering::SeqCst) >= 2);
+        assert!(ready_drops.load(Ordering::SeqCst) >= 2);
+
+        let armed_before_commit = client
+            .scheduled_unpause_local_ms()
+            .expect("client armed after BarrierPrepare");
+
+        host.commit_barrier_unpause(target_ms).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && !matches!(client.barrier.phase(), BarrierPhase::Committed { .. })
+        {
+            let _ = host.poll_and_process();
+            let _ = client.poll_and_process();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(client.barrier.phase(), BarrierPhase::Committed { .. }),
+            "spaced retransmission must recover dropped BarrierCommit"
+        );
+        assert!(commit_drops.load(Ordering::SeqCst) >= 2);
+        assert_eq!(client.scheduled_unpause_local_ms(), Some(armed_before_commit));
+
+        // Wait for scheduled unpause to fire, then inject a late duplicate BarrierCommit
+        // for the same session_id and verify it does NOT re-arm the barrier.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut fired = false;
+        while Instant::now() < deadline && !fired {
+            let _ = host.poll_and_process();
+            let _ = client.poll_and_process();
+            if client.check_scheduled_unpause() {
+                fired = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(fired, "scheduled unpause must fire");
+        assert!(client.scheduled_unpause_local_ms().is_none());
+
+        // Inject duplicate commit packet for the already-completed session
+        let dup_commit = WirePacket::barrier_prepare(host.barrier_session_id, target_ms, 0, true);
+        host.send_to_peer(client_addr, &dup_commit).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            if let Ok(Some(pkt)) = client.poll_and_process() {
+                if pkt.packet_type == PacketType::BarrierPrepare {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            client.scheduled_unpause_local_ms().is_none(),
+            "late duplicate BarrierCommit for completed session must be ignored"
+        );
+    }
+
+    #[test]
+    fn test_host_rtt_smoothing_under_jitter_and_outlier() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        host.register_client(addr, 1, 0);
+
+        // Feed jittery WAN samples: [200, 260, 210, 270, 200, 255]
+        for rtt in [200, 260, 210, 270, 200, 255] {
+            host.update_client_rtt(addr, rtt);
+        }
+        // Must preserve high-jitter envelope (~260ms), not collapse on a single low sample.
+        let smoothed_jitter = host.max_rtt_ms();
+        assert!(
+            (250..=270).contains(&smoothed_jitter),
+            "smoothed RTT under 200-270ms jitter should be near upper envelope, got {smoothed_jitter}"
+        );
+
+        // A single low sample must not collapse max_rtt_ms() to 50ms.
+        host.update_client_rtt(addr, 50);
+        assert!(
+            host.max_rtt_ms() >= 200,
+            "single low RTT sample must not collapse max_rtt_ms(), got {}",
+            host.max_rtt_ms()
+        );
+
+        // A single isolated 1500ms outlier spike must be trimmed by windowed smoothing.
+        host.update_client_rtt(addr, 1500);
+        assert!(
+            host.max_rtt_ms() < 600,
+            "single isolated 1500ms spike must not dominate max_rtt_ms(), got {}",
+            host.max_rtt_ms()
+        );
+    }
+
+    #[test]
+    fn test_peer_status_relay_prevents_host_impersonation() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+
+        let mut victim = ClientNode::bind("127.0.0.1:0", host_addr, 2).unwrap();
+        let victim_addr = victim.local_addr().unwrap();
+        let rogue_sock = UdpSyncTransport::bind("127.0.0.1:0").unwrap();
+        let rogue_addr = rogue_sock.local_addr().unwrap();
+
+        host.register_client(victim_addr, 2, 10);
+        host.register_client(rogue_addr, 9, 10);
+
+        // Rogue client crafts a PeerStatus spoofing client_id = 0 (the host ID!).
+        let spoofed = PeerStatusPayload::new(
+            0,
+            true,
+            true,
+            999_999,
+            123_456,
+            "FakeHost",
+            "hijack.mkv",
+        );
+        rogue_sock
+            .send_packet(&WirePacket::from_peer_status(spoofed), host_addr)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && victim.peer_statuses().is_empty() {
+            let _ = host.poll_and_process();
+            let _ = victim.poll_and_process();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Victim must NOT see client_id 0 or hijacked host_media_info().
+        assert!(
+            victim.get_peer_status(0).is_none(),
+            "rogue peer must never be relayed with spoofed host client_id = 0"
+        );
+        assert!(victim.host_media_info().is_none());
+
+        // Victim MUST see the relayed status under the host-assigned client_id (9).
+        let relayed = victim
+            .get_peer_status(9)
+            .expect("status must be relayed under authoritative host-assigned client_id 9");
+        assert_eq!(relayed.client_id, 9);
+        assert_eq!(relayed.username, "FakeHost");
+    }
+
+    #[test]
+    fn test_reject_cooldown_bounded_oldest_eviction_under_spoofed_flood() {
+        let mut map: HashMap<SocketAddr, Instant> = HashMap::new();
+        let base = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        // Insert MAX_REJECT_COOLDOWN_ENTRIES + 50 unique spoofed addresses in ascending timestamp order.
+        let total = MAX_REJECT_COOLDOWN_ENTRIES + 50;
+        for i in 0..total {
+            let addr = SocketAddr::from(([198, 51, (i / 256) as u8, (i % 256) as u8], 10_000));
+            let ts = base + Duration::from_micros(i as u64);
+            HostServer::insert_bounded_timestamp(
+                &mut map,
+                addr,
+                ts,
+                ttl,
+                MAX_REJECT_COOLDOWN_ENTRIES,
+            );
+            assert!(
+                map.len() <= MAX_REJECT_COOLDOWN_ENTRIES,
+                "cooldown table must stay strictly bounded at {MAX_REJECT_COOLDOWN_ENTRIES}"
+            );
+        }
+
+        assert_eq!(map.len(), MAX_REJECT_COOLDOWN_ENTRIES);
+        // The oldest 50 entries were evicted; the newest 256 entries remain rate-limited!
+        let oldest = SocketAddr::from(([198, 51, 0, 0], 10_000));
+        let newest = SocketAddr::from((
+            [198, 51, ((total - 1) / 256) as u8, ((total - 1) % 256) as u8],
+            10_000,
+        ));
+        let recent_mid = SocketAddr::from((
+            [198, 51, ((total - 100) / 256) as u8, ((total - 100) % 256) as u8],
+            10_000,
+        ));
+        assert!(!map.contains_key(&oldest), "oldest entry must be evicted");
+        assert!(
+            map.contains_key(&newest) && map.contains_key(&recent_mid),
+            "flood must never clear active rate-limit entries"
+        );
     }
 }

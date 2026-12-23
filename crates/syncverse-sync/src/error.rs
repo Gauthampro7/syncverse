@@ -54,7 +54,13 @@ pub enum CryptoErrorKind {
     /// Replayed or out-of-window packet nonce counter rejected by anti-replay filter.
     #[error("replayed or out-of-window packet counter rejected")]
     ReplayDetected,
+    /// Operating system cryptographically secure random number generator failed.
+    #[error("system CSPRNG failed to produce random bytes")]
+    CsprngFailed,
 }
+
+/// Alias for [`CryptoErrorKind`] used by cryptographic helper APIs.
+pub type CryptoError = CryptoErrorKind;
 
 /// Error variants encountered during network clock synchronization.
 #[derive(Error, Debug, Clone, PartialEq)]

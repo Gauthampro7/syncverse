@@ -624,3 +624,42 @@ fn stun_and_punch_work_on_the_room_socket() {
     assert_eq!(gp.join().unwrap(), PunchOutcome::Established(host_addr));
     assert!(host.clients().is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dual_stack_ipv6_unspecified_socket_falls_back_to_ipv4_mapped_stun() {
+    let sock = match UdpSocket::bind("[::]:0") {
+        Ok(s) => s,
+        Err(_) => return, // Skip cleanly if IPv6 is disabled in the kernel
+    };
+    let a: SocketAddr = "198.51.100.42:40100".parse().unwrap();
+    let s1 = FakeStun::start(0, Some(a));
+    let s2 = FakeStun::start(0, Some(a));
+
+    // Confirm Linux dual-stack accepts IPv4-mapped IPv6 sends; skip if host has bindv6only=1.
+    let probe_mapped: SocketAddr = format!("[::ffff:{}]:{}", s1.addr.ip(), s1.addr.port())
+        .parse()
+        .unwrap();
+    if sock.send_to(b"probe", probe_mapped).is_err() {
+        return;
+    }
+
+    let mux = NatMux::from_socket(&sock).unwrap();
+    let _reader = mux.spawn_reader().unwrap();
+
+    // Direct `detect` with IPv4 server SocketAddrs from `[::]:port` socket maps to `[::ffff:...]`.
+    let report = mux.detect(&[s1.addr, s2.addr], &fast_stun());
+    assert_eq!(report.mapping, NatMapping::EndpointIndependent);
+    assert_eq!(report.public_addr, Some(a));
+    assert_eq!(report.second_addr, Some(a));
+    assert!(report.error.is_none());
+
+    // `detect_named` with numeric IPv4 server strings from `[::]:port` socket also succeeds.
+    let s1_str = s1.addr.to_string();
+    let s2_str = s2.addr.to_string();
+    let named_report = mux.detect_named(&[s1_str.as_str(), s2_str.as_str()], &fast_stun());
+    assert_eq!(named_report.mapping, NatMapping::EndpointIndependent);
+    assert_eq!(named_report.public_addr, Some(a));
+    assert_eq!(named_report.second_addr, Some(a));
+    assert!(named_report.error.is_none());
+}

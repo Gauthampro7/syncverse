@@ -38,6 +38,8 @@ struct IgdState {
     fail_add: Option<u32>,
     /// Reject non-zero leases with 725.
     only_permanent: bool,
+    /// Optional override for GetExternalIPAddress (defaults to `203.0.113.5`).
+    external_ip: Option<String>,
 }
 
 struct FakeIgd {
@@ -167,12 +169,16 @@ fn handle_http(stream: &mut TcpStream, state: &Mutex<IgdState>) {
                     None => soap_fault(714),
                 }
             }
-            "GetExternalIPAddress" => (
-                200,
-                "<u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.5\
-                 </NewExternalIPAddress></u:GetExternalIPAddressResponse>"
-                    .to_string(),
-            ),
+            "GetExternalIPAddress" => {
+                let ip = st.external_ip.as_deref().unwrap_or("203.0.113.5");
+                (
+                    200,
+                    format!(
+                        "<u:GetExternalIPAddressResponse><NewExternalIPAddress>{ip}\
+                         </NewExternalIPAddress></u:GetExternalIPAddressResponse>"
+                    ),
+                )
+            }
             _ => soap_fault(401),
         }
     } else {
@@ -415,6 +421,46 @@ fn no_router_means_discovery_timeout() {
     };
     let err = UpnpMappingGuard::try_map_port(7007, &cfg).err().unwrap();
     assert_eq!(err, PortMapError::Upnp(UpnpError::DiscoveryTimeout));
+}
+
+#[test]
+fn igd_rejects_cgnat_and_rfc1918_external_ip_with_explicit_warning() {
+    let igd = FakeIgd::start();
+
+    for (wan_ip, expected_substr) in [
+        ("100.64.12.34", "RFC 6598 CGNAT"),
+        ("10.0.0.2", "RFC 1918"),
+        ("172.16.4.5", "RFC 1918"),
+        ("192.168.100.1", "RFC 1918"),
+    ] {
+        igd.state.lock().unwrap().external_ip = Some(wan_ip.to_string());
+        let err = UpnpMappingGuard::try_map_port(7008, &igd.cfg())
+            .err()
+            .expect("non-routable WAN IP must not succeed");
+        assert!(
+            matches!(err, PortMapError::Upnp(UpnpError::NonRoutableExternalIp { .. })),
+            "expected NonRoutableExternalIp for {wan_ip}, got {err:?}"
+        );
+        // Temporary mapping created before GetExternalIPAddress must be cleaned up.
+        assert!(
+            igd.mapping(7008).is_none(),
+            "mapping must be rolled back when CGNAT/double-NAT is detected"
+        );
+
+        let (status, guard) = UpnpMappingGuard::map_port_with(7008, &igd.cfg());
+        assert!(guard.is_none());
+        match status {
+            UpnpStatus::Disabled { reason } => {
+                assert!(reason.contains("CGNAT"), "reason missing CGNAT: {reason}");
+                assert!(reason.contains(wan_ip), "reason missing IP {wan_ip}: {reason}");
+                assert!(
+                    reason.contains(expected_substr),
+                    "reason missing {expected_substr}: {reason}"
+                );
+            }
+            other => panic!("expected Disabled CGNAT warning, got {other:?}"),
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------

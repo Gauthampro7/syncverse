@@ -266,22 +266,29 @@ fn test_host_and_multi_client_peer_status_exchange() {
     let c1_status = statuses.iter().find(|s| s.username == "Alice").unwrap();
     // Host must NOT let PeerStatus overwrite its assigned client_id
     assert_ne!(c1_status.client_id, 101);
+    let c1_assigned_id = c1_status.client_id;
     assert!(c1_status.has_media);
     assert!(!c1_status.is_ready);
     assert_eq!(c1_status.filename, "dune_part_two.mkv");
     assert_eq!(c1_status.username, "Alice");
 
-    // Client 2 polls and receives relayed status of Client 1
+    // Client 2 polls and receives relayed status of Client 1 with the authoritative host-assigned ID
     for _ in 0..50 {
         let _ = client2.poll_and_process();
-        if client2.get_peer_status(101).is_some() {
+        if client2.get_peer_status(c1_assigned_id).is_some() {
             break;
         }
         thread::sleep(Duration::from_millis(2));
     }
 
-    let relayed_c1 = client2.get_peer_status(101).expect("client 2 should receive client 1 status");
-    assert_eq!(relayed_c1.client_id, 101);
+    assert!(
+        client2.get_peer_status(101).is_none(),
+        "Host must relay authoritative client_id, never untrusted peer-supplied client_id"
+    );
+    let relayed_c1 = client2
+        .get_peer_status(c1_assigned_id)
+        .expect("client 2 should receive client 1 status");
+    assert_eq!(relayed_c1.client_id, c1_assigned_id);
     assert_eq!(relayed_c1.username, "Alice");
     assert_eq!(relayed_c1.filename, "dune_part_two.mkv");
     assert_eq!(relayed_c1.duration_ms, 7_200_000);
@@ -302,7 +309,11 @@ fn test_host_and_multi_client_peer_status_exchange() {
 
     for _ in 0..50 {
         let _ = host.poll_and_process();
-        if host.peer_statuses().iter().any(|s| s.client_id == 101 && s.is_ready) {
+        if host
+            .peer_statuses()
+            .iter()
+            .any(|s| s.client_id == c1_assigned_id && s.is_ready)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(2));

@@ -670,14 +670,17 @@ impl PacketPayload {
                 buf
             }
             Self::Hello(p) => {
-                let name = p.username.as_bytes();
-                let name_len = name.len().min(256);
+                let mut name_len = p.username.len().min(256);
+                while name_len > 0 && !p.username.is_char_boundary(name_len) {
+                    name_len -= 1;
+                }
+                let name = &p.username.as_bytes()[..name_len];
                 let mut buf = Vec::with_capacity(11 + name_len);
                 buf.push(p.version);
                 buf.extend_from_slice(&p.nonce.to_le_bytes());
                 buf.extend_from_slice(&p.requested_client_id.to_le_bytes());
                 buf.extend_from_slice(&(name_len as u16).to_le_bytes());
-                buf.extend_from_slice(&name[..name_len]);
+                buf.extend_from_slice(name);
                 buf
             }
             Self::HelloAck(p) => {
@@ -1949,5 +1952,38 @@ mod tests {
             WirePacket::from_bytes(&bad_action),
             Err(SyncError::MalformedPayload(_))
         ));
+    }
+
+    #[test]
+    fn test_hello_username_utf8_char_boundary_truncation() {
+        // 3-byte CJK character ('あ' = 3 bytes): 90 chars = 270 bytes (byte 256 splits char 86).
+        let cjk_long = "あ".repeat(90);
+        let pkt_cjk = WirePacket::hello(42, 7, cjk_long);
+        let bytes_cjk = pkt_cjk.try_to_bytes().unwrap();
+        let decoded_cjk = WirePacket::from_bytes(&bytes_cjk)
+            .expect("UTF-8 char-boundary truncation must never produce InvalidUtf8");
+        match decoded_cjk.payload {
+            PacketPayload::Hello(h) => {
+                assert!(h.username.len() <= 256);
+                assert_eq!(h.username.len(), 255); // 85 * 3 = 255 bytes
+                assert_eq!(h.username, "あ".repeat(85));
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
+
+        // 4-byte emoji ('🎬' = 4 bytes) with 1-byte ASCII prefix so byte 256 splits the 64th emoji.
+        let emoji_long = format!("x{}", "🎬".repeat(70));
+        let pkt_emoji = WirePacket::hello(99, 8, emoji_long);
+        let bytes_emoji = pkt_emoji.try_to_bytes().unwrap();
+        let decoded_emoji = WirePacket::from_bytes(&bytes_emoji)
+            .expect("4-byte UTF-8 boundary truncation must decode cleanly");
+        match decoded_emoji.payload {
+            PacketPayload::Hello(h) => {
+                assert!(h.username.len() <= 256);
+                assert_eq!(h.username.len(), 1 + 63 * 4); // 253 bytes
+                assert!(h.username.starts_with('x'));
+            }
+            other => panic!("expected Hello, got {other:?}"),
+        }
     }
 }
