@@ -3,6 +3,7 @@
 use syncverse_common::subtitles::SubtitleCue;
 use syncverse_common::time::MediaTime;
 
+use crate::subtitles::style::parse_vtt_styled_text;
 use crate::subtitles::SubtitleParseError;
 
 /// Strips WebVTT styling, voice (`<v Speaker>`), and inline timestamp (`<00:01.000>`) tags,
@@ -238,12 +239,8 @@ fn process_vtt_block(lines: &[&str]) -> Option<SubtitleCue> {
     }
 
     let raw_text = text_lines.join("\n");
-    let cleaned_text = clean_vtt_text(&raw_text);
-    if cleaned_text.is_empty() {
-        return None;
-    }
-
-    Some(SubtitleCue::new(start, end, cleaned_text))
+    let styled = parse_vtt_styled_text(&raw_text);
+    styled.into_cue(start, end)
 }
 
 #[cfg(test)]
@@ -273,6 +270,9 @@ cue-2
         assert_eq!(cues[1].start, MediaTime::from_millis(65200));
         assert_eq!(cues[1].end, MediaTime::from_millis(68800));
         assert_eq!(cues[1].text, "Second cue with styling");
+        assert_eq!(cues[1].style_spans.len(), 1);
+        assert_eq!(cues[1].style_spans[0].color_rgba, Some([255, 255, 0, 255]));
+        assert_eq!(cues[1].alignment, Some(2));
     }
 
     #[test]

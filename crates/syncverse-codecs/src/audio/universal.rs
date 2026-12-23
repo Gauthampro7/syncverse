@@ -35,6 +35,13 @@ pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Target audio channel count (Stereo = 2).
 pub const TARGET_AUDIO_CHANNELS: u16 = 2;
 
+/// Default ITU-R BS.775 center-channel downmix coefficient (`-3 dB` = `1 / sqrt(2)`) used when
+/// downmixing 5.1/7.1 surround streams to stereo.
+pub const DEFAULT_CENTER_MIX_LEVEL: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// Maximum supported center-channel dialogue boost multiplier (`+6 dB` = `2.0`).
+pub const MAX_CENTER_MIX_LEVEL: f64 = 2.0;
+
 /// Strongly typed operational errors for universal audio decoding.
 #[derive(Debug, thiserror::Error)]
 pub enum UniversalAudioError {
@@ -102,6 +109,14 @@ pub struct UniversalAudioDecoder {
     last_in_layout: Option<ChannelLayout>,
     last_in_channels: Option<u16>,
     last_in_rate: Option<u32>,
+    /// Center-channel downmix coefficient (`center_mix_level` in `libswresample`), defaulting to
+    /// ITU-R BS.775 (`1 / sqrt(2)`). Values above `0.707` boost dialogue clarity on 5.1/7.1 tracks
+    /// while `rematrix_maxval = 1.0` guards against clipping.
+    center_mix_level: f64,
+    /// Remaining leading samples (in source stream sample units) to trim for gapless playback.
+    pending_skip_samples: u64,
+    /// Trailing samples (in source stream sample units) to discard from the next decoded frame(s).
+    pending_discard_padding: u64,
 }
 
 impl UniversalAudioDecoder {
@@ -132,6 +147,9 @@ impl UniversalAudioDecoder {
             last_in_layout: None,
             last_in_channels: None,
             last_in_rate: None,
+            center_mix_level: DEFAULT_CENTER_MIX_LEVEL,
+            pending_skip_samples: 0,
+            pending_discard_padding: 0,
         })
     }
 
@@ -158,14 +176,34 @@ impl UniversalAudioDecoder {
             }
             if let Some(extra) = extradata {
                 if !extra.is_empty() {
-                    let padded_len = extra.len() + ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+                    let extra_size = std::os::raw::c_int::try_from(extra.len()).map_err(|_| {
+                        UniversalAudioError::InvalidConfig(format!(
+                            "audio extradata size {} exceeds c_int::MAX",
+                            extra.len()
+                        ))
+                    })?;
+                    let padded_len = extra
+                        .len()
+                        .checked_add(ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize)
+                        .ok_or_else(|| {
+                            UniversalAudioError::InvalidConfig(
+                                "audio extradata allocation size overflow".into(),
+                            )
+                        })?;
                     let buf = ffmpeg_next::ffi::av_malloc(padded_len) as *mut u8;
-                    if !buf.is_null() {
-                        std::ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
-                        std::ptr::write_bytes(buf.add(extra.len()), 0, ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize);
-                        (*raw).extradata = buf;
-                        (*raw).extradata_size = extra.len() as std::os::raw::c_int;
+                    if buf.is_null() {
+                        return Err(UniversalAudioError::InvalidConfig(format!(
+                            "av_malloc failed for {padded_len} bytes of audio extradata"
+                        )));
                     }
+                    std::ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
+                    std::ptr::write_bytes(
+                        buf.add(extra.len()),
+                        0,
+                        ffmpeg_next::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+                    );
+                    (*raw).extradata = buf;
+                    (*raw).extradata_size = extra_size;
                 }
             }
         }
@@ -186,6 +224,9 @@ impl UniversalAudioDecoder {
             last_in_layout: None,
             last_in_channels: None,
             last_in_rate: None,
+            center_mix_level: DEFAULT_CENTER_MIX_LEVEL,
+            pending_skip_samples: 0,
+            pending_discard_padding: 0,
         })
     }
 
@@ -234,6 +275,30 @@ impl UniversalAudioDecoder {
     /// Sets or updates the stream timescale (numerator, denominator).
     pub fn set_time_base(&mut self, num: i32, den: i32) {
         self.time_base = Some(Rational(num, den));
+    }
+
+    /// Returns the active center-channel downmix coefficient (`center_mix_level`) used when
+    /// downmixing 5.1/7.1 surround streams to stereo.
+    #[inline]
+    pub fn center_mix_level(&self) -> f64 {
+        self.center_mix_level
+    }
+
+    /// Configures the center-channel downmix coefficient (`center_mix_level`) for 5.1/7.1 -> 2.0
+    /// surround downmixing (clamped to `[0.0, MAX_CENTER_MIX_LEVEL]`, default `FRAC_1_SQRT_2`).
+    ///
+    /// Invalidates the cached `libswresample` context so the updated downmix matrix (with
+    /// `rematrix_maxval = 1.0` clipping protection) takes effect immediately on the next frame.
+    pub fn set_center_mix_level(&mut self, level: f64) {
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, MAX_CENTER_MIX_LEVEL)
+        } else {
+            DEFAULT_CENTER_MIX_LEVEL
+        };
+        if (self.center_mix_level - clamped).abs() > f64::EPSILON {
+            self.center_mix_level = clamped;
+            self.resampler = None;
+        }
     }
 
     /// Maximum tolerated drift (in microseconds) before re-anchoring the continuous sample clock.
@@ -327,6 +392,29 @@ impl UniversalAudioDecoder {
         self.decode_packet_us(packet_data, pts_us)
     }
 
+    /// Decodes raw compressed audio packet bytes with optional microsecond PTS and Opus/AAC
+    /// gapless trim metadata (`skip_samples` leading samples to skip, `discard_padding` trailing
+    /// samples to discard from `AV_PKT_DATA_SKIP_SAMPLES`).
+    pub fn decode_packet_with_gapless(
+        &mut self,
+        data: &[u8],
+        pts_us: Option<i64>,
+        skip_samples: u32,
+        discard_padding: u32,
+    ) -> Result<Vec<AudioFramePCM>, UniversalAudioError> {
+        if skip_samples > 0 {
+            self.pending_skip_samples = self
+                .pending_skip_samples
+                .saturating_add(u64::from(skip_samples));
+        }
+        if discard_padding > 0 {
+            self.pending_discard_padding = self
+                .pending_discard_padding
+                .saturating_add(u64::from(discard_padding));
+        }
+        self.decode_packet_optional_pts_us(data, pts_us)
+    }
+
     /// Resets internal decoder buffers and resampler state (for random-access seek).
     pub fn flush_buffers(&mut self) {
         self.decoder.flush();
@@ -338,6 +426,8 @@ impl UniversalAudioDecoder {
         self.anchored = false;
         self.base_pts_us = 0;
         self.samples_since_anchor = 0;
+        self.pending_skip_samples = 0;
+        self.pending_discard_padding = 0;
     }
 
     /// Flushes residual buffered frames from the decoder and the resampler delay line,
@@ -497,14 +587,43 @@ impl UniversalAudioDecoder {
 
         if needs_new_resampler {
             self.resampler = None;
-            self.resampler = Some(ResamplerContext::get(
+            let mut swr = ResamplerContext::get(
                 in_format,
                 in_layout,
                 in_rate,
                 dst_format,
                 dst_layout,
                 dst_rate,
-            )?);
+            )?;
+            // Configure ITU-R BS.775 / dialogue-boosted downmix matrix with clipping guard
+            // (`rematrix_maxval = 1.0`, `center_mix_level = self.center_mix_level`) and re-init
+            // SwrContext so 5.1/7.1 -> 2.0 downmixes preserve dialogue clarity without clipping.
+            // SAFETY: `swr.as_mut_ptr()` is a valid initialized `SwrContext` owned by `swr`;
+            // option names are static NUL-terminated C strings and `swr_init` re-initializes the
+            // matrix in place.
+            unsafe {
+                let raw_swr = swr.as_mut_ptr();
+                if !raw_swr.is_null() {
+                    let obj = raw_swr as *mut std::os::raw::c_void;
+                    let _ = ffmpeg_next::ffi::av_opt_set_double(
+                        obj,
+                        c"rematrix_maxval".as_ptr(),
+                        1.0,
+                        0,
+                    );
+                    let _ = ffmpeg_next::ffi::av_opt_set_double(
+                        obj,
+                        c"center_mix_level".as_ptr(),
+                        self.center_mix_level,
+                        0,
+                    );
+                    let init_ret = ffmpeg_next::ffi::swr_init(raw_swr);
+                    if init_ret < 0 {
+                        return Err(UniversalAudioError::Ffmpeg(FfmpegError::from(init_ret)));
+                    }
+                }
+            }
+            self.resampler = Some(swr);
             self.last_in_format = Some(in_format);
             self.last_in_layout = Some(in_layout);
             self.last_in_channels = Some(in_channels);
@@ -523,14 +642,72 @@ impl UniversalAudioDecoder {
         let plane = out_frame.plane::<f32>(0);
         let expected_floats = out_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
         let active_plane = &plane[..expected_floats.min(plane.len())];
-        let samples: Vec<f32> = active_plane
+        let mut samples: Vec<f32> = active_plane
             .iter()
             .map(|&s| limit_decoded_sample(s))
             .collect();
 
+        let mut remaining_frames = samples.len() / (TARGET_AUDIO_CHANNELS as usize);
+        let mut trimmed_leading_frames: u64 = 0;
+
+        // Apply Opus/AAC gapless leading sample trim (`skip_samples` scaled from `in_rate` to 48 kHz).
+        if self.pending_skip_samples > 0 && remaining_frames > 0 {
+            let skip_out_total = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                self.pending_skip_samples
+            } else {
+                ((self.pending_skip_samples as u128 * TARGET_AUDIO_SAMPLE_RATE as u128
+                    + (in_rate as u128 / 2))
+                    / in_rate.max(1) as u128) as u64
+            };
+            let to_skip = (skip_out_total as usize).min(remaining_frames);
+            if to_skip > 0 {
+                samples.drain(..to_skip * (TARGET_AUDIO_CHANNELS as usize));
+                remaining_frames -= to_skip;
+                trimmed_leading_frames = to_skip as u64;
+                let consumed_in = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                    to_skip as u64
+                } else {
+                    ((to_skip as u128 * in_rate as u128 + (TARGET_AUDIO_SAMPLE_RATE as u128 / 2))
+                        / TARGET_AUDIO_SAMPLE_RATE as u128) as u64
+                };
+                self.pending_skip_samples = self.pending_skip_samples.saturating_sub(consumed_in);
+            }
+        }
+
+        // Apply Opus/AAC gapless trailing sample discard (`discard_padding` scaled to 48 kHz).
+        if self.pending_discard_padding > 0 && remaining_frames > 0 {
+            let discard_out_total = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                self.pending_discard_padding
+            } else {
+                ((self.pending_discard_padding as u128 * TARGET_AUDIO_SAMPLE_RATE as u128
+                    + (in_rate as u128 / 2))
+                    / in_rate.max(1) as u128) as u64
+            };
+            let to_discard = (discard_out_total as usize).min(remaining_frames);
+            if to_discard > 0 {
+                remaining_frames -= to_discard;
+                samples.truncate(remaining_frames * (TARGET_AUDIO_CHANNELS as usize));
+                let consumed_in = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                    to_discard as u64
+                } else {
+                    ((to_discard as u128 * in_rate as u128
+                        + (TARGET_AUDIO_SAMPLE_RATE as u128 / 2))
+                        / TARGET_AUDIO_SAMPLE_RATE as u128) as u64
+                };
+                self.pending_discard_padding =
+                    self.pending_discard_padding.saturating_sub(consumed_in);
+            }
+        }
+
+        if remaining_frames == 0 {
+            self.samples_since_anchor += out_samples_count as u64;
+            return Ok(None);
+        }
+
+        self.samples_since_anchor += trimmed_leading_frames;
         let frame_pts_us = self.expected_pts_us();
         let frame_pts_ms = (frame_pts_us.max(0) / 1000) as u64;
-        self.samples_since_anchor += out_samples_count as u64;
+        self.samples_since_anchor += remaining_frames as u64;
 
         AudioFramePCM::new(
             TARGET_AUDIO_SAMPLE_RATE,
@@ -755,6 +932,71 @@ mod tests {
         // Empty 0-sample frame must return Ok(None) cleanly without panicking
         let mut empty_frame = AudioFrame::empty();
         assert!(dec.process_and_resample(&mut empty_frame, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_surround_downmix_center_boost_and_gapless_trimming() {
+        let _ = ffmpeg_next::init();
+        let mut dec =
+            UniversalAudioDecoder::from_codec_id(Id::PCM_S16LE, Some((1, 48_000)), None)
+                .expect("pcm decoder");
+        assert!((dec.center_mix_level() - DEFAULT_CENTER_MIX_LEVEL).abs() < 1e-6);
+
+        // Build a 5.1 planar f32 frame with a pure dialogue signal in the Center channel (plane 2)
+        // and moderate L/R background so rematrix normalization reflects center boost cleanly.
+        let make_51_frame = || {
+            let mut f = AudioFrame::new(Sample::F32(Type::Planar), 256, ChannelLayout::_5POINT1);
+            f.set_rate(48_000);
+            for p in 0..6 {
+                let slice = f.plane_mut::<f32>(p);
+                slice.fill(0.0);
+            }
+            f.plane_mut::<f32>(0)[..256].fill(0.2); // FL
+            f.plane_mut::<f32>(1)[..256].fill(0.2); // FR
+            f.plane_mut::<f32>(2)[..256].fill(0.5); // FC (dialogue)
+            f
+        };
+
+        dec.set_center_mix_level(0.5);
+        let mut f_low = make_51_frame();
+        let out_low = dec
+            .process_and_resample(&mut f_low, Some(0))
+            .expect("downmix low")
+            .expect("frame low");
+        let peak_low = out_low.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+        dec.set_center_mix_level(1.4);
+        assert!(dec.resampler.is_none(), "changing center_mix_level must invalidate resampler");
+        let mut f_boost = make_51_frame();
+        let out_boost = dec
+            .process_and_resample(&mut f_boost, Some(0))
+            .expect("downmix boost")
+            .expect("frame boost");
+        let peak_boost = out_boost.samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+
+        assert!(
+            peak_boost > peak_low,
+            "higher center_mix_level must boost center dialogue: low={peak_low}, boost={peak_boost}"
+        );
+        assert!(
+            peak_boost <= 1.0,
+            "rematrix_maxval=1.0 + limiter must prevent clipping: peak={peak_boost}"
+        );
+
+        // Verify gapless leading skip_samples and trailing discard_padding trimming on 48kHz stereo PCM.
+        dec.flush_buffers();
+        let mut pcm_bytes = Vec::with_capacity(100 * 4);
+        for i in 0..100i16 {
+            let sample = i * 100;
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+            pcm_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let frames = dec
+            .decode_packet_with_gapless(&pcm_bytes, Some(10_000), 10, 20)
+            .expect("gapless decode");
+        assert_eq!(frames.len(), 1);
+        // 100 total stereo frames - 10 skipped - 20 discarded = 70 stereo frames (140 floats).
+        assert_eq!(frames[0].samples.len(), 70 * 2);
     }
 
     #[test]

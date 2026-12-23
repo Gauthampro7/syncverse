@@ -993,6 +993,8 @@ impl Demuxer for EbmlDemuxer {
                             duration_ms: None,
                             is_keyframe: if i == 0 { is_keyframe } else { false },
                             data: frame,
+                            skip_samples: 0,
+                            discard_padding: 0,
                         });
                     }
 
@@ -1068,6 +1070,8 @@ impl Demuxer for EbmlDemuxer {
                                         duration_ms: None,
                                         is_keyframe: if i == 0 { is_keyframe } else { false },
                                         data: frame,
+                                        skip_samples: 0,
+                                        discard_padding: 0,
                                     });
                                 }
 

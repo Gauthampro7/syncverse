@@ -13,6 +13,7 @@ use std::ffi::CStr;
 use std::io::SeekFrom;
 use std::path::Path;
 use ffmpeg_next as ffmpeg;
+use ffmpeg::packet::Ref as _;
 
 use crate::error::DemuxError;
 use crate::traits::{
@@ -33,6 +34,9 @@ const MAX_ATTACHED_PIC_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum cumulative embedded font attachment bytes retained per container (16 MiB).
 const MAX_TOTAL_FONT_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum per-stream codec extradata payload size copied into [`TrackInfo::codec_private`] (16 MiB).
+const MAX_EXTRADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parses a ReplayGain dB tag value such as `"-6.42 dB"` or `"+1.5"`.
 fn parse_rg_db(raw: &str) -> Option<f32> {
@@ -449,7 +453,10 @@ impl UniversalDemuxer {
                 } else {
                     None
                 };
-                let extra = if !(*raw).extradata.is_null() && (*raw).extradata_size > 0 {
+                let extra = if !(*raw).extradata.is_null()
+                    && (*raw).extradata_size > 0
+                    && ((*raw).extradata_size as usize) <= MAX_EXTRADATA_BYTES
+                {
                     let slice = std::slice::from_raw_parts(
                         (*raw).extradata,
                         (*raw).extradata_size as usize,
@@ -609,12 +616,14 @@ impl UniversalDemuxer {
             // than `(*raw_ctx).nb_streams as usize` and points to a valid `AVStream`.
             unsafe {
                 let raw_ctx = ictx.as_mut_ptr();
-                let nb_streams = (*raw_ctx).nb_streams as usize;
-                for idx in discard_indices {
-                    if idx < nb_streams {
-                        let stream_ptr = *(*raw_ctx).streams.add(idx);
-                        if !stream_ptr.is_null() {
-                            (*stream_ptr).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                if !raw_ctx.is_null() && !(*raw_ctx).streams.is_null() {
+                    let nb_streams = (*raw_ctx).nb_streams as usize;
+                    for idx in discard_indices {
+                        if idx < nb_streams {
+                            let stream_ptr = *(*raw_ctx).streams.add(idx);
+                            if !stream_ptr.is_null() {
+                                (*stream_ptr).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                            }
                         }
                     }
                 }
@@ -771,6 +780,9 @@ impl UniversalDemuxer {
         // `AVStream` owned by `ictx`.
         unsafe {
             let raw_ctx = ictx.as_mut_ptr();
+            if raw_ctx.is_null() || (*raw_ctx).streams.is_null() {
+                return;
+            }
             let nb_streams = (*raw_ctx).nb_streams as usize;
             for i in 0..nb_streams {
                 let stream_ptr = *(*raw_ctx).streams.add(i);
@@ -850,6 +862,9 @@ impl UniversalDemuxer {
         // `nb_streams` bounds `streams`, and each non-null entry points to a valid `AVStream`.
         unsafe {
             let raw_ctx = ictx.as_mut_ptr();
+            if raw_ctx.is_null() || (*raw_ctx).streams.is_null() {
+                return;
+            }
             let nb_streams = (*raw_ctx).nb_streams as usize;
             for i in 0..nb_streams {
                 let stream_ptr = *(*raw_ctx).streams.add(i);
@@ -888,10 +903,12 @@ impl UniversalDemuxer {
             return false;
         };
         // SAFETY: `ictx.as_ptr()` returns a valid, non-null `AVFormatContext` owned by `self.ictx`.
-        // We bounds-check `stream_idx < (*raw).nb_streams as usize` before dereferencing `streams[stream_idx]`.
+        // We check `streams` non-null and bounds-check `stream_idx < (*raw).nb_streams as usize`
+        // before dereferencing `streams[stream_idx]`.
         unsafe {
             let raw = ictx.as_ptr();
-            if stream_idx >= (*raw).nb_streams as usize {
+            if raw.is_null() || (*raw).streams.is_null() || stream_idx >= (*raw).nb_streams as usize
+            {
                 return false;
             }
             let stream_ptr = *(*raw).streams.add(stream_idx);
@@ -1012,6 +1029,30 @@ impl UniversalDemuxer {
         let is_keyframe = packet.is_key();
         let data = packet.data().unwrap_or(&[]).to_vec();
 
+        // Extract Opus/AAC gapless skip_samples & discard_padding from AV_PKT_DATA_SKIP_SAMPLES
+        // (10-byte little-endian struct: [u32 skip_samples, u32 discard_padding, u8 skip_reason, u8 discard_reason]).
+        let (skip_samples, discard_padding) = {
+            let mut sd_size: usize = 0;
+            // SAFETY: `packet.as_ptr()` is a valid `AVPacket` owned by `packet`;
+            // `av_packet_get_side_data` returns NULL or a pointer valid for `sd_size` bytes.
+            unsafe {
+                let sd_ptr = ffmpeg::ffi::av_packet_get_side_data(
+                    packet.as_ptr(),
+                    ffmpeg::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES,
+                    &mut sd_size,
+                );
+                if !sd_ptr.is_null() && sd_size >= 8 {
+                    let bytes = std::slice::from_raw_parts(sd_ptr, 8);
+                    (
+                        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                    )
+                } else {
+                    (0, 0)
+                }
+            }
+        };
+
         DemuxPacket {
             track_id: s_idx as u64,
             pts_ms,
@@ -1020,6 +1061,8 @@ impl UniversalDemuxer {
             duration_ms,
             is_keyframe,
             data,
+            skip_samples,
+            discard_padding,
         }
     }
 
