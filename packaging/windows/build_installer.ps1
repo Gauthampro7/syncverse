@@ -67,7 +67,12 @@ Write-Host "  Found ISCC compiler: $Iscc" -ForegroundColor Green
 # 3. Compile Installer Package
 Write-Host "[3/3] Compiling Windows Installer with Inno Setup..." -ForegroundColor Yellow
 $IssPath = "$PSScriptRoot\installer.iss"
-$version = (Get-Content "$ProjectRoot\Cargo.toml" | Select-String '^version = "(.*)"' | ForEach-Object { $_.Matches.Groups[1].Value })
+$IconPath = "$ProjectRoot\assets\syncverse.ico"
+if (-not (Test-Path $IconPath)) {
+    Write-Error "Application icon not found at: $IconPath"
+    exit 1
+}
+$version = (Get-Content "$ProjectRoot\Cargo.toml" | Select-String '^version = "(.*)"' | Select-Object -First 1 | ForEach-Object { $_.Matches.Groups[1].Value })
 if (-not $version) { $version = "0.10.0" }
 & $Iscc "/DMyAppVersion=$version" "$IssPath"
 if ($LASTEXITCODE -ne 0) {

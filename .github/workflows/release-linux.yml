@@ -1,0 +1,85 @@
+name: Linux Release & Tarball
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux Release Tarball (x86_64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev libavfilter-dev libavdevice-dev libasound2-dev pkg-config llvm-dev libclang-dev clang desktop-file-utils
+          # Remove local Fedora-specific cargo config for clean Ubuntu build
+          rm -f .cargo/config.toml
+
+      - name: Install Rust Stable Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate Desktop Entry
+        run: desktop-file-validate assets/syncverse.desktop
+
+      - name: Compile Release Binary
+        run: cargo build --release --bin syncverse
+
+      - name: Package Linux Release Tarball & SHA-256 Checksums
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "(.*)"/\1/')"
+            TAG="v${VERSION}"
+          fi
+
+          PKG_NAME="syncverse-${TAG}-linux-x86_64"
+          DIST_DIR="target/linux-dist"
+          STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${STAGE_DIR}/assets" "${STAGE_DIR}/scripts"
+
+          install -m 755 target/release/syncverse "${STAGE_DIR}/syncverse"
+          install -m 644 assets/syncverse.desktop "${STAGE_DIR}/assets/syncverse.desktop"
+          install -m 644 assets/syncverse.svg "${STAGE_DIR}/assets/syncverse.svg"
+          install -m 755 scripts/install_linux.sh "${STAGE_DIR}/scripts/install_linux.sh"
+          install -m 644 LICENSE "${STAGE_DIR}/LICENSE"
+          install -m 644 README.md "${STAGE_DIR}/README.md"
+
+          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (cd "${DIST_DIR}" && sha256sum "${PKG_NAME}.tar.gz" > SHA256SUMS-linux.txt)
+          cat "${DIST_DIR}/SHA256SUMS-linux.txt"
+
+      - name: Upload Linux Release Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-release-tarball
+          path: |
+            target/linux-dist/*.tar.gz
+            target/linux-dist/SHA256SUMS-linux.txt
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            target/linux-dist/*.tar.gz
+            target/linux-dist/SHA256SUMS-linux.txt
+          generate_release_notes: true

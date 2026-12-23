@@ -66,6 +66,24 @@ jobs:
           "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "$ffmpegDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      - name: Ensure Windows SDK rc.exe on PATH
+        shell: powershell
+        run: |
+          if (-not (Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            $rcExe = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($rcExe) {
+              $rcDir = Split-Path -Parent $rcExe.FullName
+              Write-Host "Adding Windows SDK rc.exe directory to PATH: $rcDir"
+              $rcDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              Write-Warning "rc.exe not found under Windows Kits 10; syncverse-core build.rs will fall back to windres if available."
+            }
+          } else {
+            Write-Host "Found rc.exe on PATH: $((Get-Command rc.exe).Source)"
+          }
+
       - name: Compile Release Binary
         shell: powershell
         run: |
@@ -79,7 +97,7 @@ jobs:
       - name: Build Inno Setup Installer
         shell: powershell
         run: |
-          $version = (Get-Content Cargo.toml | Select-String '^version = "(.*)"' | ForEach-Object { $_.Matches.Groups[1].Value })
+          $version = (Get-Content Cargo.toml | Select-String '^version = "(.*)"' | Select-Object -First 1 | ForEach-Object { $_.Matches.Groups[1].Value })
           if ($env:GITHUB_REF -like "refs/tags/v*") {
             $tagVersion = $env:GITHUB_REF -replace '^refs/tags/v', ''
             if ($tagVersion) { $version = $tagVersion }
