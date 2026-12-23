@@ -4,6 +4,17 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-24
+
+### Added
+- **Windows Bare-Metal Parity**: Embedded `.rc`/`.manifest` application metadata and icon resources, console-free GUI subsystem with seamless parent-console attachment for CLI invocations, Windows atomic file writes (`ReplaceFileW` / safe rename), native default gateway discovery for UPnP/NAT-PMP, and optional Inno Setup Windows Defender Firewall rule for Watch Party UDP traffic.
+- **Linux & Windows GitHub Release Artifacts**: Automated production release builds publishing `syncverse-v1.0.0-linux-x86_64.tar.gz` and `Syncverse-Setup-v1.0.0-x64.exe` directly to GitHub Releases.
+- **Planar GPU & HDR10 Pipeline**: Direct planar YUV420p/YUV422p/P010 GPU texture uploads with `wgpu` shaders, HDR10 tone-mapping, bitmap subtitle overlays, and multi-node hardware decode fallback (VA-API on Linux, D3D11VA on Windows).
+- **WAN & Security Lockdown**: Automatic `100.64.0.0/10` CGNAT detection, hardened STUN/hole-punching diagnostics, PLL anti-windup, loss-tolerant unpause barriers, `fsync` durability for chat/state logs, and strict CI/dependency verification.
+
+### Changed
+- Polished `README.md` for `v1.0.0` launch with CI/Release/License/Rust badges, `syncverse chat export` CLI documentation, prebuilt Linux/Windows artifact install instructions, and a Troubleshooting & FAQ section.
+
 ## [0.10.0] - 2026-12-23
 
 ### Added

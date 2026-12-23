@@ -1,5 +1,10 @@
 # Syncverse
 
+[![CI & Quality Gate](https://github.com/Gauthampro7/syncverse/actions/workflows/ci.yml/badge.svg)](https://github.com/Gauthampro7/syncverse/actions/workflows/ci.yml)
+[![Windows Release](https://github.com/Gauthampro7/syncverse/actions/workflows/release-windows.yml/badge.svg)](https://github.com/Gauthampro7/syncverse/actions/workflows/release-windows.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
+
 > **Ultra-Efficient Standalone Desktop Media Player & Long-Distance Synchronized Watch-Party Platform**  
 > *Written in pure, idiomatic Rust • Hardware-accelerated desktop GUI (`eframe`/`egui`/`wgpu`) • Universal container & codec compatibility • Mathematical WAN clock synchronization*
 
@@ -21,8 +26,10 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
 
 ## 📥 Installation
 
-### Fedora Linux (Native Build & RPM Spec)
-Install dependencies and run the local installer script:
+### Linux (Prebuilt Tarball, Native Build & RPM Spec)
+Download `syncverse-v1.0.0-linux-x86_64.tar.gz` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page, extract it, and run `./syncverse`.
+
+To build from source on Fedora Linux, install dependencies and run the local installer script:
 ```bash
 sudo dnf install rust cargo clang-devel ffmpeg-free-devel alsa-lib-devel desktop-file-utils
 ./scripts/install_linux.sh
@@ -30,7 +37,7 @@ sudo dnf install rust cargo clang-devel ffmpeg-free-devel alsa-lib-devel desktop
 This builds the optimized release binary, installs `~/.local/bin/syncverse`, validates and installs the `.desktop` entry and scalable SVG icon, and refreshes desktop caches. For native RPM packaging, see [`packaging/linux/syncverse.spec`](packaging/linux/syncverse.spec).
 
 ### Windows (Inno Setup Installer)
-Download `Syncverse-Setup-vX.Y.Z-x64.exe` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page (built automatically via `.github/workflows/release-windows.yml`) and run it. The installer bundles the required runtime DLLs, configures Windows App Paths, registers media file associations, and refreshes Explorer associations via `SHChangeNotify`.
+Download `Syncverse-Setup-v1.0.0-x64.exe` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page (built automatically via `.github/workflows/release-windows.yml`) and run it. The installer bundles the required runtime DLLs, configures Windows App Paths, optionally adds a Windows Defender Firewall rule for Watch Party UDP traffic, registers media file associations, and refreshes Explorer associations via `SHChangeNotify`.
 
 ---
 
@@ -191,9 +198,28 @@ syncverse play /path/to/media.mkv --ticks 5
 # Search local binary chat log via inverted index:
 syncverse chat query "awesome solo"
 
+# Export local binary chat log to Markdown, JSON, or plain text:
+syncverse chat export --format md --output chat_history.md
+
 # Verify all architectural invariants and Intent Contracts:
 syncverse verify
 ```
+
+---
+
+## ❓ Troubleshooting & FAQ
+
+- **Windows Defender Firewall (Watch Party UDP)**  
+  Watch Party rooms communicate directly over UDP (default port `18242`). The Inno Setup installer (`Syncverse-Setup-v1.0.0-x64.exe`) includes an optional task to add the inbound firewall rule automatically. If you skipped it or need to add it manually, run from an elevated PowerShell prompt:
+  ```powershell
+  New-NetFirewallRule -DisplayName "Syncverse Watch Party (UDP)" -Direction Inbound -Protocol UDP -LocalPort 18242 -Action Allow
+  ```
+- **CGNAT / Dual-Symmetric NAT**  
+  Direct UDP hole-punching requires at least one peer behind a cone NAT or a router with UPnP/NAT-PMP port forwarding. Syncverse automatically detects carrier-grade NAT (`100.64.0.0/10`) and reports it in the Watch Party dialog. If *both* peers are behind Symmetric NAT or CGNAT, use manual port forwarding on one side or a VPN/overlay network (e.g., Tailscale or WireGuard).
+- **Fedora Linux Codecs & VA-API Hardware Decoding**  
+  For patented codec decoding (H.264/HEVC) and GPU hardware acceleration on Fedora, install RPM Fusion's `libavcodec-freeworld` along with `mesa-va-drivers-freeworld` (AMD) or `intel-media-driver` (Intel). Enable hardware decoding with `--hwdec=auto` (uses VA-API on Linux and D3D11VA on Windows), or disable it with `--hwdec=off`.
+- **macOS Support Status**  
+  For `v1.0.0`, **Linux (Wayland/X11)** and **Windows (x64)** are Tier-1 supported platforms. macOS support is planned post-1.0.
 
 ---
 
