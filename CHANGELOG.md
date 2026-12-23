@@ -2,11 +2,18 @@
 
 All notable changes to Syncverse are documented in this file.
 
-## [Unreleased] (v0.10.0 RC)
+## [Unreleased]
+
+## [0.10.0] - 2026-12-23
 
 ### Added
+- Planar GPU video rendering, HDR10 tone-mapping support, bitmap subtitle overlays, audio device picker, ReplayGain, and gapless decode integration.
 - Windows pure-Rust CI job (`windows-latest`) in `.github/workflows/ci.yml` verifying `syncverse-common`, `syncverse-clock`, `syncverse-sync`, and `syncverse-chat` on every push and pull request.
 - Open-source repository hygiene: `CONTRIBUTING.md`, `SECURITY.md`, GitHub issue templates (bug report and feature request), enriched `Cargo.toml` workspace metadata, and RPM Fusion `libavcodec-freeworld` documentation in `packaging/linux/syncverse.spec`.
+
+### Fixed
+- Hardened WAN STUN/CGNAT handling, PLL anti-windup, loss-tolerant barriers, security boundaries, and `fsync` durability.
+- Fixed pre-host STUN reader, runtime state-machine/memory bugs, migration port reuse, and CLI ergonomics.
 
 ## [0.9.0] - 2026-12-23
 
