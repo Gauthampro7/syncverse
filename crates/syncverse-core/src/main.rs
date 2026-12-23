@@ -3,6 +3,7 @@
 //! Native in-process playback pipeline with deterministic NTP/PI-PLL synchronization,
 //! lock-free SPSC audio/video handoff, and crash-resilient local smart chat.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(warnings)]
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -380,59 +381,124 @@ fn launch_desktop_gui_with_files(
     }
 }
 
-/// Prints the ANSI header banner for Syncverse.
-fn print_banner() {
-    println!("\x1b[1;36m┌─────────────────────────────────────────────────────────────────────────────┐\x1b[0m");
-    println!("\x1b[1;36m│\x1b[0m  \x1b[1;37mSYNCVERSE\x1b[0m — Standalone High-Precision Media Player & Watch Party Engine    \x1b[1;36m│\x1b[0m");
-    println!("\x1b[1;36m│\x1b[0m  Pure Idiomatic Rust • Native Media Pipeline • Mathematical Phase Sync      \x1b[1;36m│\x1b[0m");
-    println!("\x1b[1;36m└─────────────────────────────────────────────────────────────────────────────┘\x1b[0m");
+/// Returns `true` when stdout is an interactive terminal and `NO_COLOR` is unset.
+fn stdout_supports_color() -> bool {
+    std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none()
 }
 
-/// Prints CLI usage instructions.
+/// Formats the CLI header banner with optional ANSI styling.
+fn format_banner(use_color: bool) -> String {
+    if use_color {
+        concat!(
+            "\x1b[1;36m┌─────────────────────────────────────────────────────────────────────────────┐\x1b[0m\n",
+            "\x1b[1;36m│\x1b[0m  \x1b[1;37mSYNCVERSE\x1b[0m — Standalone High-Precision Media Player & Watch Party Engine    \x1b[1;36m│\x1b[0m\n",
+            "\x1b[1;36m│\x1b[0m  Pure Idiomatic Rust • Native Media Pipeline • Mathematical Phase Sync      \x1b[1;36m│\x1b[0m\n",
+            "\x1b[1;36m└─────────────────────────────────────────────────────────────────────────────┘\x1b[0m",
+        )
+        .to_string()
+    } else {
+        concat!(
+            "┌─────────────────────────────────────────────────────────────────────────────┐\n",
+            "│  SYNCVERSE — Standalone High-Precision Media Player & Watch Party Engine    │\n",
+            "│  Pure Idiomatic Rust • Native Media Pipeline • Mathematical Phase Sync      │\n",
+            "└─────────────────────────────────────────────────────────────────────────────┘",
+        )
+        .to_string()
+    }
+}
+
+/// Prints the header banner for Syncverse (with ANSI styling only on color-capable terminals).
+fn print_banner() {
+    println!("{}", format_banner(stdout_supports_color()));
+}
+
+/// Formats CLI usage instructions with optional ANSI styling.
+fn format_usage(use_color: bool) -> String {
+    let (b, g, c, r) = if use_color {
+        ("\x1b[1m", "\x1b[32m", "\x1b[36m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    format!(
+        "\
+{b}USAGE:{r}
+  syncverse [OPTIONS] [FILE...]
+  syncverse <COMMAND> [OPTIONS]
+
+{b}COMMANDS:{r}
+  {g}play{r} [OPTIONS] [FILE...]       Launch desktop player (or headless/terminal mode) and queue files
+  {g}inspect{r} <FILE>                 Demux container headers, track inventory, and timescale metadata
+  {g}party{r} [host|connect]           Run long-distance watch-party sync with NTP filter & PI PLL
+  {g}chat{r} [demo|log|query|export]   Interact with or export the local 0xAA55 binary chat log
+  {g}verify{r}                         Run the Pi Framework Intent Verification Harness
+  {g}version{r}                        Display engine version (-v, -V, --version)
+  {g}help{r}                           Display this help message (-h, --help)
+
+{b}PLAY / DIRECT OPTIONS:{r}
+  {c}--hwdec=<MODE>{r}                 Hardware video decoding policy (auto, vaapi, none, off)
+  {c}--headless{r}                     Run bounded headless playback simulation (default 5 ticks)
+  {c}--ticks <N>{r}                    Run headless playback simulation for N presentation ticks
+  {c}--terminal{r}, {c}-t{r}                 Force interactive terminal presentation mode
+  {c}<FILE>...{r}                      One or more media files or file:// URIs to play and enqueue
+
+{b}EXAMPLES:{r}
+  syncverse movie.mkv
+  syncverse episode1.mkv episode2.mkv --hwdec=auto
+  syncverse play synthetic-mkv --headless --ticks 10
+  syncverse inspect video.mkv
+  syncverse party host --port 18242
+  syncverse chat export transcript.md
+  syncverse verify
+"
+    )
+}
+
+/// Prints CLI usage instructions (with ANSI styling only on color-capable terminals).
 fn print_usage() {
-    println!("\x1b[1mUSAGE:\x1b[0m");
-    println!("  syncverse [OPTIONS] [FILE...]");
-    println!("  syncverse <COMMAND> [OPTIONS]\n");
-    println!("\x1b[1mCOMMANDS:\x1b[0m");
-    println!("  \x1b[32mplay\x1b[0m [OPTIONS] [FILE...] Launch desktop player (or headless/terminal mode) and queue files");
-    println!("  \x1b[32minspect\x1b[0m <FILE>           Demux container headers, track inventory, and timescale metadata");
-    println!("  \x1b[32mparty\x1b[0m [host|connect]     Run long-distance watch-party sync with NTP filter & PI PLL");
-    println!("  \x1b[32mchat\x1b[0m [demo|log|query]    Interact with the crash-resilient local 0xAA55 binary log");
-    println!("  \x1b[32mverify\x1b[0m                   Run the Pi Framework Intent Verification Harness");
-    println!("  \x1b[32mversion\x1b[0m                  Display engine version (-v, -V, --version)");
-    println!("  \x1b[32mhelp\x1b[0m                     Display this help message (-h, --help)\n");
-    println!("\x1b[1mPLAY / DIRECT OPTIONS:\x1b[0m");
-    println!("  \x1b[36m--hwdec=<MODE>\x1b[0m           Hardware video decoding policy (auto, vaapi, none, off)");
-    println!("  \x1b[36m--headless\x1b[0m               Run bounded headless playback simulation (default 5 ticks)");
-    println!("  \x1b[36m--ticks <N>\x1b[0m              Run headless playback simulation for N presentation ticks");
-    println!("  \x1b[36m--terminal\x1b[0m, \x1b[36m-t\x1b[0m           Force interactive terminal presentation mode");
-    println!("  \x1b[36m<FILE>...\x1b[0m                One or more media files or file:// URIs to play and enqueue\n");
-    println!("\x1b[1mEXAMPLES:\x1b[0m");
-    println!("  syncverse movie.mkv");
-    println!("  syncverse episode1.mkv episode2.mkv --hwdec=auto");
-    println!("  syncverse play synthetic-mkv --headless --ticks 10");
-    println!("  syncverse inspect video.mkv");
-    println!("  syncverse party host --port 18242");
-    println!("  syncverse verify\n");
+    println!("{}", format_usage(stdout_supports_color()));
 }
 
 /// Executes the Pi Framework Intent Verification Harness.
 fn run_verify_command() {
-    println!("\x1b[1;34m[INFO] Invoking Pi Framework Intent Verification Harness...\x1b[0m\n");
+    let script_path = Path::new("scripts/intent_harness.py");
+    if !script_path.is_file() {
+        let cwd = env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "<unknown>".to_string());
+        eprintln!(
+            "[ERROR] Cannot run 'syncverse verify' outside the Syncverse repository root: '{}' not found in '{}'.",
+            script_path.display(),
+            cwd
+        );
+        eprintln!(
+            "        Change directory to the Syncverse source repository root (containing scripts/intent_harness.py) and re-run."
+        );
+        std::process::exit(1);
+    }
+
+    if stdout_supports_color() {
+        println!("\x1b[1;34m[INFO] Invoking Pi Framework Intent Verification Harness...\x1b[0m\n");
+    } else {
+        println!("[INFO] Invoking Pi Framework Intent Verification Harness...\n");
+    }
     let status = Command::new("python3")
-        .arg("scripts/intent_harness.py")
+        .arg(script_path)
         .status();
 
     match status {
         Ok(code) if code.success() => {
-            println!("\x1b[1;32m\n[SUCCESS] All Intent Contracts verified with 100% compliance.\x1b[0m");
+            if stdout_supports_color() {
+                println!("\x1b[1;32m\n[SUCCESS] All Intent Contracts verified with 100% compliance.\x1b[0m");
+            } else {
+                println!("\n[SUCCESS] All Intent Contracts verified with 100% compliance.");
+            }
         }
         Ok(code) => {
-            eprintln!("\x1b[1;31m\n[FAIL] Intent Harness exited with code {:?}.\x1b[0m", code.code());
+            eprintln!("\n[FAIL] Intent Harness exited with code {:?}.", code.code());
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("\x1b[1;31m\n[FAIL] Failed to execute Python intent harness: {}\x1b[0m", e);
+            eprintln!("\n[FAIL] Failed to execute Python intent harness: {}", e);
             std::process::exit(1);
         }
     }

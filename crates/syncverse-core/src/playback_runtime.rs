@@ -5,7 +5,7 @@
 //! the SPSC ring buffer for GPU viewport rendering, streams normalized audio to `AutoAudioSink`
 //! over a decoupled asynchronous channel, and publishes atomic UI snapshots to `TripleBufferSnapshotExchange`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,8 +45,9 @@ use syncverse_sync::migration::{
 use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::{
     probe_failure, spawn_upnp_mapping, ClientNode, HostServer, MediaFingerprint, NatMapping,
-    NatMux, PeerControlAction, PeerStatusPayload, ProbeFailure, PunchConfig, PunchOutcome,
-    RoomCryptoSession, RoomState, StunConfig, DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
+    NatMux, PacketPayload, PeerControlAction, PeerStatusPayload, ProbeFailure, PunchConfig,
+    PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, StunConfig, SyncError,
+    DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
 use syncverse_ui::{
@@ -101,6 +102,13 @@ const SUBTITLE_SEEK_BACKTRACK_MS: u64 = 10_000;
 
 /// Minimum interval between throttled CPAL hot-unplug reopen probes in [`run_audio_sink_worker`].
 const AUDIO_REOPEN_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default UDP port used when hosting watch parties or probing pre-host STUN reachability.
+pub const DEFAULT_WATCH_PARTY_PORT: u16 = 18242;
+
+/// Maximum number of queued PCM audio chunks buffered in the audio worker before oldest chunks
+/// are dropped to bound memory and latency under stall/burst conditions.
+pub const MAX_PENDING_AUDIO_CHUNKS: usize = 64;
 
 /// Computes the adaptive idle `recv_timeout` budget for the playback worker loop.
 ///
@@ -239,6 +247,143 @@ pub fn compute_client_open_target_ms(client: &ClientNode, room_state: &RoomState
     } else {
         room_state.tau_ref_media_ms
     }
+}
+
+/// Action to execute when playback reaches end-of-file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EofAction {
+    /// Loop back to start (`0 ms`) and continue playing.
+    LoopToStart,
+    /// Pause playback and emit [`UiEvent::PlaybackEofReached`] (enabling playlist auto-advance / repeat).
+    PauseAndNotifyUi,
+    /// Watch-party client reached EOF: pause locally without looping or auto-advancing playlist.
+    PauseOnlyForPartyClient,
+}
+
+/// Evaluates whether playback has reached end-of-file without cutting off buffered video frames.
+///
+/// - For streams with unknown container duration (`duration_ms == 0`, e.g. MPEG-TS or unindexed
+///   MKV), EOF is reached once the demuxer reports `demux_eof_reached` AND all queued video frames
+///   (`video_ring` and `overflow_frame`) have drained.
+/// - For streams with known duration (`duration_ms > 0`), EOF is reached once `current_pts_ms >=
+///   duration_ms` AND either the session has no video track or all buffered video frames have
+///   drained, avoiding premature cutoff when container headers slightly under-report duration.
+#[inline]
+pub fn is_playback_eof_reached(
+    duration_ms: u64,
+    current_pts_ms: f64,
+    demux_eof_reached: bool,
+    has_video_track: bool,
+    video_ring_empty: bool,
+    has_overflow_frame: bool,
+) -> bool {
+    let frames_drained = !has_video_track || (video_ring_empty && !has_overflow_frame);
+    if duration_ms == 0 {
+        demux_eof_reached && frames_drained
+    } else {
+        current_pts_ms >= duration_ms as f64 && frames_drained
+    }
+}
+
+/// Decides the EOF action based on watch-party client role and repeat-loop state.
+///
+/// Watch-party clients must never independently loop or advance the playlist; the Host controls
+/// timeline transitions and media switching.
+#[inline]
+pub fn resolve_eof_action(is_party_client: bool, is_loop_enabled: bool) -> EofAction {
+    if is_party_client {
+        EofAction::PauseOnlyForPartyClient
+    } else if is_loop_enabled {
+        EofAction::LoopToStart
+    } else {
+        EofAction::PauseAndNotifyUi
+    }
+}
+
+/// Coalesces redundant queued [`PlayerCommand::OpenFile`] and [`PlayerCommand::Seek`] commands
+/// in a single drained worker batch.
+///
+/// - When multiple `OpenFile` commands are queued in the same batch, only the latest `OpenFile`
+///   is retained so rapid playlist skips never decode intermediate files.
+/// - Any `Seek` queued prior to a later `OpenFile` or superseded by a later `Seek` is skipped.
+pub fn coalesce_command_batch(batch: Vec<PlayerCommand>) -> Vec<PlayerCommand> {
+    let last_open_index = batch
+        .iter()
+        .rposition(|cmd| matches!(cmd, PlayerCommand::OpenFile(_)));
+    let last_seek_index = batch
+        .iter()
+        .rposition(|cmd| matches!(cmd, PlayerCommand::Seek(_)));
+
+    batch
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, cmd)| match cmd {
+            PlayerCommand::OpenFile(_) => Some(*idx) == last_open_index,
+            PlayerCommand::Seek(_) => {
+                Some(*idx) == last_seek_index && last_open_index.is_none_or(|open_i| *idx > open_i)
+            }
+            _ => true,
+        })
+        .map(|(_, cmd)| cmd)
+        .collect()
+}
+
+/// Returns whether a host-tracked remote peer is effectively ready for the unpause gate,
+/// accounting for peers whose readiness was invalidated when the host opened a new file.
+#[inline]
+pub fn is_host_peer_effectively_ready(
+    addr: &SocketAddr,
+    client_has_media: bool,
+    client_is_user_ready: bool,
+    peers_awaiting_reconfirm: &HashSet<SocketAddr>,
+) -> bool {
+    client_has_media && client_is_user_ready && !peers_awaiting_reconfirm.contains(addr)
+}
+
+/// Binds a temporary UDP socket for standalone pre-host STUN discovery (trying `preferred_port`
+/// first when non-zero, falling back to `0.0.0.0:0`), wraps it in a [`NatMux`], and starts its
+/// background reader thread via [`NatMux::spawn_reader`] so STUN replies are actually read
+/// instead of timing out.
+///
+/// Hold the returned [`ReaderGuard`] alive for the duration of STUN probing; dropping it cleanly
+/// stops the reader thread.
+pub fn create_pre_host_stun_mux(preferred_port: Option<u16>) -> std::io::Result<(NatMux, ReaderGuard)> {
+    let sock = match preferred_port.filter(|&p| p != 0) {
+        Some(port) => std::net::UdpSocket::bind(("0.0.0.0", port))
+            .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?,
+        None => std::net::UdpSocket::bind("0.0.0.0:0")?,
+    };
+    let mux = NatMux::from_socket(&sock)?;
+    let reader = mux.spawn_reader()?;
+    Ok((mux, reader))
+}
+
+/// Binds a promoted [`HostServer`] during watch-party host migration, trying the departing
+/// client's local UDP port first (after the client socket has been dropped) so migrating peers
+/// targeting `observed_addr` reach the new host, then falling back to `fallback_port` and
+/// finally an OS-assigned ephemeral port (`0.0.0.0:0`).
+pub fn bind_promoted_host_server(
+    client_local_port: Option<u16>,
+    fallback_port: u16,
+) -> Result<HostServer, SyncError> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(p) = client_local_port.filter(|&p| p != 0) {
+        candidates.push(p);
+    }
+    if fallback_port != 0 && !candidates.contains(&fallback_port) {
+        candidates.push(fallback_port);
+    }
+    for port in candidates {
+        #[cfg(target_os = "linux")]
+        let res = HostServer::bind(format!("[::]:{port}"))
+            .or_else(|_| HostServer::bind(format!("0.0.0.0:{port}")));
+        #[cfg(not(target_os = "linux"))]
+        let res = HostServer::bind(format!("0.0.0.0:{port}"));
+        if res.is_ok() {
+            return res;
+        }
+    }
+    HostServer::bind("0.0.0.0:0")
 }
 
 /// Result of evaluating deterministic host succession after [`ConnectFailReason::HostLost`].
@@ -579,19 +724,6 @@ fn handle_audio_worker_command(
             night_mode.reset();
             resampler.reset();
             wsola.reset();
-            // Smooth micro-fade-out of remaining front audio to eliminate DC offset clicks/pops
-            if sink.is_device_healthy() {
-                if let Some(front) = pending_queue.front() {
-                    let fade_len = front.samples.len().min(256);
-                    if fade_len > 0 {
-                        let mut fade_buf = front.samples[..fade_len].to_vec();
-                        for (i, s) in fade_buf.iter_mut().enumerate() {
-                            *s *= 1.0 - (i as f32 / fade_len as f32);
-                        }
-                        let _ = sink.write_samples(&fade_buf);
-                    }
-                }
-            }
             let _ = sink.flush();
             pending_queue.clear();
             *needs_fade_in = true;
@@ -657,6 +789,9 @@ fn handle_audio_worker_command(
             generation,
         } => {
             if generation >= *local_generation && !samples.is_empty() {
+                while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                    pending_queue.pop_front();
+                }
                 pending_queue.push_back(PendingAudioChunk {
                     pts_ms,
                     samples,
@@ -667,6 +802,9 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::Samples(samples) => {
             if !samples.is_empty() {
+                while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                    pending_queue.pop_front();
+                }
                 let now_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
                 pending_queue.push_back(PendingAudioChunk {
                     pts_ms: now_pts,
@@ -702,7 +840,8 @@ pub fn run_audio_sink_worker_with_sink(
     mut sink: Box<dyn AudioSink>,
 ) {
     let mut local_generation: u64 = 0;
-    let mut pending_queue: VecDeque<PendingAudioChunk> = VecDeque::with_capacity(128);
+    let mut pending_queue: VecDeque<PendingAudioChunk> =
+        VecDeque::with_capacity(MAX_PENDING_AUDIO_CHUNKS);
     let mut needs_fade_in = false;
     let mut equalizer = syncverse_codecs::audio::AudioEqualizer10Band::default();
     let mut compressor: Option<syncverse_codecs::audio::AudioDynamicsCompressor> = None;
@@ -993,6 +1132,9 @@ pub fn run_audio_sink_worker_with_sink(
                         let advanced_ms =
                             ((written_frames as f64 * 1000.0 * speed) / (sr as f64)) as u64;
                         samples.drain(..written);
+                        while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                            pending_queue.pop_back();
+                        }
                         pending_queue.push_front(PendingAudioChunk {
                             pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
                             samples,
@@ -1051,6 +1193,9 @@ pub fn run_audio_sink_worker_with_sink(
                     if let Ok(written) = sink.write_samples(&samples) {
                         if written < samples.len() {
                             samples.drain(..written);
+                            while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                                pending_queue.pop_back();
+                            }
                             pending_queue.push_front(PendingAudioChunk {
                                 pts_ms: chunk.pts_ms,
                                 samples,
@@ -2516,23 +2661,18 @@ pub fn run_playback_worker_with_hw_and_dirs(
     let mut is_video_buffering: bool = false;
     let mut deferred_commands: VecDeque<PlayerCommand> = VecDeque::new();
     let mut party_role = WatchPartyRole::None;
+    let mut host_peers_awaiting_new_file_ready: HashSet<SocketAddr> = HashSet::new();
     let mut current_audio_generation: u64 = 0;
 
     while running.load(Ordering::Relaxed) {
         // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
-        // coalescing consecutive Seek commands.
+        // coalescing consecutive OpenFile and Seek commands.
         let mut command_batch: Vec<PlayerCommand> = deferred_commands.drain(..).collect();
         while let Ok(cmd) = command_rx.try_recv() {
             command_batch.push(cmd);
         }
-        let last_seek_index = command_batch
-            .iter()
-            .rposition(|cmd| matches!(cmd, PlayerCommand::Seek(_)));
 
-        for (cmd_idx, cmd) in command_batch.into_iter().enumerate() {
-            if matches!(cmd, PlayerCommand::Seek(_)) && Some(cmd_idx) != last_seek_index {
-                continue;
-            }
+        for cmd in coalesce_command_batch(command_batch) {
             match cmd {
                 PlayerCommand::OpenFile(path) => {
                     current_audio_generation = current_audio_generation.wrapping_add(1);
@@ -2745,6 +2885,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 }
                                 WatchPartyRole::Host {
                                     server,
+                                    last_member_update,
                                     pending_commit_unpause_ms,
                                     barrier_committed,
                                     room_sequence,
@@ -2753,6 +2894,15 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     server.reset_barrier();
                                     *pending_commit_unpause_ms = None;
                                     *barrier_committed = false;
+                                    // Reset tracked peer readiness whenever the Host loads a new file
+                                    // mid-party so the unpause gate genuinely waits for connected
+                                    // peers to load the new media and re-confirm readiness.
+                                    host_peers_awaiting_new_file_ready.clear();
+                                    host_peers_awaiting_new_file_ready
+                                        .extend(server.clients().keys().copied());
+                                    *last_member_update = now
+                                        .checked_sub(Duration::from_secs(1))
+                                        .unwrap_or(now);
                                     if !server.clients().is_empty() && !force_play {
                                         // Mid-party new file: start paused at 0 and wait for peers
                                         // to load the new media and ready up.
@@ -2877,9 +3027,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_file_key = None;
                             pending_resume_pos_ms = None;
                             session = None;
+                            overflow_frame = None;
+                            current_file_path = None;
                             current_file_name = None;
                             current_file_size = 0;
                             current_media_hash = [0u8; 32];
+                            pts_hist.clear();
                             local_ready = false;
                             is_loop_enabled = false;
                             auto_paused_for_buffering = false;
@@ -2971,8 +3124,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             }
                         }
                         WatchPartyRole::Client { .. } => {
-                            clock.set_state(now, PlaybackState::Playing);
-                            let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                            // Delegate room unpause to host so two-phase barrier synchronizes
+                            // start without a local play->pause->play double-toggle stutter.
                             send_client_peer_control(
                                 &mut party_role,
                                 PeerControlAction::Play,
@@ -2998,7 +3151,9 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     if will_play {
                         let current_pts = clock.current_pts(now);
                         let dur = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
-                        if dur > 0 && current_pts >= dur as f64 {
+                        let at_eof = (dur > 0 && current_pts >= dur as f64)
+                            || session.as_ref().is_some_and(|s| s.duration_ms == 0 && s.eof_reached);
+                        if at_eof {
                             if let Some(ref mut sess) = session {
                                 perform_session_seek(
                                     sess,
@@ -3045,7 +3200,12 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 } => {
                                     for (addr, client) in server.clients() {
                                         if client.last_seen.elapsed() < Duration::from_secs(15)
-                                            && (!client.has_media || !client.is_user_ready)
+                                            && !is_host_peer_effectively_ready(
+                                                addr,
+                                                client.has_media,
+                                                client.is_user_ready,
+                                                &host_peers_awaiting_new_file_ready,
+                                            )
                                         {
                                             let name = if !client.username.is_empty() {
                                                 client.username.clone()
@@ -3210,6 +3370,16 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         false,
                         worker_start.elapsed().as_millis() as u64,
                     );
+                    // Drop active session, decoder contexts, file handles, and pooled RGBA frames
+                    // immediately so stopping a high-resolution video frees memory right away.
+                    session = None;
+                    overflow_frame = None;
+                    current_file_path = None;
+                    current_file_name = None;
+                    current_file_size = 0;
+                    current_file_key = None;
+                    pending_resume_pos_ms = None;
+                    pts_hist.clear();
                     gate_blocked = false;
                     auto_paused_for_buffering = false;
                     is_loop_enabled = false;
@@ -3217,43 +3387,25 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     current_media_hash = [0u8; 32];
                     video_ring_starved_since = None;
                     is_video_buffering = false;
+                    clock.seek_to(0.0, now);
+                    clock.set_state(now, PlaybackState::Paused);
+                    current_audio_generation = current_audio_generation.wrapping_add(1);
+                    let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                    let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
+                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
                     let _ = event_tx.send(UiEvent::CoverArtDiscovered(None));
-                    last_published_snapshot.playback_state &= !(SNAPSHOT_FLAG_LOCAL_READY
-                        | SNAPSHOT_FLAG_LOOP_ENABLED
-                        | SNAPSHOT_FLAG_GATE_BLOCKED);
-                    if let Some(ref mut sess) = session {
-                        perform_session_seek(
-                            sess,
-                            0,
-                            false,
-                            &clock,
-                            &video_ring,
-                            &mut overflow_frame,
-                            &audio_tx,
-                            &mut current_audio_generation,
-                            audio_delay_ms,
-                            subtitle_delay_ms,
-                            &event_tx,
-                            &exchange,
-                            &mut last_published_snapshot,
-                            Some(&command_rx),
-                            Some(&mut deferred_commands),
-                            Some(&running),
-                        );
-                    } else {
-                        clock.seek_to(0.0, now);
-                        clock.set_state(now, PlaybackState::Paused);
-                        overflow_frame = None;
-                        current_audio_generation = current_audio_generation.wrapping_add(1);
-                        let _ = audio_tx.send(AudioWorkerCommand::Reset);
-                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                        let mut snap = last_published_snapshot;
-                        snap.media_position_pts = 0;
-                        snap.playback_state =
-                            (snap.playback_state & !0xFF) | PLAYBACK_STATE_PAUSED;
-                        last_published_snapshot = snap;
-                        exchange.publish(snap);
-                    }
+                    let mut snap = last_published_snapshot;
+                    snap.monotonic_timestamp = worker_start.elapsed().as_nanos() as u64;
+                    snap.media_position_pts = 0;
+                    snap.media_duration_pts = 0;
+                    snap.playback_state = (snap.playback_state
+                        & !(0xFF
+                            | SNAPSHOT_FLAG_LOCAL_READY
+                            | SNAPSHOT_FLAG_LOOP_ENABLED
+                            | SNAPSHOT_FLAG_GATE_BLOCKED))
+                        | PLAYBACK_STATE_PAUSED;
+                    last_published_snapshot = snap;
+                    exchange.publish(snap);
                     if let WatchPartyRole::Host {
                         server,
                         pending_commit_unpause_ms,
@@ -4350,6 +4502,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 barrier_committed: false,
                                 room_sequence: 1,
                             };
+                            host_peers_awaiting_new_file_ready.clear();
 
                             broadcast_local_peer_status(
                                 session.is_some(),
@@ -4444,6 +4597,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     initial_sync_locked: false,
                                     last_pll_update: now,
                                 };
+                                host_peers_awaiting_new_file_ready.clear();
                                 client_initial_connected_announced = false;
                                 client_connect_addr = addr;
                                 resume_tracker.set_in_party(true);
@@ -4532,6 +4686,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         WatchPartyRole::None => {}
                     }
                     party_role = WatchPartyRole::None;
+                    host_peers_awaiting_new_file_ready.clear();
                     nat_keepalive = None;
                     nat_mux = None;
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
@@ -4853,33 +5008,23 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let tx = event_tx.clone();
                     let existing_mux = nat_mux.clone();
                     thread::spawn(move || {
-                        let temp_sock;
-                        let mux = match existing_mux {
-                            Some(m) => m,
-                            None => {
-                                temp_sock = match std::net::UdpSocket::bind("0.0.0.0:0") {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::NatReport {
-                                            kind: NatKind::Unknown,
-                                            public_addr: None,
-                                            error: Some(NatProbeError::Socket(e.to_string())),
-                                        });
-                                        return;
-                                    }
-                                };
-                                match NatMux::from_socket(&temp_sock) {
-                                    Ok(m) => m,
-                                    Err(e) => {
-                                        let _ = tx.send(UiEvent::NatReport {
-                                            kind: NatKind::Unknown,
-                                            public_addr: None,
-                                            error: Some(NatProbeError::Socket(e.to_string())),
-                                        });
-                                        return;
-                                    }
+                        // When probing before hosting/joining, bind a temporary socket (trying
+                        // the default host port first, falling back to ephemeral 0.0.0.0:0) AND
+                        // start its background reader thread via `NatMux::spawn_reader` so STUN
+                        // replies are actually read instead of timing out after 15 seconds.
+                        let (mux, _reader_guard) = match existing_mux {
+                            Some(m) => (m, None),
+                            None => match create_pre_host_stun_mux(Some(DEFAULT_WATCH_PARTY_PORT)) {
+                                Ok((m, guard)) => (m, Some(guard)),
+                                Err(e) => {
+                                    let _ = tx.send(UiEvent::NatReport {
+                                        kind: NatKind::Unknown,
+                                        public_addr: None,
+                                        error: Some(NatProbeError::Socket(e.to_string())),
+                                    });
+                                    return;
                                 }
-                            }
+                            },
                         };
                         let r = mux.detect_named(&DEFAULT_STUN_SERVERS, &StunConfig::default());
                         let kind = match r.mapping {
@@ -5172,11 +5317,17 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 room_sequence,
             } => {
                 // Poll incoming UDP datagrams
-                while let Ok(Some((_, sender_addr))) = server.poll_and_process() {
+                while let Ok(Some((pkt, sender_addr))) = server.poll_and_process() {
                     did_work = true;
                     client_names
                         .entry(sender_addr)
                         .or_insert_with(|| format!("Peer-{}", sender_addr.port()));
+                    if matches!(
+                        pkt.payload,
+                        PacketPayload::PeerStatus(ref status) if status.has_media && status.is_ready
+                    ) {
+                        host_peers_awaiting_new_file_ready.remove(&sender_addr);
+                    }
                 }
 
                 // Immediately push cached host status + peer statuses + room state to new joiners
@@ -5239,25 +5390,33 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         }
                         PeerControlAction::Play => {
                             auto_paused_for_buffering = false;
-                            let unready_exists = !force_play
-                                && (!local_ready
-                                    || session.is_none()
-                                    || !server.are_all_users_ready());
+                            let mut unready: Vec<String> = Vec::new();
+                            if !local_ready || session.is_none() {
+                                unready.push(local_username.clone());
+                            }
+                            for (c_addr, c_sess) in server.clients() {
+                                if !is_host_peer_effectively_ready(
+                                    c_addr,
+                                    c_sess.has_media,
+                                    c_sess.is_user_ready,
+                                    &host_peers_awaiting_new_file_ready,
+                                ) {
+                                    let name = if !c_sess.username.is_empty() {
+                                        c_sess.username.clone()
+                                    } else {
+                                        client_names
+                                            .get(c_addr)
+                                            .cloned()
+                                            .unwrap_or_else(|| format!("Peer-{}", c_sess.client_id))
+                                    };
+                                    unready.push(name);
+                                }
+                            }
+                            let unready_exists = !force_play && !unready.is_empty();
                             if unready_exists {
                                 clock.set_state(ctrl_now, PlaybackState::Paused);
                                 let _ = audio_tx.send(AudioWorkerCommand::Pause);
                                 gate_blocked = true;
-                                let unready: Vec<String> = server
-                                    .get_unready_clients()
-                                    .into_iter()
-                                    .map(|(cid, uname)| {
-                                        if uname.is_empty() {
-                                            format!("Peer-{}", cid)
-                                        } else {
-                                            uname
-                                        }
-                                    })
-                                    .collect();
                                 let msg = RoomAnnouncement::gate_waiting(&unready);
                                 let _ = event_tx.send(UiEvent::UnpauseBlocked {
                                     unready_peers: unready,
@@ -5378,6 +5537,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 // Prune stale / disconnected peers
                 server.prune_stale();
                 for departed in server.drain_departed_peers() {
+                    host_peers_awaiting_new_file_ready.remove(&departed.addr);
                     let departed_name = client_names
                         .remove(&departed.addr)
                         .filter(|n| !n.is_empty())
@@ -5532,7 +5692,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 } else {
                                     None
                                 },
-                                client_session.is_user_ready,
+                                client_session.is_user_ready
+                                    && !host_peers_awaiting_new_file_ready.contains(addr),
                                 peer_hash,
                             ));
                         }
@@ -5588,7 +5749,17 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 // Process WP3 client connection state machine events
                 let now_conn = Instant::now();
                 let mut reset_party_to_none = false;
-                let mut promoted_host_role: Option<WatchPartyRole> = None;
+                struct PendingHostPromotion {
+                    client_local_port: Option<u16>,
+                    fallback_host_port: u16,
+                    room_name: String,
+                    local_username: String,
+                    crypto: Option<Arc<RoomCryptoSession>>,
+                    timeline: MigrationTimelineSnapshot,
+                    now_conn: Instant,
+                    current_pts: u64,
+                }
+                let mut pending_host_promotion: Option<PendingHostPromotion> = None;
                 for ev in client.poll_connection_events() {
                     match ev {
                         ConnectionEvent::StateChanged(ClientConnectionState::Connecting) => {
@@ -5722,145 +5893,24 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     timeline,
                                 ) {
                                     HostLostDecision::PromoteToHost { timeline, .. } => {
-                                        let preferred_port = client.host_addr().port();
-                                        #[cfg(target_os = "linux")]
-                                        let bind_res = HostServer::bind(format!(
-                                            "[::]:{}",
-                                            preferred_port
-                                        ))
-                                        .or_else(|_| {
-                                            HostServer::bind(format!("0.0.0.0:{}", preferred_port))
-                                        })
-                                        .or_else(|_| HostServer::bind("0.0.0.0:0"));
-                                        #[cfg(not(target_os = "linux"))]
-                                        let bind_res =
-                                            HostServer::bind(format!("0.0.0.0:{}", preferred_port))
-                                                .or_else(|_| HostServer::bind("0.0.0.0:0"));
-
-                                        match bind_res {
-                                            Ok(mut server) => {
-                                                let bound_port = server
-                                                    .local_addr()
-                                                    .map(|a| a.port())
-                                                    .unwrap_or(preferred_port);
-                                                server.set_crypto(crypto.clone());
-                                                server.seed_from_migration(&timeline);
-                                                nat_keepalive = None;
-                                                if let Ok(mux) = NatMux::from_socket(server.socket())
-                                                {
-                                                    server.set_datagram_interceptor(Some(
-                                                        Box::new(mux.interceptor()),
-                                                    ));
-                                                    nat_mux = Some(mux);
-                                                } else {
-                                                    nat_mux = None;
-                                                }
-                                                let dur_ms = session.as_ref().map(|s| s.duration_ms);
-                                                server.set_host_peer_status(
-                                                    PeerStatusPayload::with_hash(
-                                                        0,
-                                                        session.is_some(),
-                                                        local_ready,
-                                                        dur_ms.unwrap_or(0),
-                                                        current_file_size,
-                                                        local_username.clone(),
-                                                        current_file_name
-                                                            .clone()
-                                                            .unwrap_or_default(),
-                                                        current_media_hash,
-                                                    ),
-                                                );
-                                                let _ = event_tx.send(UiEvent::RoomMembersUpdated(
-                                                    vec![RoomMember::with_media(
-                                                        local_username.clone(),
-                                                        true,
-                                                        true,
-                                                        0.0,
-                                                        current_file_name.clone(),
-                                                        dur_ms,
-                                                        if session.is_some() {
-                                                            Some(current_file_size)
-                                                        } else {
-                                                            None
-                                                        },
-                                                        local_ready,
-                                                    )],
-                                                ));
-                                                let _ = event_tx.send(
-                                                    UiEvent::PartyConnectionState {
-                                                        state: PartyConnectionState::Connected,
-                                                    },
-                                                );
-                                                let promo_msg = "👑 Promoted to room host";
-                                                let _ = event_tx.send(UiEvent::HudNotification {
-                                                    text: promo_msg.to_string(),
-                                                    timestamp: now_conn,
-                                                });
-                                                let wall_ms = SystemTime::now()
-                                                    .duration_since(UNIX_EPOCH)
-                                                    .map(|d| d.as_millis() as u64)
-                                                    .unwrap_or(0);
-                                                let rec = ChatRecord::new_text(
-                                                    wall_ms,
-                                                    current_pts,
-                                                    [0u8; 16],
-                                                    "System".to_string(),
-                                                    promo_msg,
-                                                );
-                                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
-
-                                                promoted_host_role = Some(WatchPartyRole::Host {
-                                                    server,
-                                                    _room: room_name.clone(),
-                                                    local_username: local_username.clone(),
-                                                    client_names: HashMap::new(),
-                                                    last_state_broadcast: now_conn,
-                                                    last_member_update: now_conn,
-                                                    last_peer_count: 0,
-                                                    last_probe_sent: now_conn,
-                                                    upnp_rx: None,
-                                                    upnp_guard: None,
-                                                    last_upnp_error: None,
-                                                    last_upnp_poll: now_conn,
-                                                    upnp_port: bound_port,
-                                                    _crypto: crypto.clone(),
-                                                    pending_commit_unpause_ms: None,
-                                                    barrier_committed: false,
-                                                    room_sequence: 1u64.max(
-                                                        timeline.last_room_sequence.saturating_add(1),
-                                                    ),
-                                                });
-                                            }
-                                            Err(bind_err) => {
-                                                let msg = format!(
-                                                    "Host lost — host promotion failed ({bind_err}); returned to solo playback."
-                                                );
-                                                let _ = event_tx.send(UiEvent::HudNotification {
-                                                    text: msg.clone(),
-                                                    timestamp: now_conn,
-                                                });
-                                                let wall_ms = SystemTime::now()
-                                                    .duration_since(UNIX_EPOCH)
-                                                    .map(|d| d.as_millis() as u64)
-                                                    .unwrap_or(0);
-                                                let rec = ChatRecord::new_text(
-                                                    wall_ms,
-                                                    current_pts,
-                                                    [0u8; 16],
-                                                    "System".to_string(),
-                                                    &msg,
-                                                );
-                                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
-                                                let _ = event_tx.send(
-                                                    UiEvent::PartyConnectionState {
-                                                        state: PartyConnectionState::Failed {
-                                                            reason: PartyFailReason::HostLost,
-                                                        },
-                                                    },
-                                                );
-                                                reset_party_to_none = true;
-                                            }
-                                        }
+                                        // Defer HostServer::bind until after the client socket
+                                        // (`party_role`, `nat_mux`, `nat_keepalive`) is dropped so
+                                        // we can reuse the client's exact local UDP port (matching
+                                        // peers' `observed_addr`).
+                                        pending_host_promotion = Some(PendingHostPromotion {
+                                            client_local_port: client
+                                                .local_addr()
+                                                .ok()
+                                                .map(|a| a.port()),
+                                            fallback_host_port: client.host_addr().port(),
+                                            room_name: room_name.clone(),
+                                            local_username: local_username.clone(),
+                                            crypto: crypto.clone(),
+                                            timeline,
+                                            now_conn,
+                                            current_pts,
+                                        });
+                                        break;
                                     }
                                     HostLostDecision::ReconnectToNewHost {
                                         new_host_addr,
@@ -5955,32 +6005,192 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         ConnectionEvent::StateChanged(ClientConnectionState::Idle) => {}
                     }
                 }
-                if let Some(new_host) = promoted_host_role {
-                    party_role = new_host;
-                    gate_blocked = false;
-                    auto_paused_for_buffering = false;
-                    if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
-                        last_sent_barrier_active = false;
-                        last_sent_buffering_peers.clear();
-                        let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
-                            barrier_countdown: None,
-                            buffering_peers: Vec::new(),
-                        });
+                if let Some(promo) = pending_host_promotion {
+                    // Drop the departing client socket, keepalive, and NAT mux FIRST so the
+                    // client's local UDP port is immediately reusable by `HostServer::bind`.
+                    nat_keepalive = None;
+                    nat_mux = None;
+                    party_role = WatchPartyRole::None;
+                    host_peers_awaiting_new_file_ready.clear();
+
+                    match bind_promoted_host_server(
+                        promo.client_local_port,
+                        promo.fallback_host_port,
+                    ) {
+                        Ok(mut server) => {
+                            let bound_port = server
+                                .local_addr()
+                                .map(|a| a.port())
+                                .unwrap_or_else(|_| {
+                                    promo.client_local_port.unwrap_or(promo.fallback_host_port)
+                                });
+                            server.set_crypto(promo.crypto.clone());
+                            server.seed_from_migration(&promo.timeline);
+                            if let Ok(mux) = NatMux::from_socket(server.socket()) {
+                                server.set_datagram_interceptor(Some(Box::new(mux.interceptor())));
+                                nat_mux = Some(mux);
+                            }
+                            // Spawn background UPnP port mapping on the promoted host's bound port.
+                            let upnp_rx = Some(spawn_upnp_mapping(bound_port));
+                            // Restore nominal speed (clearing any active client PLL micro-speed).
+                            clock.reanchor(promo.now_conn, speed);
+                            let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
+
+                            let dur_ms = session.as_ref().map(|s| s.duration_ms);
+                            server.set_host_peer_status(PeerStatusPayload::with_hash(
+                                0,
+                                session.is_some(),
+                                local_ready,
+                                dur_ms.unwrap_or(0),
+                                current_file_size,
+                                promo.local_username.clone(),
+                                current_file_name.clone().unwrap_or_default(),
+                                current_media_hash,
+                            ));
+                            let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![
+                                RoomMember::with_media(
+                                    promo.local_username.clone(),
+                                    true,
+                                    true,
+                                    0.0,
+                                    current_file_name.clone(),
+                                    dur_ms,
+                                    if session.is_some() {
+                                        Some(current_file_size)
+                                    } else {
+                                        None
+                                    },
+                                    local_ready,
+                                ),
+                            ]));
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Connected,
+                            });
+                            let promo_msg = "👑 Promoted to room host";
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: promo_msg.to_string(),
+                                timestamp: promo.now_conn,
+                            });
+                            let wall_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let rec = ChatRecord::new_text(
+                                wall_ms,
+                                promo.current_pts,
+                                [0u8; 16],
+                                "System".to_string(),
+                                promo_msg,
+                            );
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+
+                            party_role = WatchPartyRole::Host {
+                                server,
+                                _room: promo.room_name,
+                                local_username: promo.local_username,
+                                client_names: HashMap::new(),
+                                last_state_broadcast: promo.now_conn,
+                                last_member_update: promo.now_conn,
+                                last_peer_count: 0,
+                                last_probe_sent: promo.now_conn,
+                                upnp_rx,
+                                upnp_guard: None,
+                                last_upnp_error: None,
+                                last_upnp_poll: promo.now_conn,
+                                upnp_port: bound_port,
+                                _crypto: promo.crypto,
+                                pending_commit_unpause_ms: None,
+                                barrier_committed: false,
+                                room_sequence: 1u64
+                                    .max(promo.timeline.last_room_sequence.saturating_add(1)),
+                            };
+                            gate_blocked = false;
+                            auto_paused_for_buffering = false;
+                            if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
+                                last_sent_barrier_active = false;
+                                last_sent_buffering_peers.clear();
+                                let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                                    barrier_countdown: None,
+                                    buffering_peers: Vec::new(),
+                                });
+                            }
+                            broadcast_local_peer_status(
+                                session.is_some(),
+                                local_ready,
+                                dur_ms.unwrap_or(0),
+                                current_file_size,
+                                current_file_name.as_deref().unwrap_or(""),
+                                current_media_hash,
+                                &mut party_role,
+                            );
+                            continue;
+                        }
+                        Err(bind_err) => {
+                            let msg = format!(
+                                "Host lost — host promotion failed ({bind_err}); returned to solo playback."
+                            );
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.clone(),
+                                timestamp: promo.now_conn,
+                            });
+                            let wall_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let rec = ChatRecord::new_text(
+                                wall_ms,
+                                promo.current_pts,
+                                [0u8; 16],
+                                "System".to_string(),
+                                &msg,
+                            );
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Failed {
+                                    reason: PartyFailReason::HostLost,
+                                },
+                            });
+                            // Restore nominal playback speed and solo UI state.
+                            let disconnect_now = Instant::now();
+                            clock.reanchor(disconnect_now, speed);
+                            let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
+                            if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
+                                last_sent_barrier_active = false;
+                                last_sent_buffering_peers.clear();
+                                let _ = event_tx.send(UiEvent::WatchPartyTelemetryUpdated {
+                                    barrier_countdown: None,
+                                    buffering_peers: Vec::new(),
+                                });
+                            }
+                            resume_tracker.set_in_party(false);
+                            gate_blocked = false;
+                            auto_paused_for_buffering = false;
+                            let local_name =
+                                std::env::var("USER").unwrap_or_else(|_| "You".to_string());
+                            let dur_ms = session.as_ref().map(|s| s.duration_ms);
+                            let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![
+                                RoomMember::with_media(
+                                    local_name,
+                                    true,
+                                    false,
+                                    0.0,
+                                    current_file_name.clone(),
+                                    dur_ms,
+                                    if session.is_some() {
+                                        Some(current_file_size)
+                                    } else {
+                                        None
+                                    },
+                                    local_ready,
+                                ),
+                            ]));
+                            continue;
+                        }
                     }
-                    let dur_ms = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
-                    broadcast_local_peer_status(
-                        session.is_some(),
-                        local_ready,
-                        dur_ms,
-                        current_file_size,
-                        current_file_name.as_deref().unwrap_or(""),
-                        current_media_hash,
-                        &mut party_role,
-                    );
-                    continue;
                 }
                 if reset_party_to_none {
                     party_role = WatchPartyRole::None;
+                    host_peers_awaiting_new_file_ready.clear();
                     nat_keepalive = None;
                     nat_mux = None;
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
@@ -6365,72 +6575,104 @@ pub fn run_playback_worker_with_hw_and_dirs(
             let dur_ms = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
             let mut is_playing = clock.is_playing();
 
-            // EOF handling: loop back to 0 if repeat enabled, else auto-pause and notify UI
-            if dur_ms > 0 && current_pts_ms >= dur_ms as f64 {
-                if is_loop_enabled {
-                    if let Some(ref mut sess) = session {
-                        video_ring_starved_since = None;
-                        is_video_buffering = false;
-                        perform_session_seek(
-                            sess,
-                            0,
-                            is_playing,
-                            &clock,
-                            &video_ring,
-                            &mut overflow_frame,
-                            &audio_tx,
-                            &mut current_audio_generation,
-                            audio_delay_ms,
-                            subtitle_delay_ms,
-                            &event_tx,
-                            &exchange,
-                            &mut last_published_snapshot,
-                            Some(&command_rx),
-                            Some(&mut deferred_commands),
-                            Some(&running),
-                        );
-                    } else {
-                        clock.seek_to(0.0, now);
-                    }
-                    current_pts_ms = 0.0;
-                    if let WatchPartyRole::Host {
-                        server,
-                        room_sequence,
-                        ..
-                    } = &mut party_role
-                    {
-                        server.set_media_state(0, speed, false);
-                        broadcast_host_room_state(server, room_sequence);
-                    }
-                } else {
-                    current_pts_ms = dur_ms as f64;
-                    if is_playing {
-                        auto_paused_for_buffering = false;
-                        clock.seek_to(dur_ms as f64, now);
-                        clock.set_state(now, PlaybackState::Paused);
-                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                        is_playing = false;
-                        let eof_mem = current_file_memory(
-                            &session,
-                            audio_delay_ms,
-                            subtitle_delay_ms,
-                            &current_aspect,
-                        );
-                        resume_tracker.on_stop(
-                            dur_ms,
-                            &eof_mem,
-                            true,
-                            worker_start.elapsed().as_millis() as u64,
-                        );
-                        let _ = event_tx.send(UiEvent::PlaybackEofReached);
+            // EOF handling: wait for buffered video frames to drain (and support duration_ms == 0
+            // streams via demuxer EOF + empty ring), while preventing WatchPartyRole::Client from
+            // independently looping or advancing the playlist.
+            let (demux_eof, has_video_track, video_drained) = match session.as_ref() {
+                Some(s) => (
+                    s.eof_reached,
+                    s.video_track_id.is_some(),
+                    video_ring.is_empty()
+                        && s.pending_video_packets.is_empty()
+                        && s.unsent_video_packet.is_none(),
+                ),
+                None => (false, false, true),
+            };
+            if session.is_some()
+                && is_playback_eof_reached(
+                    dur_ms,
+                    current_pts_ms,
+                    demux_eof,
+                    has_video_track,
+                    video_drained,
+                    overflow_frame.is_some(),
+                )
+            {
+                let is_party_client = matches!(party_role, WatchPartyRole::Client { .. });
+                match resolve_eof_action(is_party_client, is_loop_enabled) {
+                    EofAction::LoopToStart => {
+                        if let Some(ref mut sess) = session {
+                            video_ring_starved_since = None;
+                            is_video_buffering = false;
+                            perform_session_seek(
+                                sess,
+                                0,
+                                is_playing,
+                                &clock,
+                                &video_ring,
+                                &mut overflow_frame,
+                                &audio_tx,
+                                &mut current_audio_generation,
+                                audio_delay_ms,
+                                subtitle_delay_ms,
+                                &event_tx,
+                                &exchange,
+                                &mut last_published_snapshot,
+                                Some(&command_rx),
+                                Some(&mut deferred_commands),
+                                Some(&running),
+                            );
+                        } else {
+                            clock.seek_to(0.0, now);
+                        }
+                        current_pts_ms = 0.0;
                         if let WatchPartyRole::Host {
                             server,
                             room_sequence,
                             ..
                         } = &mut party_role
                         {
-                            server.set_media_state(dur_ms, 1.0, true);
+                            server.set_media_state(0, speed, false);
                             broadcast_host_room_state(server, room_sequence);
+                        }
+                    }
+                    EofAction::PauseAndNotifyUi | EofAction::PauseOnlyForPartyClient => {
+                        let eof_pos_ms = if dur_ms > 0 {
+                            current_pts_ms = dur_ms as f64;
+                            dur_ms
+                        } else {
+                            current_pts_ms.max(0.0) as u64
+                        };
+                        if is_playing {
+                            auto_paused_for_buffering = false;
+                            clock.seek_to(eof_pos_ms as f64, now);
+                            clock.set_state(now, PlaybackState::Paused);
+                            let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                            is_playing = false;
+                            let eof_mem = current_file_memory(
+                                &session,
+                                audio_delay_ms,
+                                subtitle_delay_ms,
+                                &current_aspect,
+                            );
+                            resume_tracker.on_stop(
+                                eof_pos_ms,
+                                &eof_mem,
+                                true,
+                                worker_start.elapsed().as_millis() as u64,
+                            );
+                            if !is_party_client {
+                                let _ = event_tx.send(UiEvent::PlaybackEofReached);
+                            }
+                            if let WatchPartyRole::Host {
+                                server,
+                                room_sequence,
+                                ..
+                            } = &mut party_role
+                            {
+                                server.set_media_state(eof_pos_ms, 1.0, true);
+                                broadcast_host_room_state(server, room_sequence);
+                            }
                         }
                     }
                 }
@@ -6456,8 +6698,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     let local_dur = session.as_ref().map(|s| s.duration_ms);
                     let local_file = current_file_name.as_deref();
 
-                    for client_sess in server.clients().values() {
-                        if client_sess.is_user_ready && client_sess.has_media {
+                    for (addr, client_sess) in server.clients() {
+                        if is_host_peer_effectively_ready(
+                            addr,
+                            client_sess.has_media,
+                            client_sess.is_user_ready,
+                            &host_peers_awaiting_new_file_ready,
+                        ) {
                             ready_count = ready_count.saturating_add(1);
                         }
                         if client_sess.has_media {
