@@ -13,5 +13,5 @@ pub use audio_pacer::{AudioPacer, AudioPacerStats, AudioTimingAction};
 pub use error::{BufferFullError, ClockError};
 pub use master_clock::{MasterClock, PlaybackState, PresentationAction};
 pub use reorder::PresentationReorderBuffer;
-pub use spsc::{CacheAligned, SpscRingBuffer};
+pub use spsc::{CacheAligned, SpscConsumer, SpscProducer, SpscRingBuffer};
 

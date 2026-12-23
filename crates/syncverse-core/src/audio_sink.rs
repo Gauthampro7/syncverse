@@ -107,6 +107,17 @@ pub trait AudioSink: Send {
     fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
         Ok(false)
     }
+
+    /// Switches live audio output to the named device, or to the system default when
+    /// `device_name` is `None` or empty.
+    ///
+    /// Preserves current volume, mute, and pause state across the switch. Returns `Ok(true)`
+    /// if a new hardware output stream was opened, `Ok(false)` on sinks that do not support
+    /// live device switching (e.g. [`NullAudioSink`] / [`PipeAudioSink`]), or `Err` if the
+    /// requested device could not be found or opened.
+    fn switch_device(&mut self, _device_name: Option<&str>) -> Result<bool, AudioSinkError> {
+        Ok(false)
+    }
 }
 
 /// Shared lock-free ring buffer and atomic control state between [`CpalAudioSink`] and its
@@ -645,12 +656,62 @@ impl CpalAudioSink {
         Self::with_config(48_000, 2)
     }
 
+    /// Opens a specific output audio device by name (or the system default when `name` is `None`
+    /// or blank) configured for 48 kHz stereo `f32` PCM input.
+    pub fn with_device_name(name: Option<&str>) -> Result<Self, AudioSinkError> {
+        Self::with_config_and_device(48_000, 2, name)
+    }
+
     /// Opens the default output audio device adapting from `(sample_rate, channels)` input PCM.
     pub fn with_config(sample_rate: u32, channels: u16) -> Result<Self, AudioSinkError> {
+        Self::with_config_and_device(sample_rate, channels, None)
+    }
+
+    /// Resolves a CPAL output device by exact or case-insensitive name, or returns the default
+    /// output device when `device_name` is `None` or whitespace-only.
+    fn resolve_output_device(device_name: Option<&str>) -> Result<cpal::Device, AudioSinkError> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or_else(|| {
-            CoreError::Runtime("No default CPAL output audio device available".into())
+        let requested = device_name.map(str::trim).filter(|s| !s.is_empty());
+
+        let Some(target_name) = requested else {
+            return host.default_output_device().ok_or_else(|| {
+                CoreError::Runtime("No default CPAL output audio device available".into())
+            });
+        };
+
+        let devices = host.output_devices().map_err(|e| {
+            CoreError::Runtime(format!("Failed to enumerate CPAL output audio devices: {e}"))
         })?;
+
+        let mut ci_match: Option<cpal::Device> = None;
+        for device in devices {
+            let Ok(desc) = device.description() else {
+                continue;
+            };
+            let candidate = desc.name().trim();
+            if candidate == target_name {
+                return Ok(device);
+            }
+            if ci_match.is_none() && candidate.eq_ignore_ascii_case(target_name) {
+                ci_match = Some(device);
+            }
+        }
+
+        ci_match.ok_or_else(|| {
+            CoreError::Runtime(format!(
+                "CPAL output audio device not found: '{target_name}'"
+            ))
+        })
+    }
+
+    /// Opens a specific output audio device (or default when `device_name` is `None`) adapting
+    /// from `(sample_rate, channels)` input PCM.
+    pub fn with_config_and_device(
+        sample_rate: u32,
+        channels: u16,
+        device_name: Option<&str>,
+    ) -> Result<Self, AudioSinkError> {
+        let device = Self::resolve_output_device(device_name)?;
 
         let device_name = device
             .description()
@@ -994,6 +1055,74 @@ impl CpalAudioSink {
         self.sample_format_label = sample_format_label;
         Ok(true)
     }
+
+    /// Switches live audio playback to `device_name` (or the system default when `None` or blank)
+    /// without restarting the player.
+    ///
+    /// Preserves the current volume, mute, and pause states across the device transition.
+    /// Resolves and negotiates the target device before releasing the current stream so an
+    /// invalid device name leaves existing playback untouched.
+    pub fn switch_device(&mut self, device_name: Option<&str>) -> Result<bool, AudioSinkError> {
+        let device = Self::resolve_output_device(device_name)?;
+
+        let resolved_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "default".to_string());
+
+        let input_rate = self.engine.input_sample_rate;
+        let input_channels = self.engine.input_channels;
+        let (stream_config, sample_format, estimated_hw_frames) =
+            Self::negotiate_config(&device, input_rate, input_channels)?;
+
+        let mut new_engine = CpalRingEngine::new(
+            input_rate,
+            input_channels,
+            stream_config.sample_rate,
+            stream_config.channels,
+            estimated_hw_frames,
+        )?;
+
+        // Preserve user audio control state across live device switch.
+        new_engine.shared.volume_bits.store(
+            self.engine.shared.volume_bits.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.muted.store(
+            self.engine.shared.muted.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.paused.store(
+            self.engine.shared.paused.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+
+        // Release the previous stream before starting the new one so exclusive ALSA/WASAPI
+        // backends do not reject reopening the same or shared hardware device.
+        self.stream = None;
+
+        let (stream, actual_hw_frames) = Self::build_and_start_stream(
+            &device,
+            stream_config,
+            sample_format,
+            estimated_hw_frames,
+            Arc::clone(&new_engine.shared),
+        )?;
+        new_engine.hw_buffer_frames = actual_hw_frames;
+
+        let sample_format_label = match sample_format {
+            SampleFormat::F32 => "f32",
+            SampleFormat::I16 => "i16",
+            SampleFormat::U16 => "u16",
+            _ => "other",
+        };
+
+        self.engine = new_engine;
+        self.stream = Some(stream);
+        self.device_name = resolved_name;
+        self.sample_format_label = sample_format_label;
+        Ok(true)
+    }
 }
 
 impl AudioSink for CpalAudioSink {
@@ -1053,6 +1182,10 @@ impl AudioSink for CpalAudioSink {
 
     fn try_reopen_device(&mut self) -> Result<bool, AudioSinkError> {
         CpalAudioSink::try_reopen_device(self)
+    }
+
+    fn switch_device(&mut self, device_name: Option<&str>) -> Result<bool, AudioSinkError> {
+        CpalAudioSink::switch_device(self, device_name)
     }
 }
 
@@ -1459,6 +1592,13 @@ impl AudioSink for AutoAudioSink {
             Self::Pipe(_) | Self::Null(_) => Ok(false),
         }
     }
+
+    fn switch_device(&mut self, device_name: Option<&str>) -> Result<bool, AudioSinkError> {
+        match self {
+            Self::Cpal(c) => c.switch_device(device_name),
+            Self::Pipe(_) | Self::Null(_) => Ok(false),
+        }
+    }
 }
 
 /// Enumerates the human-readable names of available CPAL audio output devices on the host.
@@ -1841,9 +1981,18 @@ mod tests {
             "unexpected error message: {err}"
         );
 
-        // Default AudioSink health/reopen behavior for NullAudioSink and AutoAudioSink::new_null()
+        // Default AudioSink health/reopen/switch_device behavior for NullAudioSink and AutoAudioSink::new_null()
         let mut null_sink = AutoAudioSink::new_null();
         assert!(null_sink.is_device_healthy());
         assert!(!null_sink.try_reopen_device().unwrap());
+        assert!(!null_sink.switch_device(None).unwrap());
+        assert!(!null_sink.switch_device(Some("Built-in Audio")).unwrap());
+
+        let mut direct_null = NullAudioSink::default_48k_stereo();
+        assert!(!direct_null.switch_device(Some("Headphones")).unwrap());
+
+        // Requesting a nonexistent CPAL output device must return a clean error without panicking
+        let missing = CpalAudioSink::with_device_name(Some("__nonexistent_syncverse_test_device__"));
+        assert!(missing.is_err());
     }
 }

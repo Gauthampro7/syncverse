@@ -6,6 +6,8 @@ use std::sync::atomic::{fence, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Orde
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::spsc::CacheAligned;
+
 /// Operational playback state of the media player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -74,7 +76,7 @@ pub struct MasterClock {
     speed_bits: AtomicU64,
     state: AtomicU8,
     seek_generation: AtomicU64,
-    audio_latency_ns: AtomicU64,
+    audio_latency_ns: CacheAligned<AtomicU64>,
 }
 
 /// Minimum permitted playback speed ratio for [`MasterClock`].
@@ -125,7 +127,7 @@ impl MasterClock {
             speed_bits: AtomicU64::new(safe_speed.to_bits()),
             state: AtomicU8::new(initial_state.to_u8()),
             seek_generation: AtomicU64::new(0),
-            audio_latency_ns: AtomicU64::new(0),
+            audio_latency_ns: CacheAligned(AtomicU64::new(0)),
         }
     }
 
@@ -229,13 +231,14 @@ impl MasterClock {
     #[inline]
     pub fn set_audio_latency_ms(&self, latency_ms: u64) {
         self.audio_latency_ns
+            .0
             .store(latency_ms.saturating_mul(1_000_000), Ordering::Release);
     }
 
     /// Returns the currently configured hardware audio output latency in milliseconds.
     #[inline]
     pub fn audio_latency_ms(&self) -> u64 {
-        self.audio_latency_ns.load(Ordering::Acquire) / 1_000_000
+        self.audio_latency_ns.0.load(Ordering::Acquire) / 1_000_000
     }
 
     /// Returns the current media presentation timestamp in whole milliseconds at `now`.
@@ -364,7 +367,8 @@ impl MasterClock {
         frame_pts_ms: u64,
         now: Instant,
     ) -> PresentationAction {
-        let audio_latency_ms = (self.audio_latency_ns.load(Ordering::Acquire) as f64) / 1_000_000.0;
+        let audio_latency_ms =
+            (self.audio_latency_ns.0.load(Ordering::Acquire) as f64) / 1_000_000.0;
         let (pts, speed) = self.current_pts_and_speed(now);
         let master_pts = pts - audio_latency_ms;
         let delta_ms = (frame_pts_ms as f64) - master_pts;
@@ -700,5 +704,16 @@ mod tests {
             // 5. Presentation timing must never panic on any state
             let _ = clock.evaluate_presentation_timing(pts_after_play as u64 + 50, t);
         }
+    }
+
+    #[test]
+    fn test_audio_latency_cache_line_isolation() {
+        let clock = MasterClock::new(0.0, 1.0, PlaybackState::Playing);
+        let seq_addr = &clock.seq as *const _ as usize;
+        let latency_addr = &clock.audio_latency_ns as *const _ as usize;
+        assert!(
+            seq_addr.abs_diff(latency_addr) >= 128,
+            "audio_latency_ns must be isolated on its own 128-byte cache line from seq"
+        );
     }
 }
