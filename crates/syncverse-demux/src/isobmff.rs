@@ -1147,6 +1147,8 @@ impl Demuxer for IsoBmffDemuxer {
             duration_ms: None,
             is_keyframe,
             data: payload,
+            skip_samples: 0,
+            discard_padding: 0,
         };
 
         track.advance_sample(sample_size_u64);

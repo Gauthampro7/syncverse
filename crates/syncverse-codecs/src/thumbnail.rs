@@ -248,12 +248,128 @@ struct ThumbnailScalerKey {
     color_range: ffmpeg::color::Range,
 }
 
+/// Snaps an arbitrary clockwise rotation angle in degrees to `0`, `90`, `180`, or `270`.
+#[inline]
+pub fn normalize_thumbnail_rotation(rotation_deg: i32) -> i32 {
+    let snapped = ((rotation_deg.rem_euclid(360) + 45) / 90) * 90;
+    snapped % 360
+}
+
+/// Rotates a tightly packed 32-bit RGBA image buffer clockwise by `rotation_deg` (`0`, `90`,
+/// `180`, or `270` degrees), returning `(new_width, new_height, rotated_rgba)`.
+pub fn rotate_rgba_cw(rgba: &[u8], width: u32, height: u32, rotation_deg: i32) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    let rot = normalize_thumbnail_rotation(rotation_deg);
+    if rot == 0 || w == 0 || h == 0 || rgba.len() < expected {
+        return (width, height, rgba.to_vec());
+    }
+
+    match rot {
+        90 => {
+            let out_w = h;
+            let out_h = w;
+            let mut out = vec![0u8; expected];
+            for y in 0..h {
+                let dst_x = h - 1 - y;
+                for x in 0..w {
+                    let src_off = (y * w + x) * 4;
+                    let dst_off = (x * out_w + dst_x) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (out_w as u32, out_h as u32, out)
+        }
+        180 => {
+            let mut out = vec![0u8; expected];
+            for y in 0..h {
+                let dst_y = h - 1 - y;
+                for x in 0..w {
+                    let dst_x = w - 1 - x;
+                    let src_off = (y * w + x) * 4;
+                    let dst_off = (dst_y * w + dst_x) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (width, height, out)
+        }
+        270 => {
+            let out_w = h;
+            let out_h = w;
+            let mut out = vec![0u8; expected];
+            for y in 0..h {
+                for x in 0..w {
+                    let dst_y = w - 1 - x;
+                    let src_off = (y * w + x) * 4;
+                    let dst_off = (dst_y * out_w + y) * 4;
+                    out[dst_off..dst_off + 4].copy_from_slice(&rgba[src_off..src_off + 4]);
+                }
+            }
+            (out_w as u32, out_h as u32, out)
+        }
+        _ => (width, height, rgba.to_vec()),
+    }
+}
+
+/// Extracts normalized clockwise display rotation (`0`, `90`, `180`, `270`) from a video stream's
+/// `AV_PKT_DATA_DISPLAYMATRIX` side data or legacy `"rotate"` metadata tag.
+fn extract_stream_rotation_deg(stream: &ffmpeg::Stream<'_>) -> i32 {
+    let params = stream.parameters();
+    // SAFETY: `params.as_ptr()` points to a valid `AVCodecParameters` owned by `stream`;
+    // `coded_side_data` and `sd.data` are checked non-null and length-validated before copying.
+    let matrix_rot = unsafe {
+        let raw = params.as_ptr();
+        if !raw.is_null() && !(*raw).coded_side_data.is_null() && (*raw).nb_coded_side_data > 0 {
+            let sd = ffmpeg::ffi::av_packet_side_data_get(
+                (*raw).coded_side_data,
+                (*raw).nb_coded_side_data,
+                ffmpeg::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+            );
+            if !sd.is_null()
+                && !(*sd).data.is_null()
+                && (*sd).size >= 9 * std::mem::size_of::<i32>()
+            {
+                let mut matrix = [0i32; 9];
+                std::ptr::copy_nonoverlapping(
+                    (*sd).data,
+                    matrix.as_mut_ptr() as *mut u8,
+                    9 * std::mem::size_of::<i32>(),
+                );
+                let ccw = ffmpeg::ffi::av_display_rotation_get(matrix.as_ptr());
+                if ccw.is_finite() {
+                    Some(normalize_thumbnail_rotation((-ccw).round() as i32))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some(rot) = matrix_rot {
+        return rot;
+    }
+
+    stream
+        .metadata()
+        .get("rotate")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|deg| deg.is_finite())
+        .map(|deg| normalize_thumbnail_rotation(deg.round() as i32))
+        .unwrap_or(0)
+}
+
 /// Dedicated keyframe-only (`AVDISCARD_NONKEY`) FFmpeg thumbnail decoder for a single media file.
 pub struct ThumbnailDecoder {
     ictx: ffmpeg::format::context::Input,
     video_stream_index: usize,
     time_base: ffmpeg::Rational,
     start_time_us: i64,
+    rotation_deg: i32,
     decoder: ffmpeg::decoder::Video,
     scaler: Option<(ThumbnailScalerKey, ScalerContext)>,
     max_width: u32,
@@ -274,7 +390,7 @@ impl ThumbnailDecoder {
             .map_err(|e| ThumbnailError::Open(e.to_string()))?;
 
         // Select the primary video stream, skipping album-art ATTACHED_PIC streams.
-        let (video_stream_index, time_base, raw_start, video_params) = {
+        let (video_stream_index, time_base, raw_start, rotation_deg, video_params) = {
             let video_stream = ictx
                 .streams()
                 .find(|s| {
@@ -288,6 +404,7 @@ impl ThumbnailDecoder {
                 video_stream.index(),
                 video_stream.time_base(),
                 video_stream.start_time(),
+                extract_stream_rotation_deg(&video_stream),
                 video_stream.parameters(),
             )
         };
@@ -295,16 +412,17 @@ impl ThumbnailDecoder {
         // Discard all non-video streams at the demuxer level so hover seeks never demux or
         // allocate audio, PGS bitmap subtitle, or attachment packets.
         // SAFETY: `ictx.as_mut_ptr()` returns a valid, non-null `AVFormatContext` owned by `ictx`.
-        // `nb_streams` bounds the `streams` pointer array, and each non-null entry points to a
-        // valid `AVStream` owned by `ictx`.
+        // We check `streams` non-null and `nb_streams` bounds before indexing `streams[i]`.
         unsafe {
             let raw_ctx = ictx.as_mut_ptr();
-            let nb_streams = (*raw_ctx).nb_streams as usize;
-            for i in 0..nb_streams {
-                if i != video_stream_index {
-                    let stream_ptr = *(*raw_ctx).streams.add(i);
-                    if !stream_ptr.is_null() {
-                        (*stream_ptr).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+            if !raw_ctx.is_null() && !(*raw_ctx).streams.is_null() {
+                let nb_streams = (*raw_ctx).nb_streams as usize;
+                for i in 0..nb_streams {
+                    if i != video_stream_index {
+                        let stream_ptr = *(*raw_ctx).streams.add(i);
+                        if !stream_ptr.is_null() {
+                            (*stream_ptr).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                        }
                     }
                 }
             }
@@ -340,6 +458,7 @@ impl ThumbnailDecoder {
             video_stream_index,
             time_base,
             start_time_us,
+            rotation_deg,
             decoder,
             scaler: None,
             max_width: max_width.max(1),
@@ -411,8 +530,13 @@ impl ThumbnailDecoder {
                 None
             }
         };
+        let (bound_w, bound_h) = if self.rotation_deg == 90 || self.rotation_deg == 270 {
+            (self.max_height, self.max_width)
+        } else {
+            (self.max_width, self.max_height)
+        };
         let (dst_w, dst_h) =
-            compute_thumbnail_dimensions(src_w, src_h, sar, self.max_width, self.max_height);
+            compute_thumbnail_dimensions(src_w, src_h, sar, bound_w, bound_h);
 
         let color_space = decoded.color_space();
         let color_range = decoded.color_range();
@@ -516,11 +640,17 @@ impl ThumbnailDecoder {
             })
             .unwrap_or(target_pts_ms);
 
+        let (final_w, final_h, final_rgba) = if self.rotation_deg != 0 {
+            rotate_rgba_cw(&rgba, dst_w, dst_h, self.rotation_deg)
+        } else {
+            (dst_w, dst_h, rgba)
+        };
+
         Ok(ThumbnailFrame {
             pts_ms,
-            width: dst_w,
-            height: dst_h,
-            rgba,
+            width: final_w,
+            height: final_h,
+            rgba: final_rgba,
         })
     }
 }
@@ -776,6 +906,43 @@ mod tests {
             compute_thumbnail_dimensions(120, 120, Some((4, 3)), 160, 90),
             (120, 90)
         );
+    }
+
+    #[test]
+    fn test_rotate_rgba_cw_90_180_270() {
+        // 3x2 image with 6 distinct RGBA pixels:
+        // Row 0: A(1), B(2), C(3)
+        // Row 1: D(4), E(5), F(6)
+        let src: Vec<u8> = [1u8, 2, 3, 4, 5, 6]
+            .into_iter()
+            .flat_map(|v| [v, 0, 0, 255])
+            .collect();
+
+        // 90° CW -> 2x3:
+        // Row 0: D(4), A(1)
+        // Row 1: E(5), B(2)
+        // Row 2: F(6), C(3)
+        let (w90, h90, r90) = rotate_rgba_cw(&src, 3, 2, 90);
+        assert_eq!((w90, h90), (2, 3));
+        let reds90: Vec<u8> = r90.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        assert_eq!(reds90, vec![4, 1, 5, 2, 6, 3]);
+
+        // 180° -> 3x2:
+        // Row 0: F(6), E(5), D(4)
+        // Row 1: C(3), B(2), A(1)
+        let (w180, h180, r180) = rotate_rgba_cw(&src, 3, 2, 180);
+        assert_eq!((w180, h180), (3, 2));
+        let reds180: Vec<u8> = r180.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        assert_eq!(reds180, vec![6, 5, 4, 3, 2, 1]);
+
+        // 270° CW -> 2x3:
+        // Row 0: C(3), F(6)
+        // Row 1: B(2), E(5)
+        // Row 2: A(1), D(4)
+        let (w270, h270, r270) = rotate_rgba_cw(&src, 3, 2, 270);
+        assert_eq!((w270, h270), (2, 3));
+        let reds270: Vec<u8> = r270.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        assert_eq!(reds270, vec![3, 6, 2, 5, 1, 4]);
     }
 
     #[test]

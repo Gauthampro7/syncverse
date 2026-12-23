@@ -184,7 +184,7 @@ impl ContainerInfo {
 }
 
 /// A demuxed raw media packet extracted from a container.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DemuxPacket {
     /// ID of the track this packet belongs to.
     pub track_id: u64,
@@ -200,6 +200,10 @@ pub struct DemuxPacket {
     pub is_keyframe: bool,
     /// Raw compressed bitstream payload.
     pub data: Vec<u8>,
+    /// Number of leading decoded audio samples to skip (from `AV_PKT_DATA_SKIP_SAMPLES`).
+    pub skip_samples: u32,
+    /// Number of trailing decoded audio samples to discard (from `AV_PKT_DATA_SKIP_SAMPLES`).
+    pub discard_padding: u32,
 }
 
 /// Trait implemented by pure-Rust container demuxers.

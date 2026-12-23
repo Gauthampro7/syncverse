@@ -3,6 +3,7 @@
 use syncverse_common::subtitles::SubtitleCue;
 use syncverse_common::time::MediaTime;
 
+use crate::subtitles::style::parse_ass_styled_text;
 use crate::subtitles::SubtitleParseError;
 
 /// Strips ASS style override tags (`{\...}`), suppresses vector drawing payloads (`\p1`..`\p0`/`\r`),
@@ -184,12 +185,8 @@ pub fn parse_ass_dialogue_line(
         return None;
     }
 
-    let cleaned_text = clean_ass_text(fields[text_col]);
-    if cleaned_text.is_empty() {
-        return None;
-    }
-
-    Some(SubtitleCue::new(start, end, cleaned_text))
+    let styled = parse_ass_styled_text(fields[text_col]);
+    styled.into_cue(start, end)
 }
 
 /// Splits a string by comma up to `n - 1` times, returning at most `n` slices.
@@ -300,6 +297,9 @@ Dialogue: 0,0:01:26.10,0:01:28.00,Default,,0,0,0,,Second dialogue with, embedded
         assert_eq!(cues[0].start, MediaTime::from_millis(80500));
         assert_eq!(cues[0].end, MediaTime::from_millis(83750));
         assert_eq!(cues[0].text, "Hello, world!\nThis is line two.");
+        assert_eq!(cues[0].style_spans.len(), 1);
+        assert!(cues[0].style_spans[0].bold);
+        assert_eq!(cues[0].alignment, Some(2));
 
         assert_eq!(cues[1].start, MediaTime::from_millis(86100));
         assert_eq!(cues[1].end, MediaTime::from_millis(88000));

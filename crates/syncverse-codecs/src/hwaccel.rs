@@ -50,14 +50,17 @@ pub enum HwdecPolicy {
     /// Software decode only (default in v0.5.0).
     #[default]
     Off,
-    /// Try VA-API; silently use software when unavailable.
+    /// Try the platform-preferred hardware backend (VA-API on Linux, D3D11VA on Windows);
+    /// silently use software when unavailable.
     Auto,
     /// User explicitly asked for VA-API; fall back to software but report it loudly.
     Vaapi,
+    /// User explicitly asked for Windows D3D11VA; fall back to software but report it loudly.
+    D3d11va,
 }
 
 impl HwdecPolicy {
-    /// Parses `off|auto|vaapi` (ASCII case-insensitive, surrounding whitespace ignored).
+    /// Parses `off|auto|vaapi|d3d11va` (ASCII case-insensitive, surrounding whitespace ignored).
     ///
     /// # Errors
     /// [`HwdecPolicyError::Unknown`] for any other value.
@@ -66,6 +69,7 @@ impl HwdecPolicy {
             "off" | "none" | "no" | "0" | "false" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
             "vaapi" | "va-api" => Ok(Self::Vaapi),
+            "d3d11va" | "d3d11" => Ok(Self::D3d11va),
             _ => Err(HwdecPolicyError::Unknown {
                 value: value.to_string(),
             }),
@@ -77,17 +81,18 @@ impl HwdecPolicy {
         self != Self::Off
     }
 
-    /// Returns `true` when the user explicitly demanded VA-API (`vaapi`).
+    /// Returns `true` when the user explicitly demanded a hardware backend (`vaapi` or `d3d11va`).
     pub fn is_explicit(self) -> bool {
-        self == Self::Vaapi
+        matches!(self, Self::Vaapi | Self::D3d11va)
     }
 
-    /// Canonical lowercase name (`off`, `auto`, `vaapi`).
+    /// Canonical lowercase name (`off`, `auto`, `vaapi`, `d3d11va`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Auto => "auto",
             Self::Vaapi => "vaapi",
+            Self::D3d11va => "d3d11va",
         }
     }
 }
@@ -101,8 +106,8 @@ impl fmt::Display for HwdecPolicy {
 /// Error parsing a hardware decode policy string.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum HwdecPolicyError {
-    /// The value is not one of `off`, `auto`, `vaapi`.
-    #[error("unknown hwdec policy '{value}' (expected off, auto or vaapi)")]
+    /// The value is not one of `off`, `auto`, `vaapi`, `d3d11va`.
+    #[error("unknown hwdec policy '{value}' (expected off, auto, vaapi or d3d11va)")]
     Unknown {
         /// The rejected input.
         value: String,
@@ -234,7 +239,7 @@ impl HwAccelBackend {
     }
 
     /// Maps this backend to its corresponding FFmpeg `AVHWDeviceType`, if hardware-backed.
-    fn ffmpeg_device_type(self) -> Option<ffmpeg::ffi::AVHWDeviceType> {
+    pub(crate) fn ffmpeg_device_type(self) -> Option<ffmpeg::ffi::AVHWDeviceType> {
         use ffmpeg::ffi::AVHWDeviceType as T;
         match self {
             Self::VaApi => Some(T::AV_HWDEVICE_TYPE_VAAPI),
@@ -243,6 +248,17 @@ impl HwAccelBackend {
             Self::Cuda => Some(T::AV_HWDEVICE_TYPE_CUDA),
             Self::VideoToolbox => Some(T::AV_HWDEVICE_TYPE_VIDEOTOOLBOX),
             Self::Software => None,
+        }
+    }
+
+    /// Maps this backend to its corresponding FFmpeg hardware surface `AVPixelFormat`, if supported
+    /// by Syncverse's hardware readback pipeline.
+    pub(crate) fn ffmpeg_pixel_format(self) -> Option<ffmpeg::ffi::AVPixelFormat> {
+        use ffmpeg::ffi::AVPixelFormat as P;
+        match self {
+            Self::VaApi => Some(P::AV_PIX_FMT_VAAPI),
+            Self::D3d11va => Some(P::AV_PIX_FMT_D3D11),
+            _ => None,
         }
     }
 }
@@ -462,21 +478,33 @@ pub fn probe_available_backends() -> Vec<HwAccelProbeResult> {
                 }
             }
             HwAccelBackend::D3d11va => {
-                let available = cfg!(target_os = "windows")
+                let compiled = cfg!(target_os = "windows")
                     && backend
                         .ffmpeg_device_type()
                         .map(ffmpeg_has_hwdevice_type)
                         .unwrap_or(false);
-                let detail = if available {
-                    "Windows D3D11VA backend available".to_string()
+                if compiled {
+                    match HwDeviceContext::open_d3d11va(None) {
+                        Ok(_) => HwAccelProbeResult {
+                            backend,
+                            available: true,
+                            device_path: None,
+                            detail: "Windows D3D11VA device ready".to_string(),
+                        },
+                        Err(err) => HwAccelProbeResult {
+                            backend,
+                            available: false,
+                            device_path: None,
+                            detail: err.to_string(),
+                        },
+                    }
                 } else {
-                    "D3D11VA unavailable on this platform or FFmpeg build".to_string()
-                };
-                HwAccelProbeResult {
-                    backend,
-                    available,
-                    device_path: None,
-                    detail,
+                    HwAccelProbeResult {
+                        backend,
+                        available: false,
+                        device_path: None,
+                        detail: "D3D11VA unavailable on this platform or FFmpeg build".to_string(),
+                    }
                 }
             }
             HwAccelBackend::VideoToolbox => {
@@ -518,24 +546,30 @@ pub fn preferred_available_backend(results: &[HwAccelProbeResult]) -> HwAccelBac
 pub enum DecoderBackend {
     /// FFmpeg software decoder (frame-threaded).
     Software,
-    /// VA-API hardware decode with CPU readback.
+    /// Linux VA-API hardware decode with CPU readback.
     Vaapi {
         /// DRM render node the device was opened on.
+        device: PathBuf,
+    },
+    /// Windows Direct3D 11 Video Acceleration (D3D11VA) hardware decode with CPU readback.
+    D3d11va {
+        /// D3D11 adapter identifier or `"default"` when auto-selected.
         device: PathBuf,
     },
 }
 
 impl DecoderBackend {
-    /// Returns `true` for [`DecoderBackend::Vaapi`].
+    /// Returns `true` for hardware-accelerated backends ([`DecoderBackend::Vaapi`] or [`DecoderBackend::D3d11va`]).
     pub fn is_hardware(&self) -> bool {
-        matches!(self, Self::Vaapi { .. })
+        matches!(self, Self::Vaapi { .. } | Self::D3d11va { .. })
     }
 
-    /// Short label for UI / media info, e.g. `"VA-API"` or `"software"`.
+    /// Short label for UI / media info, e.g. `"VA-API"`, `"D3D11VA"`, or `"software"`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Software => "software",
             Self::Vaapi { .. } => "VA-API",
+            Self::D3d11va { .. } => "D3D11VA",
         }
     }
 }
@@ -545,6 +579,7 @@ impl fmt::Display for DecoderBackend {
         match self {
             Self::Software => f.write_str("software"),
             Self::Vaapi { device } => write!(f, "VA-API ({})", device.display()),
+            Self::D3d11va { device } => write!(f, "D3D11VA ({})", device.display()),
         }
     }
 }
@@ -552,25 +587,25 @@ impl fmt::Display for DecoderBackend {
 /// Why a requested hardware decode session ended up (or switched to) software decode.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum HwFallbackReason {
-    /// The VA-API device could not be opened (missing node, no permission, no driver).
-    #[error("VA-API device {} could not be opened (ffmpeg error {code})", device.display())]
+    /// The hardware device could not be opened (missing node/adapter, no permission, no driver).
+    #[error("hardware decode device {} could not be opened (ffmpeg error {code})", device.display())]
     DeviceOpenFailed {
-        /// Device path tried last (`"auto"` when no render node exists).
+        /// Device path or adapter tried last (`"auto"` / `"default"` when auto-probed).
         device: PathBuf,
         /// Negative FFmpeg/`errno` style error code.
         code: i32,
     },
-    /// FFmpeg's decoder for this codec has no VA-API device-context hardware configuration.
-    #[error("codec {codec} has no VA-API hardware decoder")]
+    /// FFmpeg's decoder for this codec has no compatible device-context hardware configuration.
+    #[error("codec {codec} has no hardware decoder for the selected backend")]
     CodecUnsupported {
         /// Codec name.
         codec: String,
     },
-    /// The driver rejected the stream profile / level / bit depth (e.g. AV1 on older Intel).
-    #[error("VA-API driver does not support this stream profile")]
+    /// The driver rejected the stream profile / level / bit depth (e.g. AV1 on older GPUs).
+    #[error("hardware driver does not support this stream profile")]
     ProfileUnsupported,
-    /// `get_format` was offered no VA-API surface format at all.
-    #[error("decoder offered no VA-API pixel format")]
+    /// `get_format` was offered no compatible hardware surface format at all.
+    #[error("decoder offered no compatible hardware pixel format")]
     NoHwPixelFormat,
     /// Opening the codec context with the hardware device attached failed.
     #[error("opening the hardware codec context failed (ffmpeg error {code})")]
@@ -595,13 +630,14 @@ pub enum HwFallbackReason {
 /// Consecutive decode errors tolerated on the hardware path before falling back.
 pub const MAX_CONSECUTIVE_HW_ERRORS: u32 = 8;
 
-/// RAII owner of a VA-API `AVHWDeviceContext` reference.
+/// RAII owner of a hardware `AVHWDeviceContext` reference (VA-API on Linux, D3D11VA on Windows).
 ///
 /// Dropping unrefs the underlying `AVBufferRef`. Codec contexts take their own reference, so a
 /// decoder keeps working even if this wrapper is dropped first.
 pub struct HwDeviceContext {
     buf: *mut ffmpeg::ffi::AVBufferRef,
     path: PathBuf,
+    backend: HwAccelBackend,
 }
 
 // SAFETY: `AVBufferRef` reference counting is atomic and this wrapper never mutates the
@@ -614,6 +650,7 @@ unsafe impl Sync for HwDeviceContext {}
 impl fmt::Debug for HwDeviceContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HwDeviceContext")
+            .field("backend", &self.backend)
             .field("path", &self.path)
             .finish()
     }
@@ -671,12 +708,87 @@ impl HwDeviceContext {
         Ok(Self {
             buf,
             path: path.to_path_buf(),
+            backend: HwAccelBackend::VaApi,
         })
     }
 
-    /// Device path this context was opened on.
+    /// Opens a Windows D3D11VA hardware device context (`AV_HWDEVICE_TYPE_D3D11VA`).
+    ///
+    /// When `adapter` is `None`, FFmpeg selects the system default Direct3D 11 adapter (`NULL`).
+    /// When `Some(adapter)` is supplied, its UTF-8/OS string representation (e.g. `"0"`) is passed
+    /// to `av_hwdevice_ctx_create`.
+    ///
+    /// # Errors
+    /// [`HwFallbackReason::DeviceOpenFailed`] if D3D11VA is unavailable or device creation fails.
+    pub fn open_d3d11va(adapter: Option<&Path>) -> Result<Self, HwFallbackReason> {
+        let display_path = adapter
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("default"));
+        let fail = |code: i32| HwFallbackReason::DeviceOpenFailed {
+            device: display_path.clone(),
+            code,
+        };
+        if !ffmpeg_has_hwdevice_type(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA) {
+            return Err(fail(-38)); // -ENOSYS: D3D11VA not compiled into FFmpeg
+        }
+        let c_adapter = match adapter {
+            Some(p) => Some(CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| fail(-22))?),
+            None => None,
+        };
+        let dev_ptr = c_adapter
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr());
+        let mut buf: *mut ffmpeg::ffi::AVBufferRef = std::ptr::null_mut();
+        // SAFETY: `buf` is a valid out-pointer; `dev_ptr` is either NULL (selects default D3D11
+        // adapter) or a valid NUL-terminated CString living for the duration of this call; opts is
+        // NULL and flags are 0.
+        let ret = unsafe {
+            ffmpeg::ffi::av_hwdevice_ctx_create(
+                &mut buf,
+                ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                dev_ptr,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ret < 0 || buf.is_null() {
+            return Err(fail(if ret < 0 { ret } else { -12 }));
+        }
+        Ok(Self {
+            buf,
+            path: display_path,
+            backend: HwAccelBackend::D3d11va,
+        })
+    }
+
+    /// Device path or adapter label this context was opened on.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Hardware backend family backing this device context (`VaApi` or `D3d11va`).
+    pub fn backend(&self) -> HwAccelBackend {
+        self.backend
+    }
+
+    /// FFmpeg hardware surface pixel format produced by decoders attached to this device.
+    pub(crate) fn hw_pix_fmt(&self) -> ffmpeg::ffi::AVPixelFormat {
+        self.backend
+            .ffmpeg_pixel_format()
+            .unwrap_or(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI)
+    }
+
+    /// Converts this device context into its corresponding [`DecoderBackend`] descriptor.
+    pub(crate) fn to_decoder_backend(&self) -> DecoderBackend {
+        match self.backend {
+            HwAccelBackend::VaApi => DecoderBackend::Vaapi {
+                device: self.path.clone(),
+            },
+            HwAccelBackend::D3d11va => DecoderBackend::D3d11va {
+                device: self.path.clone(),
+            },
+            _ => DecoderBackend::Software,
+        }
     }
 
     /// Returns a new `AVBufferRef` reference owned by the caller (handed to FFmpeg).
@@ -695,14 +807,31 @@ impl Drop for HwDeviceContext {
 }
 
 /// `get_format` negotiation outcome shared between the C callback and the decoder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct HwNegotiation {
-    chose_vaapi: AtomicBool,
+    /// Target hardware pixel format requested during `get_format` (e.g. `AV_PIX_FMT_VAAPI` or `AV_PIX_FMT_D3D11`).
+    target_pix_fmt: ffmpeg::ffi::AVPixelFormat,
+    chose_hw: AtomicBool,
     /// 0 = none, 1 = no hw format offered, 2 = profile unsupported.
     failure: AtomicU8,
 }
 
+impl Default for HwNegotiation {
+    fn default() -> Self {
+        Self::new(ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI)
+    }
+}
+
 impl HwNegotiation {
+    /// Creates a new negotiation tracker for `target_pix_fmt`.
+    pub(crate) fn new(target_pix_fmt: ffmpeg::ffi::AVPixelFormat) -> Self {
+        Self {
+            target_pix_fmt,
+            chose_hw: AtomicBool::new(false),
+            failure: AtomicU8::new(0),
+        }
+    }
+
     /// Takes a pending negotiation failure, if any.
     pub(crate) fn take_failure(&self) -> Option<HwFallbackReason> {
         match self.failure.swap(0, Ordering::AcqRel) {
@@ -713,15 +842,17 @@ impl HwNegotiation {
     }
 }
 
-/// `AVCodecContext::get_format` callback selecting `AV_PIX_FMT_VAAPI` when offered.
+/// Generalized `AVCodecContext::get_format` callback selecting the hardware surface pixel format
+/// configured in `(*ctx).opaque` (`AV_PIX_FMT_VAAPI` on Linux, `AV_PIX_FMT_D3D11` on Windows)
+/// when offered by FFmpeg.
 ///
-/// FFmpeg calls this again without the VA-API entry when the hwaccel failed to initialise
-/// (driver rejects profile), which is how `ProfileUnsupported` is detected.
+/// FFmpeg calls this again without the hardware surface format when the hwaccel fails to
+/// initialise (driver rejects profile/bit-depth), which is how `ProfileUnsupported` is detected.
 ///
 /// # Safety
 /// Must only be installed on a codec context whose `opaque` points to a live [`HwNegotiation`]
 /// (or is NULL). `fmts` must be an `AV_PIX_FMT_NONE`-terminated list, as FFmpeg guarantees.
-pub(crate) unsafe extern "C" fn vaapi_get_format(
+pub(crate) unsafe extern "C" fn hw_get_format(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
     fmts: *const ffmpeg::ffi::AVPixelFormat,
 ) -> ffmpeg::ffi::AVPixelFormat {
@@ -738,12 +869,15 @@ pub(crate) unsafe extern "C" fn vaapi_get_format(
         } else {
             (*ctx).opaque as *const HwNegotiation
         };
-        let mut has_vaapi = false;
+        let target_fmt = neg
+            .as_ref()
+            .map_or(P::AV_PIX_FMT_VAAPI, |n| n.target_pix_fmt);
+        let mut has_hw = false;
         let mut first_sw = P::AV_PIX_FMT_NONE;
         let mut p = fmts;
         while *p != P::AV_PIX_FMT_NONE {
-            if *p == P::AV_PIX_FMT_VAAPI {
-                has_vaapi = true;
+            if *p == target_fmt {
+                has_hw = true;
             } else if first_sw == P::AV_PIX_FMT_NONE {
                 let desc = ffmpeg::ffi::av_pix_fmt_desc_get(*p);
                 let is_hw = !desc.is_null()
@@ -754,15 +888,15 @@ pub(crate) unsafe extern "C" fn vaapi_get_format(
             }
             p = p.add(1);
         }
-        if has_vaapi {
+        if has_hw {
             if let Some(n) = neg.as_ref() {
-                n.chose_vaapi.store(true, Ordering::Release);
+                n.chose_hw.store(true, Ordering::Release);
             }
-            return P::AV_PIX_FMT_VAAPI;
+            return target_fmt;
         }
         if let Some(n) = neg.as_ref() {
-            // VA-API absent: either never offered, or removed after hwaccel init failed.
-            let code = if n.chose_vaapi.load(Ordering::Acquire) { 2 } else { 1 };
+            // Target hardware format absent: either never offered, or removed after hwaccel init failed.
+            let code = if n.chose_hw.load(Ordering::Acquire) { 2 } else { 1 };
             n.failure.store(code, Ordering::Release);
         }
         if first_sw != P::AV_PIX_FMT_NONE {
@@ -773,8 +907,11 @@ pub(crate) unsafe extern "C" fn vaapi_get_format(
     }
 }
 
-/// Returns `true` if `codec` exposes a VA-API device-context hardware configuration.
-pub(crate) fn codec_has_vaapi_config(codec: &ffmpeg::Codec) -> bool {
+/// Returns `true` if `codec` exposes a device-context hardware configuration for `device_type`.
+pub(crate) fn codec_has_hw_config(
+    codec: &ffmpeg::Codec,
+    device_type: ffmpeg::ffi::AVHWDeviceType,
+) -> bool {
     let mut i = 0;
     loop {
         // SAFETY: `codec.as_ptr()` is a valid `AVCodec`; `avcodec_get_hw_config` returns NULL
@@ -786,12 +923,20 @@ pub(crate) fn codec_has_vaapi_config(codec: &ffmpeg::Codec) -> bool {
         // SAFETY: `cfg` is non-null static configuration data.
         let (methods, dev) = unsafe { ((*cfg).methods, (*cfg).device_type) };
         if methods & (ffmpeg::ffi::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0
-            && dev == ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+            && dev == device_type
         {
             return true;
         }
         i += 1;
     }
+}
+
+/// Returns `true` if `pix_fmt` is a hardware surface format handled by Syncverse (`VAAPI` or `D3D11`).
+#[inline]
+pub(crate) fn is_hw_surface_pixel_format(pix_fmt: ffmpeg::format::Pixel) -> bool {
+    let raw: ffmpeg::ffi::AVPixelFormat = pix_fmt.into();
+    raw == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
+        || raw == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11
 }
 
 /// Copies a hardware (`AV_PIX_FMT_VAAPI`) frame into system memory, preserving timestamps and
@@ -989,5 +1134,39 @@ mod tests {
             .find(|r| r.backend == HwAccelBackend::Software)
             .expect("Software backend must always be present");
         assert!(sw.available);
+    }
+
+    #[test]
+    fn test_d3d11va_policy_backend_and_get_format_negotiation() {
+        assert_eq!(HwdecPolicy::parse("d3d11va").unwrap(), HwdecPolicy::D3d11va);
+        assert_eq!(HwdecPolicy::parse(" D3D11 ").unwrap(), HwdecPolicy::D3d11va);
+        assert!(HwdecPolicy::D3d11va.is_enabled());
+        assert!(HwdecPolicy::D3d11va.is_explicit());
+        assert_eq!(HwdecPolicy::D3d11va.as_str(), "d3d11va");
+
+        let backend = DecoderBackend::D3d11va {
+            device: PathBuf::from("default"),
+        };
+        assert!(backend.is_hardware());
+        assert_eq!(backend.label(), "D3D11VA");
+        assert_eq!(backend.to_string(), "D3D11VA (default)");
+
+        // Verify generalized `hw_get_format` negotiates `AV_PIX_FMT_D3D11` and detects profile fallback.
+        use ffmpeg::ffi::AVPixelFormat as P;
+        let neg = HwNegotiation::new(P::AV_PIX_FMT_D3D11);
+        let mut fake_ctx: ffmpeg::ffi::AVCodecContext = unsafe { std::mem::zeroed() };
+        fake_ctx.opaque = (&neg as *const HwNegotiation) as *mut std::os::raw::c_void;
+
+        let offered_with_d3d11 = [P::AV_PIX_FMT_D3D11, P::AV_PIX_FMT_NV12, P::AV_PIX_FMT_NONE];
+        // SAFETY: `fake_ctx` has valid `opaque` pointing to `neg`, and `offered_with_d3d11` is NONE-terminated.
+        let picked = unsafe { hw_get_format(&mut fake_ctx, offered_with_d3d11.as_ptr()) };
+        assert_eq!(picked, P::AV_PIX_FMT_D3D11);
+        assert!(neg.take_failure().is_none());
+
+        // Second call without D3D11 simulates driver profile rejection -> falls back to NV12 and records ProfileUnsupported.
+        let offered_sw_only = [P::AV_PIX_FMT_NV12, P::AV_PIX_FMT_YUV420P, P::AV_PIX_FMT_NONE];
+        let fallback = unsafe { hw_get_format(&mut fake_ctx, offered_sw_only.as_ptr()) };
+        assert_eq!(fallback, P::AV_PIX_FMT_NV12);
+        assert_eq!(neg.take_failure(), Some(HwFallbackReason::ProfileUnsupported));
     }
 }

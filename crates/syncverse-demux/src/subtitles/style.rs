@@ -116,6 +116,38 @@ impl StyledSubtitleText {
     pub fn is_empty(&self) -> bool {
         self.spans.is_empty()
     }
+
+    /// Converts this parsed styled subtitle into a [`syncverse_common::subtitles::SubtitleCue`]
+    /// with populated `style_spans` and `alignment`, returning `None` if no visible text remains.
+    pub fn into_cue(
+        self,
+        start: syncverse_common::time::MediaTime,
+        end: syncverse_common::time::MediaTime,
+    ) -> Option<syncverse_common::subtitles::SubtitleCue> {
+        let text = self.plain_text();
+        if text.is_empty() {
+            return None;
+        }
+        let alignment = Some(self.alignment.to_ass_an());
+        let style_spans: Vec<syncverse_common::subtitles::SubtitleTextSpan> = self
+            .spans
+            .into_iter()
+            .map(|s| syncverse_common::subtitles::SubtitleTextSpan {
+                text: s.text,
+                bold: s.bold,
+                italic: s.italic,
+                underline: s.underline,
+                color_rgba: s.color_rgba,
+            })
+            .collect();
+        Some(syncverse_common::subtitles::SubtitleCue::new_styled(
+            start,
+            end,
+            text,
+            style_spans,
+            alignment,
+        ))
+    }
 }
 
 /// Internal active inline style state tracked while scanning subtitle tags.

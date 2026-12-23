@@ -3,6 +3,7 @@
 use syncverse_common::subtitles::SubtitleCue;
 use syncverse_common::time::MediaTime;
 
+use crate::subtitles::style::parse_srt_styled_text;
 use crate::subtitles::SubtitleParseError;
 
 /// Strips HTML-like formatting tags (`<...>`, `{...}`) and unescapes basic HTML entities.
@@ -181,12 +182,8 @@ fn process_srt_block(lines: &[&str]) -> Option<SubtitleCue> {
     }
 
     let raw_text = text_lines.join("\n");
-    let cleaned_text = clean_srt_text(&raw_text);
-    if cleaned_text.is_empty() {
-        return None;
-    }
-
-    Some(SubtitleCue::new(start, end, cleaned_text))
+    let styled = parse_srt_styled_text(&raw_text);
+    styled.into_cue(start, end)
 }
 
 #[cfg(test)]
@@ -224,6 +221,10 @@ with multiple lines
         assert_eq!(cues[0].end, MediaTime::from_millis(84456));
         assert_eq!(cues[0].text, "Important: <Tom & Jerry>");
         assert_eq!(cues[1].text, "Red Alert!");
+        assert!(cues[0].style_spans.iter().any(|s| s.bold && s.text.contains("Important:")));
+        assert_eq!(cues[1].style_spans.len(), 1);
+        assert_eq!(cues[1].style_spans[0].color_rgba, Some([255, 0, 0, 255]));
+        assert_eq!(cues[1].alignment, Some(2));
     }
 
     #[test]

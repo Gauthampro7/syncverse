@@ -24,8 +24,8 @@ use crate::frame::{
     VideoTransferFunction,
 };
 use crate::hwaccel::{
-    self, DecoderBackend, HwDeviceContext, HwFallbackReason, HwNegotiation, HwdecConfig,
-    MAX_CONSECUTIVE_HW_ERRORS,
+    self, DecoderBackend, HwAccelBackend, HwDeviceContext, HwFallbackReason, HwNegotiation,
+    HwdecConfig, HwdecPolicy, MAX_CONSECUTIVE_HW_ERRORS,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -160,9 +160,7 @@ impl UniversalVideoDecoder {
         let fallback_frame_duration_ms = Self::infer_frame_duration_ms(&decoder);
         decoder.set_packet_time_base(stream_time_base);
         let backend = match &hw {
-            Some(h) => DecoderBackend::Vaapi {
-                device: h.device.path().to_path_buf(),
-            },
+            Some(h) => h.device.to_decoder_backend(),
             None => DecoderBackend::Software,
         };
 
@@ -193,10 +191,14 @@ impl UniversalVideoDecoder {
         }
     }
 
-    /// Finds an FFmpeg decoder for `id` that exposes a VA-API hardware configuration. The default
-    /// decoder for a codec id may be a software-only wrapper (e.g. `libdav1d` for AV1), so all
-    /// registered decoders are scanned.
-    fn find_vaapi_decoder(id: ffmpeg::codec::Id) -> Option<ffmpeg::Codec> {
+    /// Finds an FFmpeg decoder for `id` that exposes a hardware configuration for `device_type`
+    /// (`AV_HWDEVICE_TYPE_VAAPI` or `AV_HWDEVICE_TYPE_D3D11VA`). The default decoder for a codec
+    /// id may be a software-only wrapper (e.g. `libdav1d` for AV1), so all registered decoders
+    /// are scanned.
+    fn find_hw_decoder(
+        id: ffmpeg::codec::Id,
+        device_type: ffmpeg::ffi::AVHWDeviceType,
+    ) -> Option<ffmpeg::Codec> {
         let mut iter: *mut std::os::raw::c_void = std::ptr::null_mut();
         loop {
             // SAFETY: `iter` is an opaque cursor owned by this loop and initialised to NULL, as
@@ -217,7 +219,7 @@ impl UniversalVideoDecoder {
             };
             if is_dec && ffmpeg::codec::Id::from(cid) == id {
                 if let Some(codec) = ffmpeg::decoder::find_by_name(&name) {
-                    if hwaccel::codec_has_vaapi_config(&codec) {
+                    if hwaccel::codec_has_hw_config(&codec, device_type) {
                         return Some(codec);
                     }
                 }
@@ -275,19 +277,35 @@ impl UniversalVideoDecoder {
 
                     if let Some(extra) = extra_slice {
                         if !extra.is_empty() {
-                            let padded_len =
-                                extra.len() + ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+                            let extra_size = std::os::raw::c_int::try_from(extra.len())
+                                .map_err(|_| {
+                                    CodecError::Decoder(format!(
+                                        "video extradata size {} exceeds c_int::MAX",
+                                        extra.len()
+                                    ))
+                                })?;
+                            let padded_len = extra
+                                .len()
+                                .checked_add(ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize)
+                                .ok_or_else(|| {
+                                    CodecError::Decoder(
+                                        "video extradata allocation size overflow".into(),
+                                    )
+                                })?;
                             let buf = ffmpeg::ffi::av_malloc(padded_len) as *mut u8;
-                            if !buf.is_null() {
-                                std::ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
-                                std::ptr::write_bytes(
-                                    buf.add(extra.len()),
-                                    0,
-                                    ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
-                                );
-                                (*raw).extradata = buf;
-                                (*raw).extradata_size = extra.len() as std::os::raw::c_int;
+                            if buf.is_null() {
+                                return Err(CodecError::Decoder(format!(
+                                    "av_malloc failed for {padded_len} bytes of video extradata"
+                                )));
                             }
+                            std::ptr::copy_nonoverlapping(extra.as_ptr(), buf, extra.len());
+                            std::ptr::write_bytes(
+                                buf.add(extra.len()),
+                                0,
+                                ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize,
+                            );
+                            (*raw).extradata = buf;
+                            (*raw).extradata_size = extra_size;
                         }
                     }
                 }
@@ -315,15 +333,14 @@ impl UniversalVideoDecoder {
         Ok(OpenedDecoder { decoder, time_base, start_time_us })
     }
 
-    /// Attempts to open a VA-API decoder on a single DRM render `node`.
-    fn open_hardware_on_node(
+    /// Opens a hardware-accelerated decoder attached to an already-opened [`HwDeviceContext`].
+    fn open_hardware_with_device(
         source: &DecoderSource,
-        node: &Path,
+        device: HwDeviceContext,
         codec: ffmpeg::Codec,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
         remaining_nodes: VecDeque<PathBuf>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
-        let device = HwDeviceContext::open_path(node)?;
         let (mut ctx, tb, start) = Self::create_context(source)
             .map_err(|_| HwFallbackReason::ContextOpenFailed { code: 0 })?;
         // Hardware decoders manage their own surface pool and ignore frame threading.
@@ -331,19 +348,19 @@ impl UniversalVideoDecoder {
             kind: ffmpeg::threading::Type::None,
             count: 1,
         });
-        let negotiation = Arc::new(HwNegotiation::default());
+        let negotiation = Arc::new(HwNegotiation::new(device.hw_pix_fmt()));
         // SAFETY: `ctx.as_mut_ptr()` is a valid, not-yet-opened AVCodecContext. `hw_device_ctx`
         // receives a fresh reference that FFmpeg unrefs when the context is freed. `opaque`
         // points into the `Arc<HwNegotiation>` which is moved into the returned `HwState` and
         // therefore outlives the codec context (the decoder field drops before `hw`).
-        // `vaapi_get_format` upholds the `get_format` contract.
+        // `hw_get_format` upholds the `get_format` contract.
         unsafe {
             let raw = ctx.as_mut_ptr();
             (*raw).hw_device_ctx = device.new_ref();
             if (*raw).hw_device_ctx.is_null() {
                 return Err(HwFallbackReason::ContextOpenFailed { code: -12 });
             }
-            (*raw).get_format = Some(hwaccel::vaapi_get_format);
+            (*raw).get_format = Some(hwaccel::hw_get_format);
             (*raw).opaque = Arc::as_ptr(&negotiation) as *mut std::os::raw::c_void;
             (*raw).extra_hw_frames = 4;
         }
@@ -373,21 +390,78 @@ impl UniversalVideoDecoder {
         ))
     }
 
-    /// Attempts to open a VA-API decoder for `source`, iterating across all candidate
-    /// `/dev/dri/renderD*` nodes on hybrid-GPU systems when a node fails with
-    /// `DeviceOpenFailed`, `ContextOpenFailed`, or `ProfileUnsupported`.
+    /// Attempts to open a VA-API decoder on a single DRM render `node`.
+    fn open_hardware_on_node(
+        source: &DecoderSource,
+        node: &Path,
+        codec: ffmpeg::Codec,
+        stream_timing: Option<(ffmpeg::Rational, i64)>,
+        remaining_nodes: VecDeque<PathBuf>,
+    ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
+        let device = HwDeviceContext::open_path(node)?;
+        Self::open_hardware_with_device(source, device, codec, stream_timing, remaining_nodes)
+    }
+
+    /// Resolves which hardware backend to attempt for `policy` on the current platform.
+    #[inline]
+    fn target_hw_backend(policy: HwdecPolicy) -> Option<HwAccelBackend> {
+        match policy {
+            HwdecPolicy::Off => None,
+            HwdecPolicy::Vaapi => Some(HwAccelBackend::VaApi),
+            HwdecPolicy::D3d11va => Some(HwAccelBackend::D3d11va),
+            HwdecPolicy::Auto => {
+                if cfg!(target_os = "windows") {
+                    Some(HwAccelBackend::D3d11va)
+                } else if cfg!(target_os = "linux") {
+                    Some(HwAccelBackend::VaApi)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Attempts to open a platform hardware decoder (VA-API on Linux, D3D11VA on Windows) for
+    /// `source`. On Linux hybrid-GPU systems, iterates across all candidate `/dev/dri/renderD*`
+    /// nodes when a node fails with `DeviceOpenFailed`, `ContextOpenFailed`, or `ProfileUnsupported`.
     fn open_hardware(
         source: &DecoderSource,
         config: &HwdecConfig,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
+        let target_backend = Self::target_hw_backend(config.policy).ok_or_else(|| {
+            HwFallbackReason::DeviceOpenFailed {
+                device: PathBuf::from("auto"),
+                code: -38,
+            }
+        })?;
+        let dev_type = target_backend.ffmpeg_device_type().ok_or_else(|| {
+            HwFallbackReason::DeviceOpenFailed {
+                device: PathBuf::from("auto"),
+                code: -38,
+            }
+        })?;
+
         let id = match source {
             DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
             DecoderSource::CodecId { id, .. } => *id,
         };
-        let codec = Self::find_vaapi_decoder(id).ok_or_else(|| HwFallbackReason::CodecUnsupported {
-            codec: format!("{id:?}"),
+        let codec = Self::find_hw_decoder(id, dev_type).ok_or_else(|| {
+            HwFallbackReason::CodecUnsupported {
+                codec: format!("{id:?}"),
+            }
         })?;
+
+        if target_backend == HwAccelBackend::D3d11va {
+            let device = HwDeviceContext::open_d3d11va(config.device.as_deref())?;
+            return Self::open_hardware_with_device(
+                source,
+                device,
+                codec,
+                stream_timing,
+                VecDeque::new(),
+            );
+        }
 
         let mut candidates = VecDeque::from(hwaccel::candidate_drm_render_nodes(
             config.device.as_deref(),
@@ -614,7 +688,10 @@ impl UniversalVideoDecoder {
             DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
             DecoderSource::CodecId { id, .. } => *id,
         };
-        let Some(codec) = Self::find_vaapi_decoder(id) else {
+        let Some(codec) = Self::find_hw_decoder(
+            id,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+        ) else {
             return false;
         };
         let timing = Some((self.stream_time_base, self.stream_start_time_us));
@@ -793,7 +870,10 @@ impl UniversalVideoDecoder {
         match res {
             Ok(()) => {
                 hw.consecutive_errors = 0;
-                if decoded.format() != ffmpeg::format::Pixel::VAAPI {
+                let expected_hw_fmt = ffmpeg::format::Pixel::from(hw.device.hw_pix_fmt());
+                if decoded.format() != expected_hw_fmt
+                    && !hwaccel::is_hw_surface_pixel_format(decoded.format())
+                {
                     // Decoder produced a software surface (negotiation chose a sw format).
                     return Ok(());
                 }
@@ -801,7 +881,14 @@ impl UniversalVideoDecoder {
                 hw.probation.clear();
                 hw.frames += 1;
                 if let Some(min_pts) = skip_before_ms {
-                    let raw = decoded.timestamp().or_else(|| decoded.pts());
+                    // Only skip the costly GPU->CPU readback when the frame carries a valid,
+                    // non-AV_NOPTS_VALUE timestamp strictly before the preroll window. Otherwise
+                    // `extract_frame_pts_ms` might synthesize a timestamp >= `min_pts`, which
+                    // would send an un-transferred hardware surface into `swscale`!
+                    let raw = decoded
+                        .timestamp()
+                        .filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE)
+                        .or_else(|| decoded.pts().filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE));
                     if let Some(raw) = raw {
                         if self.raw_pts_to_ms(raw) + 15 < min_pts {
                             return Ok(());
@@ -1161,6 +1248,16 @@ impl UniversalVideoDecoder {
                         if pts_ms + 15 < min_pts {
                             // Frame is before seek target: skip expensive pixel scaling/color conversion and keep draining
                             continue;
+                        }
+                    }
+                    // Defense-in-depth: never pass an un-transferred hardware surface into swscale.
+                    if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
+                        match hwaccel::transfer_to_system(&decoded) {
+                            Ok(sw) => decoded = sw,
+                            Err(code) => {
+                                let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
+                                continue;
+                            }
                         }
                     }
                     let rgba = self.scale_frame_to_rgba(&decoded, pts_ms, pool, generation)?;
@@ -1718,6 +1815,124 @@ impl UniversalVideoDecoder {
         self.map_frame_to_planar_internal(src, pts_ms, generation, Some(pool))
     }
 
+    /// Fast direct conversion from 10-bit tri-planar `YUV420P10LE` (LSB-aligned 10-bit samples in
+    /// little-endian `u16` across Y, U, V planes) into bi-planar `P010LE` (MSB-aligned 10-bit
+    /// samples `sample << 6` in little-endian `u16` across Y and interleaved UV planes), completely
+    /// bypassing CPU `swscale` for 10-bit software HEVC/AV1 decoding.
+    fn convert_yuv420p10le_to_p010le(
+        src: &ffmpeg::util::frame::Video,
+        out: &mut VideoFramePlanar,
+    ) -> Result<(), CodecError> {
+        let w = out.width as usize;
+        let h = out.height as usize;
+        let chroma_w = w.div_ceil(2);
+        let chroma_h = h.div_ceil(2);
+
+        let src_y = src.data(0);
+        let src_y_stride = src.stride(0);
+        let src_u = src.data(1);
+        let src_u_stride = src.stride(1);
+        let src_v = src.data(2);
+        let src_v_stride = src.stride(2);
+
+        let y_row_bytes = w
+            .checked_mul(2)
+            .ok_or_else(|| CodecError::Decoder("YUV420P10LE Y row byte overflow".into()))?;
+        let uv_src_row_bytes = chroma_w
+            .checked_mul(2)
+            .ok_or_else(|| CodecError::Decoder("YUV420P10LE chroma row byte overflow".into()))?;
+        let uv_dst_row_bytes = chroma_w
+            .checked_mul(4)
+            .ok_or_else(|| CodecError::Decoder("P010LE UV row byte overflow".into()))?;
+
+        if src_y_stride < y_row_bytes
+            || out.stride_y < y_row_bytes
+            || src_u_stride < uv_src_row_bytes
+            || src_v_stride < uv_src_row_bytes
+            || out.stride_uv < uv_dst_row_bytes
+        {
+            return Err(CodecError::Decoder(
+                "YUV420P10LE -> P010LE plane stride mismatch".into(),
+            ));
+        }
+
+        if h > 0 {
+            let needed_src_y = (h - 1)
+                .checked_mul(src_y_stride)
+                .and_then(|v| v.checked_add(y_row_bytes))
+                .ok_or_else(|| CodecError::Decoder("YUV420P10LE Y plane size overflow".into()))?;
+            let needed_dst_y = h
+                .checked_mul(out.stride_y)
+                .ok_or_else(|| CodecError::Decoder("P010LE Y plane size overflow".into()))?;
+            let dst_y = out.y_plane.as_mut_slice();
+            if src_y.len() < needed_src_y || dst_y.len() < needed_dst_y {
+                return Err(CodecError::Decoder(
+                    "YUV420P10LE -> P010LE Y plane buffer underflow".into(),
+                ));
+            }
+            for r in 0..h {
+                let s_row = &src_y[r * src_y_stride..r * src_y_stride + y_row_bytes];
+                let d_start = r * out.stride_y;
+                let d_row = &mut dst_y[d_start..d_start + y_row_bytes];
+                let (s_chunks, _) = s_row.as_chunks::<2>();
+                let (d_chunks, _) = d_row.as_chunks_mut::<2>();
+                for (s_px, d_px) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+                    let v = u16::from_le_bytes(*s_px) << 6;
+                    *d_px = v.to_le_bytes();
+                }
+                if out.stride_y > y_row_bytes {
+                    dst_y[d_start + y_row_bytes..d_start + out.stride_y].fill(0);
+                }
+            }
+        }
+
+        if chroma_h > 0 {
+            let needed_src_u = (chroma_h - 1)
+                .checked_mul(src_u_stride)
+                .and_then(|v| v.checked_add(uv_src_row_bytes))
+                .ok_or_else(|| CodecError::Decoder("YUV420P10LE U plane size overflow".into()))?;
+            let needed_src_v = (chroma_h - 1)
+                .checked_mul(src_v_stride)
+                .and_then(|v| v.checked_add(uv_src_row_bytes))
+                .ok_or_else(|| CodecError::Decoder("YUV420P10LE V plane size overflow".into()))?;
+            let needed_dst_uv = chroma_h
+                .checked_mul(out.stride_uv)
+                .ok_or_else(|| CodecError::Decoder("P010LE UV plane size overflow".into()))?;
+            let dst_uv = out.uv_plane.as_mut_slice();
+            if src_u.len() < needed_src_u
+                || src_v.len() < needed_src_v
+                || dst_uv.len() < needed_dst_uv
+            {
+                return Err(CodecError::Decoder(
+                    "YUV420P10LE -> P010LE chroma plane buffer underflow".into(),
+                ));
+            }
+            for r in 0..chroma_h {
+                let u_row = &src_u[r * src_u_stride..r * src_u_stride + uv_src_row_bytes];
+                let v_row = &src_v[r * src_v_stride..r * src_v_stride + uv_src_row_bytes];
+                let d_start = r * out.stride_uv;
+                let d_row = &mut dst_uv[d_start..d_start + uv_dst_row_bytes];
+                let (u_chunks, _) = u_row.as_chunks::<2>();
+                let (v_chunks, _) = v_row.as_chunks::<2>();
+                let (d_chunks, _) = d_row.as_chunks_mut::<4>();
+                for ((u_px, v_px), d_pair) in u_chunks
+                    .iter()
+                    .zip(v_chunks.iter())
+                    .zip(d_chunks.iter_mut())
+                {
+                    let u_val = (u16::from_le_bytes(*u_px) << 6).to_le_bytes();
+                    let v_val = (u16::from_le_bytes(*v_px) << 6).to_le_bytes();
+                    *d_pair = [u_val[0], u_val[1], v_val[0], v_val[1]];
+                }
+                if out.stride_uv > uv_dst_row_bytes {
+                    dst_uv[d_start + uv_dst_row_bytes..d_start + out.stride_uv].fill(0);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Shared implementation for pooled and unpooled planar frame mapping.
     fn map_frame_to_planar_internal(
         &mut self,
@@ -1753,58 +1968,67 @@ impl UniversalVideoDecoder {
             ));
         }
 
-        let (target_layout, converted_src): (PlanarPixelFormat, bool) = match src_fmt {
-            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P
-                if Self::frame_has_valid_positive_strides(src, 3) =>
-            {
-                (PlanarPixelFormat::Yuv420p8, false)
-            }
-            ffmpeg::format::Pixel::NV12 if Self::frame_has_valid_positive_strides(src, 2) => {
-                (PlanarPixelFormat::Nv12, false)
-            }
-            ffmpeg::format::Pixel::P010LE if Self::frame_has_valid_positive_strides(src, 2) => {
-                (PlanarPixelFormat::P010Le, false)
-            }
-            other => {
-                let (dst_pix, layout) = if colorimetry.bit_depth > 8 {
-                    (ffmpeg::format::Pixel::P010LE, PlanarPixelFormat::P010Le)
-                } else {
-                    (ffmpeg::format::Pixel::YUV420P, PlanarPixelFormat::Yuv420p8)
-                };
-                let needs_new_scaler = self.scaler.is_none()
-                    || self.last_scaler_format != Some(other)
-                    || self.last_scaler_dst_format != Some(dst_pix)
-                    || self.last_scaler_width != width
-                    || self.last_scaler_height != height;
-                if needs_new_scaler {
-                    let s = ScalerContext::get(
-                        other,
-                        width,
-                        height,
-                        dst_pix,
-                        width,
-                        height,
-                        Flags::BILINEAR,
-                    )
-                    .map_err(|e| {
-                        CodecError::Decoder(format!("planar swscale context init failed: {e}"))
-                    })?;
-                    self.scaler = Some(s);
-                    self.last_scaler_format = Some(other);
-                    self.last_scaler_dst_format = Some(dst_pix);
-                    self.last_scaler_width = width;
-                    self.last_scaler_height = height;
-                    self.intermediate_frame = ffmpeg::util::frame::Video::empty();
-                } else if self.intermediate_frame.width() != width
-                    || self.intermediate_frame.height() != height
-                    || self.intermediate_frame.format() != dst_pix
+        let direct_yuv420p10le = src_fmt == ffmpeg::format::Pixel::YUV420P10LE
+            && Self::frame_has_valid_positive_strides(src, 3);
+
+        let (target_layout, converted_src): (PlanarPixelFormat, bool) = if direct_yuv420p10le {
+            (PlanarPixelFormat::P010Le, false)
+        } else {
+            match src_fmt {
+                ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P
+                    if Self::frame_has_valid_positive_strides(src, 3) =>
                 {
-                    self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                    (PlanarPixelFormat::Yuv420p8, false)
                 }
-                let s = self.scaler.as_mut().expect("planar scaler initialized");
-                s.run(src, &mut self.intermediate_frame)
-                    .map_err(|e| CodecError::Decoder(format!("planar swscale conversion failed: {e}")))?;
-                (layout, true)
+                ffmpeg::format::Pixel::NV12 if Self::frame_has_valid_positive_strides(src, 2) => {
+                    (PlanarPixelFormat::Nv12, false)
+                }
+                ffmpeg::format::Pixel::P010LE if Self::frame_has_valid_positive_strides(src, 2) => {
+                    (PlanarPixelFormat::P010Le, false)
+                }
+                other => {
+                    let (dst_pix, layout) = if colorimetry.bit_depth > 8 {
+                        (ffmpeg::format::Pixel::P010LE, PlanarPixelFormat::P010Le)
+                    } else {
+                        (ffmpeg::format::Pixel::YUV420P, PlanarPixelFormat::Yuv420p8)
+                    };
+                    let needs_new_scaler = self.scaler.is_none()
+                        || self.last_scaler_format != Some(other)
+                        || self.last_scaler_dst_format != Some(dst_pix)
+                        || self.last_scaler_width != width
+                        || self.last_scaler_height != height;
+                    if needs_new_scaler {
+                        let s = ScalerContext::get(
+                            other,
+                            width,
+                            height,
+                            dst_pix,
+                            width,
+                            height,
+                            Flags::BILINEAR,
+                        )
+                        .map_err(|e| {
+                            CodecError::Decoder(format!("planar swscale context init failed: {e}"))
+                        })?;
+                        self.scaler = Some(s);
+                        self.last_scaler_format = Some(other);
+                        self.last_scaler_dst_format = Some(dst_pix);
+                        self.last_scaler_width = width;
+                        self.last_scaler_height = height;
+                        self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                    } else if self.intermediate_frame.width() != width
+                        || self.intermediate_frame.height() != height
+                        || self.intermediate_frame.format() != dst_pix
+                    {
+                        self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                    }
+                    let s = self.scaler.as_mut().expect("planar scaler initialized");
+                    s.run(src, &mut self.intermediate_frame)
+                        .map_err(|e| {
+                            CodecError::Decoder(format!("planar swscale conversion failed: {e}"))
+                        })?;
+                    (layout, true)
+                }
             }
         };
 
@@ -1838,70 +2062,74 @@ impl UniversalVideoDecoder {
         let chroma_w = w.div_ceil(2);
         let chroma_h = h.div_ceil(2);
 
-        match target_layout {
-            PlanarPixelFormat::Yuv420p8 => {
-                Self::copy_plane_checked(
-                    frame_src.data(0),
-                    frame_src.stride(0),
-                    out.y_plane.as_mut_slice(),
-                    out.stride_y,
-                    w,
-                    h,
-                )?;
-                Self::copy_plane_checked(
-                    frame_src.data(1),
-                    frame_src.stride(1),
-                    out.uv_plane.as_mut_slice(),
-                    out.stride_uv,
-                    chroma_w,
-                    chroma_h,
-                )?;
-                if let Some(ref mut v_buf) = out.v_plane {
+        if direct_yuv420p10le {
+            Self::convert_yuv420p10le_to_p010le(src, &mut out)?;
+        } else {
+            match target_layout {
+                PlanarPixelFormat::Yuv420p8 => {
                     Self::copy_plane_checked(
-                        frame_src.data(2),
-                        frame_src.stride(2),
-                        v_buf.as_mut_slice(),
-                        out.stride_v,
+                        frame_src.data(0),
+                        frame_src.stride(0),
+                        out.y_plane.as_mut_slice(),
+                        out.stride_y,
+                        w,
+                        h,
+                    )?;
+                    Self::copy_plane_checked(
+                        frame_src.data(1),
+                        frame_src.stride(1),
+                        out.uv_plane.as_mut_slice(),
+                        out.stride_uv,
                         chroma_w,
                         chroma_h,
                     )?;
+                    if let Some(ref mut v_buf) = out.v_plane {
+                        Self::copy_plane_checked(
+                            frame_src.data(2),
+                            frame_src.stride(2),
+                            v_buf.as_mut_slice(),
+                            out.stride_v,
+                            chroma_w,
+                            chroma_h,
+                        )?;
+                    }
                 }
-            }
-            PlanarPixelFormat::Nv12 => {
-                Self::copy_plane_checked(
-                    frame_src.data(0),
-                    frame_src.stride(0),
-                    out.y_plane.as_mut_slice(),
-                    out.stride_y,
-                    w,
-                    h,
-                )?;
-                Self::copy_plane_checked(
-                    frame_src.data(1),
-                    frame_src.stride(1),
-                    out.uv_plane.as_mut_slice(),
-                    out.stride_uv,
-                    chroma_w * 2,
-                    chroma_h,
-                )?;
-            }
-            PlanarPixelFormat::P010Le => {
-                Self::copy_plane_checked(
-                    frame_src.data(0),
-                    frame_src.stride(0),
-                    out.y_plane.as_mut_slice(),
-                    out.stride_y,
-                    w * 2,
-                    h,
-                )?;
-                Self::copy_plane_checked(
-                    frame_src.data(1),
-                    frame_src.stride(1),
-                    out.uv_plane.as_mut_slice(),
-                    out.stride_uv,
-                    chroma_w * 4,
-                    chroma_h,
-                )?;
+                PlanarPixelFormat::Nv12 => {
+                    Self::copy_plane_checked(
+                        frame_src.data(0),
+                        frame_src.stride(0),
+                        out.y_plane.as_mut_slice(),
+                        out.stride_y,
+                        w,
+                        h,
+                    )?;
+                    Self::copy_plane_checked(
+                        frame_src.data(1),
+                        frame_src.stride(1),
+                        out.uv_plane.as_mut_slice(),
+                        out.stride_uv,
+                        chroma_w * 2,
+                        chroma_h,
+                    )?;
+                }
+                PlanarPixelFormat::P010Le => {
+                    Self::copy_plane_checked(
+                        frame_src.data(0),
+                        frame_src.stride(0),
+                        out.y_plane.as_mut_slice(),
+                        out.stride_y,
+                        w * 2,
+                        h,
+                    )?;
+                    Self::copy_plane_checked(
+                        frame_src.data(1),
+                        frame_src.stride(1),
+                        out.uv_plane.as_mut_slice(),
+                        out.stride_uv,
+                        chroma_w * 4,
+                        chroma_h,
+                    )?;
+                }
             }
         }
 
@@ -1981,6 +2209,16 @@ impl UniversalVideoDecoder {
                     if let Some(min_pts) = min_pts_ms {
                         if pts_ms + 15 < min_pts {
                             continue;
+                        }
+                    }
+                    // Defense-in-depth: never pass an un-transferred hardware surface into planar mapping/swscale.
+                    if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
+                        match hwaccel::transfer_to_system(&decoded) {
+                            Ok(sw) => decoded = sw,
+                            Err(code) => {
+                                let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
+                                continue;
+                            }
                         }
                     }
                     let planar =
@@ -2317,6 +2555,35 @@ mod tests {
         assert_eq!(planar_i420.colorimetry.color_space, VideoColorSpace::Bt601);
         assert!(planar_i420.colorimetry.is_full_range());
         assert!(planar_i420.v_plane.is_some());
+
+        // 4. Direct 10-bit YUV420P10LE -> P010LE conversion (bypasses CPU swscale!)
+        dec.scaler = None;
+        let mut yuv10 = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P10LE, 8, 4);
+        let y_stride = yuv10.stride(0);
+        let u_stride = yuv10.stride(1);
+        let v_stride = yuv10.stride(2);
+        for r in 0..4 {
+            let row = &mut yuv10.data_mut(0)[r * y_stride..r * y_stride + 16];
+            for px in row.as_chunks_mut::<2>().0 {
+                *px = 512u16.to_le_bytes();
+            }
+        }
+        for r in 0..2 {
+            let u_row = &mut yuv10.data_mut(1)[r * u_stride..r * u_stride + 8];
+            for px in u_row.as_chunks_mut::<2>().0 {
+                *px = 256u16.to_le_bytes();
+            }
+            let v_row = &mut yuv10.data_mut(2)[r * v_stride..r * v_stride + 8];
+            for px in v_row.as_chunks_mut::<2>().0 {
+                *px = 768u16.to_le_bytes();
+            }
+        }
+        let planar_10 = dec.map_frame_to_planar(&yuv10, 400, 5).expect("direct yuv420p10le -> p010le");
+        assert_eq!(planar_10.format, PlanarPixelFormat::P010Le);
+        assert!(dec.scaler.is_none(), "YUV420P10LE -> P010LE must bypass CPU swscale");
+        assert_eq!(u16::from_le_bytes([planar_10.y_plane[0], planar_10.y_plane[1]]), 512u16 << 6);
+        assert_eq!(u16::from_le_bytes([planar_10.uv_plane[0], planar_10.uv_plane[1]]), 256u16 << 6);
+        assert_eq!(u16::from_le_bytes([planar_10.uv_plane[2], planar_10.uv_plane[3]]), 768u16 << 6);
     }
 
     #[test]
