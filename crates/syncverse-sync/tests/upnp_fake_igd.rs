@@ -676,7 +676,7 @@ fn both_methods_failing_reports_both_reasons() {
     assert!(text.contains("UPnP") && text.contains("NAT-PMP"), "{text}");
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[test]
 fn natpmp_gateway_lookup_is_unsupported_off_linux() {
     assert_eq!(
