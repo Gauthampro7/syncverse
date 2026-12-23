@@ -61,6 +61,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "quicklaunchicon"; Description: "Create a Quick Launch icon"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 6.1; Check: not IsAdminInstallMode
 Name: "associate_media"; Description: "Associate Syncverse with supported media files (.mkv, .mp4, .m4v, .webm, .avi, .mov, .ts, .flv, .ogg, .ogv, .mp3, .flac, .wav, .opus, .aac)"; GroupDescription: "File Associations:"
+Name: "firewall"; Description: "Allow Syncverse Watch Party through Windows Firewall (UDP)"; GroupDescription: "Network & Watch Party:"; Check: IsAdminInstallMode
 
 [Files]
 ; Primary executable
@@ -190,7 +191,13 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\video\shell\Syncvers
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\video\shell\Syncverse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 [Run]
+; Remove any stale Syncverse firewall rule before adding the current rule (idempotent upgrades)
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Syncverse Watch Party"""; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Syncverse Watch Party"" dir=in action=allow program=""{app}\{#MyAppExeName}"" protocol=UDP"; StatusMsg: "Configuring Windows Firewall rule for Syncverse Watch Party..."; Flags: runhidden; Tasks: firewall; Check: IsAdminInstallMode
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Syncverse Watch Party"" program=""{app}\{#MyAppExeName}"""; Flags: runhidden; RunOnceId: "RemoveSyncverseFirewallRule"; Check: IsAdminInstallMode
 
 [Code]
 const
