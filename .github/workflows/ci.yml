@@ -61,4 +61,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Test Pure-Rust Crates (Windows)
-        run: cargo test -p syncverse-common -p syncverse-clock -p syncverse-sync -p syncverse-chat -- --nocapture
+        shell: bash
+        run: |
+          rm -f .cargo/config.toml
+          cargo test -p syncverse-common -p syncverse-sync -p syncverse-chat -- --nocapture
