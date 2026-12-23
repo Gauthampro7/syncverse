@@ -14,9 +14,13 @@ resolver = "2"
 [workspace.package]
 version = "0.9.0"
 edition = "2021"
-authors = ["Gautham <gautham@syncverse.internal>"]
+authors = ["Gautham"]
 license = "MIT"
 repository = "https://github.com/Gauthampro7/syncverse"
+homepage = "https://github.com/Gauthampro7/syncverse"
+readme = "README.md"
+keywords = ["media-player", "watch-party", "sync", "rust", "egui"]
+categories = ["multimedia::video", "multimedia::audio", "network-programming"]
 description = "Ultra-efficient standalone desktop media player and long-distance synchronized watch-party platform in pure Rust"
 
 [workspace.dependencies]

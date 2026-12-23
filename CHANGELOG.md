@@ -2,6 +2,40 @@
 
 All notable changes to Syncverse are documented in this file.
 
+## [Unreleased] (v0.10.0 RC)
+
+### Added
+- Windows pure-Rust CI job (`windows-latest`) in `.github/workflows/ci.yml` verifying `syncverse-common`, `syncverse-clock`, `syncverse-sync`, and `syncverse-chat` on every push and pull request.
+- Open-source repository hygiene: `CONTRIBUTING.md`, `SECURITY.md`, GitHub issue templates (bug report and feature request), enriched `Cargo.toml` workspace metadata, and RPM Fusion `libavcodec-freeworld` documentation in `packaging/linux/syncverse.spec`.
+
+## [0.9.0] - 2026-12-23
+
+### Added
+- **Event-Driven Runtime & Audio Recovery**: Event-driven waits across core loops, automatic CPAL hot-unplug recovery, ReplayGain support, and subtitle discard/backtrack handling.
+- **Media & GPU Pipeline**: `PlanarFramePool` buffer reuse, multi-node VA-API fallback, styled subtitles, unity-gain audio bypass, and thumbnail/clip export hardening.
+- **UI & Watch-Party UX**: Fullscreen auto-hide fix, styled subtitle rendering, cover art display, resume bars, chapters navigation, mini-player / PiP mode, and chat export (`/export`).
+- **Sync & Chat**: Host migration wire endpoints, 32-message welcome chat replay on join, NAT punch diagnostics, and Windows/Linux packaging polish.
+
+## [0.8.0] - 2026-12-22
+
+### Added
+- **Watch-Party & Sync Hardening**: No-media barrier guard, clock-jump recovery, out-of-order packet fencing, and ghost-peer eviction.
+- **UI Guards**: Late-joiner host prompt, media mismatch banner, audio now-playing card, and focus/input guards.
+- **Media & Clock Resilience**: Cover-art handling, mid-stream switches, NOPTS/0-byte resilience, zero-alloc DSP, CPAL hot-unplug health/reopen, and `MasterClock` NaN/Inf/rapid-transition hardening.
+
+## [0.7.0] - 2026-12-20
+
+### Added
+- **Planar GPU, Thumbnails & Clips**: Planar YUV/HDR viewport upload, SAR and rotation transforms, seekbar thumbnail previews, lossless clip export, MKV font attachments, and styled subtitle spans.
+- **Watch-Party & Chat**: Buffering telemetry, barrier countdown, host migration foundations, chat deduplication, persistent bookmarks, and poll tally bars.
+- **System Integration**: Multi-node VA-API/hardware backend probing, Night Mode DSP preset, and single-instance Unix IPC.
+
+## [0.6.0] - 2026-12-10
+
+### Added
+- **Micro-Feedback UX & GPU Shaders**: Responsive layout, `wgpu` planar YUV/HDR shader, and `syncverse://` invite links.
+- **Pipeline Hardening**: Shrunk video ring buffer to 8, wired WSOLA pitch-preserving tempo, async resume I/O, fast frame-stepping, and interruptible seeking.
+
 ## [0.5.0] - 2026-11-18
 
 ### Added

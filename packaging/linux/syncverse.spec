@@ -16,6 +16,9 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  pkgconfig
 
 Requires:       hicolor-icon-theme
+# Note: Fedora's default ffmpeg-free package omits patent-encumbered codecs
+# (e.g., H.264/HEVC). Users who need those codecs should install
+# libavcodec-freeworld from RPM Fusion.
 
 %description
 Syncverse is an open-source, standalone desktop media player and long-distance
@@ -44,5 +47,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
-* Tue Dec 22 2026 Gautham <gautham@syncverse.local> - 0.8.0-1
+* Wed Dec 23 2026 Gautham - 0.9.0-1
+- Event-driven performance improvements, CPAL hot-unplug auto-recovery, styled subtitles, cover art, mini-player/PiP, full host migration, and RPM Fusion libavcodec-freeworld packaging note
+
+* Tue Dec 22 2026 Gautham - 0.8.0-1
 - Initial native Fedora RPM specification for Syncverse

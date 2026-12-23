@@ -48,3 +48,17 @@ jobs:
 
       - name: Intent Verification Harness
         run: python3 scripts/intent_harness.py
+
+  windows-pure-rust-tests:
+    name: Windows Pure-Rust Crate Tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Pure-Rust Crates (Windows)
+        run: cargo test -p syncverse-common -p syncverse-clock -p syncverse-sync -p syncverse-chat -- --nocapture
