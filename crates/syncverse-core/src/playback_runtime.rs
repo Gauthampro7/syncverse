@@ -26,11 +26,11 @@ use syncverse_codecs::audio::{
     compute_replay_gain_linear, LinearResampler, LoudnessNormalizerConfig, ReplayGainMetadata,
     ReplayGainMode, WsolaTimeStretcher, WSOLA_MIN_SPEED,
 };
-use syncverse_codecs::frame::RgbaFramePool;
+use syncverse_codecs::frame::{PlanarFramePool, RgbaFramePool};
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
 use syncverse_codecs::{
     apply_gain, true_peak_limit_sample, UniversalAudioDecoder, UniversalVideoDecoder,
-    VideoFrameRGBA,
+    VideoFramePlanar, VideoFrameRGBA,
 };
 use syncverse_common::subtitles::{SubtitleSource, SubtitleTrack as CommonSubtitleTrack};
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
@@ -58,7 +58,7 @@ use syncverse_ui::{
     SNAPSHOT_FLAG_LOOP_ENABLED, SNAPSHOT_FLAG_MUTED,
 };
 
-use crate::audio_sink::{create_default_audio_sink, AudioSink};
+use crate::audio_sink::{create_default_audio_sink, list_output_device_names, AudioSink};
 use crate::error::CoreError;
 use crate::frame_step::{
     estimate_frame_ms, plan_step_for_role, PtsHistory, StepError, StepPlan, StepRole,
@@ -67,8 +67,9 @@ use crate::frame_step::{
 use crate::resume::{FileMemory, ResumeDecision, ResumePolicy, ResumeTracker};
 use crate::subtitle_runtime::{
     build_embedded_subtitle_decoders, choose_initial_subtitle_track,
-    composite_active_bitmap_subtitle, find_exact_stem_sidecar_languages,
-    process_embedded_subtitle_packet, to_ui_subtitle_tracks, EmbeddedSubtitleDecoderEntry,
+    composite_active_bitmap_subtitle, extract_active_bitmap_subtitle,
+    find_exact_stem_sidecar_languages, process_embedded_subtitle_packet, to_ui_subtitle_tracks,
+    BitmapOverlayKey, EmbeddedSubtitleDecoderEntry,
 };
 use crate::sync_runtime::{
     broadcast_chat_announcement, broadcast_host_room_state, broadcast_local_peer_status,
@@ -638,6 +639,8 @@ pub enum AudioWorkerCommand {
     SetSpeed(f64),
     /// Update audio presentation delay offset in milliseconds `[-5000, 5000]`.
     SetAudioDelay(i64),
+    /// Switch live audio output device (`None` = system default).
+    SwitchDevice(Option<String>),
     /// Cleanly terminates the audio worker thread.
     Shutdown,
 }
@@ -712,6 +715,7 @@ fn handle_audio_worker_command(
     resampler: &LinearResampler,
     wsola: &mut WsolaTimeStretcher,
     clock: &MasterClock,
+    event_tx: Option<&Sender<UiEvent>>,
 ) -> bool {
     match cmd {
         AudioWorkerCommand::Shutdown => return false,
@@ -783,6 +787,46 @@ fn handle_audio_worker_command(
         AudioWorkerCommand::SetAudioDelay(delay) => {
             *audio_delay_ms = delay.clamp(-5000, 5000);
         }
+        AudioWorkerCommand::SwitchDevice(device) => {
+            let label = device
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("System Default");
+            match sink.switch_device(device.as_deref()) {
+                Ok(true) => {
+                    let effective = if *muted { 0.0 } else { *volume };
+                    sink.set_volume(effective);
+                    sink.set_muted(*muted);
+                    if !clock.is_playing() {
+                        let _ = sink.pause();
+                    }
+                    *needs_fade_in = true;
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(UiEvent::HudNotification {
+                            text: format!("Audio Output: {label}"),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+                Ok(false) => {
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(UiEvent::HudNotification {
+                            text: format!("Audio Output: {label}"),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(UiEvent::HudNotification {
+                            text: format!("Audio Output error ({label}): {e}"),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
         AudioWorkerCommand::TimestampedSamples {
             pts_ms,
             samples,
@@ -823,9 +867,10 @@ fn run_audio_sink_worker(
     rx: Receiver<AudioWorkerCommand>,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
+    event_tx: Sender<UiEvent>,
 ) {
     let sink = create_default_audio_sink(false);
-    run_audio_sink_worker_with_sink(rx, clock, running, sink);
+    run_audio_sink_worker_with_sink_and_events(rx, clock, running, sink, Some(event_tx));
 }
 
 /// Runs the dedicated audio sink output loop against an explicitly injected [`AudioSink`].
@@ -837,7 +882,19 @@ pub fn run_audio_sink_worker_with_sink(
     rx: Receiver<AudioWorkerCommand>,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
+    sink: Box<dyn AudioSink>,
+) {
+    run_audio_sink_worker_with_sink_and_events(rx, clock, running, sink, None);
+}
+
+/// Runs the dedicated audio sink output loop against an explicitly injected [`AudioSink`] and
+/// optional [`UiEvent`] sender for live output device switch confirmations/errors.
+pub fn run_audio_sink_worker_with_sink_and_events(
+    rx: Receiver<AudioWorkerCommand>,
+    clock: Arc<MasterClock>,
+    running: Arc<AtomicBool>,
     mut sink: Box<dyn AudioSink>,
+    event_tx: Option<Sender<UiEvent>>,
 ) {
     let mut local_generation: u64 = 0;
     let mut pending_queue: VecDeque<PendingAudioChunk> =
@@ -880,6 +937,7 @@ pub fn run_audio_sink_worker_with_sink(
                 &resampler,
                 &mut wsola,
                 &clock,
+                event_tx.as_ref(),
             ) {
                 return;
             }
@@ -934,6 +992,7 @@ pub fn run_audio_sink_worker_with_sink(
                         &resampler,
                         &mut wsola,
                         &clock,
+                        event_tx.as_ref(),
                     ) {
                         return;
                     }
@@ -971,6 +1030,7 @@ pub fn run_audio_sink_worker_with_sink(
                         &resampler,
                         &mut wsola,
                         &clock,
+                        event_tx.as_ref(),
                     ) {
                         return;
                     }
@@ -1035,6 +1095,7 @@ pub fn run_audio_sink_worker_with_sink(
                         &resampler,
                         &mut wsola,
                         &clock,
+                        event_tx.as_ref(),
                     ) {
                         return;
                     }
@@ -1164,6 +1225,7 @@ pub fn run_audio_sink_worker_with_sink(
                                         &resampler,
                                         &mut wsola,
                                         &clock,
+                                        event_tx.as_ref(),
                                     ) {
                                         return;
                                     }
@@ -1239,7 +1301,191 @@ fn format_track_info(track: &TrackInfo) -> String {
     parts.join(" - ")
 }
 
-/// Active media playback session managing container demuxing, decoders, pooled RGBA frames, and subtitles.
+/// Decodes a demuxed audio packet, applying Opus/AAC gapless trim side-data
+/// (`skip_samples` / `discard_padding`) whenever present on the container packet.
+#[inline]
+fn decode_audio_packet(
+    adec: &mut UniversalAudioDecoder,
+    packet: &DemuxPacket,
+) -> Result<
+    Vec<syncverse_codecs::frame::AudioFramePCM>,
+    syncverse_codecs::audio::UniversalAudioError,
+> {
+    if packet.skip_samples > 0 || packet.discard_padding > 0 {
+        adec.decode_packet_with_gapless(
+            &packet.data,
+            Some(packet.pts_us),
+            packet.skip_samples,
+            packet.discard_padding,
+        )
+    } else {
+        adec.decode_packet_us(&packet.data, packet.pts_us)
+    }
+}
+
+/// Decoded video frame dispatched by the playback worker to either a legacy RGBA ring or a
+/// GPU-native planar YUV/NV12/P010LE ring.
+enum DecodedVideoFrame {
+    /// Packed RGBA8888 frame (legacy / headless test path).
+    Rgba(VideoFrameRGBA),
+    /// Planar YUV420p / NV12 / P010LE frame with full HDR10/HLG colorimetry (desktop GPU path).
+    Planar(VideoFramePlanar),
+}
+
+impl DecodedVideoFrame {
+    #[inline]
+    fn pts_ms(&self) -> u64 {
+        match self {
+            Self::Rgba(f) => f.pts_ms,
+            Self::Planar(f) => f.pts_ms,
+        }
+    }
+
+    #[inline]
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::Rgba(f) => (f.width, f.height),
+            Self::Planar(f) => (f.width, f.height),
+        }
+    }
+}
+
+/// Polymorphic producer-side video frame sink owning the ring buffer reference, single-frame
+/// backpressure overflow slot, and (in planar mode) bitmap subtitle overlay deduplication state.
+enum WorkerVideoSink {
+    Rgba {
+        ring: Arc<SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>>,
+        overflow: Option<VideoFrameRGBA>,
+    },
+    Planar {
+        ring: Arc<SpscRingBuffer<VideoFramePlanar, VIDEO_RING_CAPACITY>>,
+        overflow: Option<VideoFramePlanar>,
+        last_emitted_bitmap: Option<BitmapOverlayKey>,
+    },
+}
+
+impl WorkerVideoSink {
+    #[inline]
+    fn is_planar(&self) -> bool {
+        matches!(self, Self::Planar { .. })
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Rgba { ring, .. } => ring.is_empty(),
+            Self::Planar { ring, .. } => ring.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn has_overflow(&self) -> bool {
+        match self {
+            Self::Rgba { overflow, .. } => overflow.is_some(),
+            Self::Planar { overflow, .. } => overflow.is_some(),
+        }
+    }
+
+    #[inline]
+    fn clear_overflow(&mut self) {
+        match self {
+            Self::Rgba { overflow, .. } => *overflow = None,
+            Self::Planar { overflow, .. } => *overflow = None,
+        }
+    }
+
+    #[inline]
+    fn take_overflow(&mut self) -> Option<DecodedVideoFrame> {
+        match self {
+            Self::Rgba { overflow, .. } => overflow.take().map(DecodedVideoFrame::Rgba),
+            Self::Planar { overflow, .. } => overflow.take().map(DecodedVideoFrame::Planar),
+        }
+    }
+
+    /// Stamps `frame` with `generation` and attempts a lock-free push into the underlying ring,
+    /// retaining it in the single overflow slot if the ring is full. Never calls `try_pop()`.
+    #[inline]
+    fn push_stamped(&mut self, frame: DecodedVideoFrame, generation: u64) -> bool {
+        match (self, frame) {
+            (Self::Rgba { ring, overflow }, DecodedVideoFrame::Rgba(mut f)) => {
+                f.set_generation(generation);
+                if let Err(err) = ring.try_push(f) {
+                    *overflow = Some(err.item);
+                    false
+                } else {
+                    true
+                }
+            }
+            (Self::Planar { ring, overflow, .. }, DecodedVideoFrame::Planar(mut f)) => {
+                f.generation = generation;
+                if let Err(err) = ring.try_push(f) {
+                    *overflow = Some(err.item);
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// In planar mode, emits `UiEvent::BitmapSubtitleOverlay` whenever the active PGS/VobSub
+    /// bitmap cue changes or expires (zero CPU RGBA alpha-blending on the decode thread).
+    fn sync_bitmap_subtitle(
+        &mut self,
+        active_sub: Option<&CommonSubtitleTrack>,
+        pts_ms: u64,
+        subtitle_delay_ms: i64,
+        frame_w: u32,
+        frame_h: u32,
+        event_tx: Option<&Sender<UiEvent>>,
+    ) {
+        let Self::Planar {
+            last_emitted_bitmap,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let Some(tx) = event_tx else {
+            return;
+        };
+        match extract_active_bitmap_subtitle(
+            active_sub,
+            pts_ms,
+            subtitle_delay_ms,
+            frame_w,
+            frame_h,
+        ) {
+            Some((key, overlay)) => {
+                if last_emitted_bitmap.as_ref() != Some(&key) {
+                    *last_emitted_bitmap = Some(key);
+                    let _ = tx.send(UiEvent::BitmapSubtitleOverlay(Some(overlay)));
+                }
+            }
+            None => {
+                if last_emitted_bitmap.take().is_some() {
+                    let _ = tx.send(UiEvent::BitmapSubtitleOverlay(None));
+                }
+            }
+        }
+    }
+
+    /// Clears any active planar bitmap subtitle overlay and notifies the UI if one was displayed.
+    fn clear_bitmap_subtitle(&mut self, event_tx: &Sender<UiEvent>) {
+        if let Self::Planar {
+            last_emitted_bitmap,
+            ..
+        } = self
+        {
+            if last_emitted_bitmap.take().is_some() {
+                let _ = event_tx.send(UiEvent::BitmapSubtitleOverlay(None));
+            }
+        }
+    }
+}
+
+/// Active media playback session managing container demuxing, decoders, pooled frames, and subtitles.
 struct PlaybackSession {
     demuxer: UniversalDemuxer,
     video_decoder: Option<UniversalVideoDecoder>,
@@ -1259,6 +1505,7 @@ struct PlaybackSession {
     last_demuxed_video_dts: Option<u64>,
     last_demuxed_audio_pts_ms: Option<u64>,
     rgba_pool: RgbaFramePool,
+    planar_pool: PlanarFramePool,
     video_fps: Option<f64>,
     video_metadata: syncverse_ui::gui::dialogs::VideoStreamMetadata,
     chapters: Vec<syncverse_demux::MediaChapter>,
@@ -1269,7 +1516,7 @@ struct PlaybackSession {
 /// Outcome of an interruptible [`PlaybackSession::seek_preroll`] operation.
 enum SeekPrerollOutcome {
     /// Preroll finished at `(landed_pts_ms, first_video_frame)`.
-    Completed(u64, Option<VideoFrameRGBA>),
+    Completed(u64, Option<DecodedVideoFrame>),
     /// A newer [`PlayerCommand::Seek`] superseded this seek mid-GOP.
     SupersededBySeek(u64),
     /// Aborted mid-GOP because `OpenFile`, `Stop`, or worker shutdown arrived.
@@ -1492,6 +1739,7 @@ impl PlaybackSession {
             last_demuxed_video_dts: None,
             last_demuxed_audio_pts_ms: None,
             rgba_pool: RgbaFramePool::new(12),
+            planar_pool: PlanarFramePool::new(12),
             video_fps: video_frame_rate,
             video_metadata,
             chapters,
@@ -1752,20 +2000,74 @@ impl PlaybackSession {
         sent_any
     }
 
+    /// Receives a single decoded video frame from `vdec` into either the planar GPU frame pool
+    /// or the packed RGBA frame pool.
+    #[inline]
+    fn receive_video_frame_from_decoder(
+        vdec: &mut UniversalVideoDecoder,
+        rgba_pool: &RgbaFramePool,
+        planar_pool: &PlanarFramePool,
+        use_planar: bool,
+        generation: u64,
+    ) -> Option<DecodedVideoFrame> {
+        if use_planar {
+            vdec.receive_frame_planar_pooled(planar_pool, generation)
+                .ok()
+                .flatten()
+                .map(DecodedVideoFrame::Planar)
+        } else {
+            vdec.receive_frame_rgba_pooled(rgba_pool, generation)
+                .ok()
+                .flatten()
+                .map(DecodedVideoFrame::Rgba)
+        }
+    }
+
+    /// Receives a preroll video frame at or after `target_ms` from `vdec` into either the planar
+    /// GPU frame pool or the packed RGBA frame pool.
+    #[inline]
+    fn receive_preroll_video_frame_from_decoder(
+        vdec: &mut UniversalVideoDecoder,
+        target_ms: u64,
+        rgba_pool: &RgbaFramePool,
+        planar_pool: &PlanarFramePool,
+        use_planar: bool,
+        generation: u64,
+    ) -> Option<DecodedVideoFrame> {
+        if use_planar {
+            vdec.receive_preroll_or_planar_pooled(target_ms, planar_pool, generation)
+                .ok()
+                .flatten()
+                .map(DecodedVideoFrame::Planar)
+        } else {
+            vdec.receive_preroll_or_rgba_pooled(target_ms, rgba_pool, generation)
+                .ok()
+                .flatten()
+                .map(DecodedVideoFrame::Rgba)
+        }
+    }
+
     /// Decodes the next single video frame in stream order without flushing the decoder
     /// or re-seeking from the previous keyframe, enabling <5ms forward frame-stepping.
     fn decode_next_video_frame(
         &mut self,
+        use_planar: bool,
         subtitle_delay_ms: i64,
         ui_event_tx: Option<&Sender<UiEvent>>,
-    ) -> Option<VideoFrameRGBA> {
+    ) -> Option<DecodedVideoFrame> {
         let video_track_id = self.video_track_id?;
-        let mut frame_out: Option<VideoFrameRGBA> = None;
+        let mut frame_out: Option<DecodedVideoFrame> = None;
 
         // 1. Check if the decoder already has a reordered frame ready in its output queue.
         if let Some(ref mut vdec) = self.video_decoder {
-            if let Ok(Some(rgba)) = vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0) {
-                frame_out = Some(rgba);
+            if let Some(frame) = Self::receive_video_frame_from_decoder(
+                vdec,
+                &self.rgba_pool,
+                &self.planar_pool,
+                use_planar,
+                0,
+            ) {
+                frame_out = Some(frame);
             }
         }
 
@@ -1833,18 +2135,26 @@ impl PlaybackSession {
                             packet.is_keyframe,
                         ) {
                             Ok(true) => {
-                                if let Ok(Some(rgba)) =
-                                    vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
-                                {
-                                    frame_out = Some(rgba);
+                                if let Some(frame) = Self::receive_video_frame_from_decoder(
+                                    vdec,
+                                    &self.rgba_pool,
+                                    &self.planar_pool,
+                                    use_planar,
+                                    0,
+                                ) {
+                                    frame_out = Some(frame);
                                 }
                             }
                             Ok(false) => {
                                 // Decoder buffer full (EAGAIN): pop one frame and retain packet for next step.
-                                if let Ok(Some(rgba)) =
-                                    vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
-                                {
-                                    frame_out = Some(rgba);
+                                if let Some(frame) = Self::receive_video_frame_from_decoder(
+                                    vdec,
+                                    &self.rgba_pool,
+                                    &self.planar_pool,
+                                    use_planar,
+                                    0,
+                                ) {
+                                    frame_out = Some(frame);
                                     self.unsent_video_packet = Some(packet);
                                 } else {
                                     self.unsent_video_packet = Some(packet);
@@ -1859,8 +2169,14 @@ impl PlaybackSession {
                             let _ = vdec.send_eof();
                             self.video_eof_sent = true;
                         }
-                        if let Ok(Some(rgba)) = vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0) {
-                            frame_out = Some(rgba);
+                        if let Some(frame) = Self::receive_video_frame_from_decoder(
+                            vdec,
+                            &self.rgba_pool,
+                            &self.planar_pool,
+                            use_planar,
+                            0,
+                        ) {
+                            frame_out = Some(frame);
                         }
                         break;
                     }
@@ -1868,7 +2184,7 @@ impl PlaybackSession {
             }
         }
 
-        if let Some(ref mut frame) = frame_out {
+        if let Some(DecodedVideoFrame::Rgba(ref mut frame)) = frame_out {
             let pts_ms = frame.pts_ms;
             let active_sub = self
                 .selected_subtitle_track_index
@@ -1882,13 +2198,15 @@ impl PlaybackSession {
     /// Performs synchronous random-access seek and keyframe preroll forward to `target_ms`.
     ///
     /// Never pops from `video_ring` (worker owns the producer side only). Decodes up to 600
-    /// reference video packets into the `RgbaFramePool`, handles near-EOF draining safely, decodes
-    /// interleaved embedded subtitles, and checks `command_rx` mid-GOP so rapid scrubbing aborts
-    /// superseded seeks immediately without losing non-seek commands.
+    /// reference video packets into the active frame pool (`PlanarFramePool` or `RgbaFramePool`),
+    /// handles near-EOF draining safely, decodes interleaved embedded subtitles, and checks
+    /// `command_rx` mid-GOP so rapid scrubbing aborts superseded seeks immediately without losing
+    /// non-seek commands.
     #[allow(clippy::too_many_arguments)]
     fn seek_preroll(
         &mut self,
         target_ms: u64,
+        use_planar: bool,
         audio_tx: &Sender<AudioWorkerCommand>,
         audio_generation: u64,
         audio_delay_ms: i64,
@@ -1987,8 +2305,8 @@ impl PlaybackSession {
         }
         self.eof_reached = false;
 
-        let mut first_video_frame: Option<VideoFrameRGBA> = None;
-        let mut last_drained_frame: Option<VideoFrameRGBA> = None;
+        let mut first_video_frame: Option<DecodedVideoFrame> = None;
+        let mut last_drained_frame: Option<DecodedVideoFrame> = None;
         let mut first_audio_sent = false;
 
         const MAX_VIDEO_PREROLL_PACKETS: usize = 600;
@@ -2030,12 +2348,17 @@ impl PlaybackSession {
                                             break;
                                         }
                                         Ok(false) => {
-                                            if let Ok(Some(rgba)) = vdec.receive_preroll_or_rgba_pooled(
-                                                target_ms,
-                                                &self.rgba_pool,
-                                                0,
-                                            ) {
-                                                first_video_frame = Some(rgba);
+                                            if let Some(frame) =
+                                                Self::receive_preroll_video_frame_from_decoder(
+                                                    vdec,
+                                                    target_ms,
+                                                    &self.rgba_pool,
+                                                    &self.planar_pool,
+                                                    use_planar,
+                                                    0,
+                                                )
+                                            {
+                                                first_video_frame = Some(frame);
                                                 break;
                                             }
                                         }
@@ -2044,12 +2367,17 @@ impl PlaybackSession {
                                 }
                                 if sent {
                                     video_packets_sent += 1;
-                                    if let Ok(Some(rgba)) = vdec.receive_preroll_or_rgba_pooled(
-                                        target_ms,
-                                        &self.rgba_pool,
-                                        0,
-                                    ) {
-                                        first_video_frame = Some(rgba);
+                                    if let Some(frame) =
+                                        Self::receive_preroll_video_frame_from_decoder(
+                                            vdec,
+                                            target_ms,
+                                            &self.rgba_pool,
+                                            &self.planar_pool,
+                                            use_planar,
+                                            0,
+                                        )
+                                    {
+                                        first_video_frame = Some(frame);
                                     }
                                 } else if first_video_frame.is_none() {
                                     self.unsent_video_packet = Some(packet);
@@ -2067,9 +2395,7 @@ impl PlaybackSession {
                         if delayed_pts + dur >= target_ms {
                             self.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
                             if let Some(ref mut adec) = self.audio_decoder {
-                                if let Ok(pcm_frames) =
-                                    adec.decode_packet_us(&packet.data, packet.pts_us)
-                                {
+                                if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
                                     if Self::trim_and_send_audio_frames(
                                         pcm_frames,
                                         target_ms,
@@ -2121,8 +2447,14 @@ impl PlaybackSession {
                     let _ = vdec.send_eof();
                     self.video_eof_sent = true;
                 }
-                while let Ok(Some(rgba)) = vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0) {
-                    last_drained_frame = Some(rgba);
+                while let Some(frame) = Self::receive_video_frame_from_decoder(
+                    vdec,
+                    &self.rgba_pool,
+                    &self.planar_pool,
+                    use_planar,
+                    0,
+                ) {
+                    last_drained_frame = Some(frame);
                 }
                 if last_drained_frame.is_some() {
                     first_video_frame = last_drained_frame;
@@ -2154,10 +2486,14 @@ impl PlaybackSession {
                                         packet.dts_ms,
                                         packet.is_keyframe,
                                     );
-                                    while let Ok(Some(rgba)) =
-                                        vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
-                                    {
-                                        last_drained_frame = Some(rgba);
+                                    while let Some(frame) = Self::receive_video_frame_from_decoder(
+                                        vdec,
+                                        &self.rgba_pool,
+                                        &self.planar_pool,
+                                        use_planar,
+                                        0,
+                                    ) {
+                                        last_drained_frame = Some(frame);
                                     }
                                 }
                             }
@@ -2171,10 +2507,14 @@ impl PlaybackSession {
                     if self.eof_reached && !self.video_eof_sent {
                         let _ = vdec.send_eof();
                         self.video_eof_sent = true;
-                        while let Ok(Some(rgba)) =
-                            vdec.receive_frame_rgba_pooled(&self.rgba_pool, 0)
-                        {
-                            last_drained_frame = Some(rgba);
+                        while let Some(frame) = Self::receive_video_frame_from_decoder(
+                            vdec,
+                            &self.rgba_pool,
+                            &self.planar_pool,
+                            use_planar,
+                            0,
+                        ) {
+                            last_drained_frame = Some(frame);
                         }
                     }
                     first_video_frame = last_drained_frame;
@@ -2183,13 +2523,14 @@ impl PlaybackSession {
         }
 
         let actual_landed_pts = if let Some(ref f) = first_video_frame {
-            f.pts_ms
+            f.pts_ms()
         } else {
             target_ms
         };
 
-        // Composite active bitmap subtitle onto the landed video frame before returning
-        if let Some(ref mut frame) = first_video_frame {
+        // Composite active bitmap subtitle onto packed RGBA frames only (planar frames emit
+        // UiEvent::BitmapSubtitleOverlay with zero CPU RGBA alpha-blending on the decode thread).
+        if let Some(DecodedVideoFrame::Rgba(ref mut frame)) = first_video_frame {
             let pts_ms = frame.pts_ms;
             let active_sub = self
                 .selected_subtitle_track_index
@@ -2226,9 +2567,7 @@ impl PlaybackSession {
                         if delayed_pts + dur >= current_pts {
                             self.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
                             if let Some(ref mut adec) = self.audio_decoder {
-                                if let Ok(pcm_frames) =
-                                    adec.decode_packet_us(&packet.data, packet.pts_us)
-                                {
+                                if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
                                     Self::trim_and_send_audio_frames(
                                         pcm_frames,
                                         current_pts,
@@ -2268,58 +2607,64 @@ impl PlaybackSession {
     }
 }
 
-/// Stamps `frame` with `generation` and attempts lock-free push into `video_ring`,
-/// saving into `overflow_frame` if the ring is full. Never calls `try_pop()`.
-#[inline]
-fn push_video_frame_stamped(
-    mut frame: VideoFrameRGBA,
-    generation: u64,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
-    overflow_frame: &mut Option<VideoFrameRGBA>,
-) -> bool {
-    frame.set_generation(generation);
-    if let Err(err) = video_ring.try_push(frame) {
-        *overflow_frame = Some(err.item);
-        false
-    } else {
-        true
-    }
-}
-
 /// Attempts non-blocking packet submission (`try_send_packet_with_dts`) with `EAGAIN` drain/retry,
-/// compositing active bitmap subtitles onto decoded RGBA frames before pushing to `video_ring`
-/// and recording presented PTS values into `pts_hist`.
+/// routing decoded frames into either the GPU-native planar ring (emitting
+/// `UiEvent::BitmapSubtitleOverlay` with zero CPU alpha-blending) or the legacy packed RGBA ring
+/// (compositing active bitmap subtitles onto RGBA frames) and recording presented PTS values into `pts_hist`.
 #[allow(clippy::too_many_arguments)]
 fn feed_video_packet_with_backpressure(
     packet: DemuxPacket,
     vdec: &mut UniversalVideoDecoder,
     rgba_pool: &RgbaFramePool,
+    planar_pool: &PlanarFramePool,
     unsent_video_packet: &mut Option<DemuxPacket>,
     active_subtitle_track: Option<&CommonSubtitleTrack>,
     subtitle_delay_ms: i64,
     generation: u64,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
-    overflow_frame: &mut Option<VideoFrameRGBA>,
+    video_sink: &mut WorkerVideoSink,
+    ui_event_tx: Option<&Sender<UiEvent>>,
     pts_hist: &mut PtsHistory,
 ) {
-    let mut drain_ready = |vdec: &mut UniversalVideoDecoder,
-                           overflow_frame: &mut Option<VideoFrameRGBA>| {
-        while overflow_frame.is_none() {
-            match vdec.receive_frame_rgba_pooled(rgba_pool, generation) {
-                Ok(Some(mut rgba)) => {
-                    let pts_ms = rgba.pts_ms;
-                    composite_active_bitmap_subtitle(
-                        &mut rgba,
-                        active_subtitle_track,
-                        pts_ms,
-                        subtitle_delay_ms,
-                    );
-                    if !push_video_frame_stamped(rgba, generation, video_ring, overflow_frame) {
-                        break;
+    let mut drain_ready = |vdec: &mut UniversalVideoDecoder, video_sink: &mut WorkerVideoSink| {
+        let use_planar = video_sink.is_planar();
+        while !video_sink.has_overflow() {
+            if use_planar {
+                match vdec.receive_frame_planar_pooled(planar_pool, generation) {
+                    Ok(Some(planar)) => {
+                        let pts_ms = planar.pts_ms;
+                        let (w, h) = (planar.width, planar.height);
+                        video_sink.sync_bitmap_subtitle(
+                            active_subtitle_track,
+                            pts_ms,
+                            subtitle_delay_ms,
+                            w,
+                            h,
+                            ui_event_tx,
+                        );
+                        if !video_sink.push_stamped(DecodedVideoFrame::Planar(planar), generation) {
+                            break;
+                        }
+                        pts_hist.push(pts_ms);
                     }
-                    pts_hist.push(pts_ms);
+                    _ => break,
                 }
-                _ => break,
+            } else {
+                match vdec.receive_frame_rgba_pooled(rgba_pool, generation) {
+                    Ok(Some(mut rgba)) => {
+                        let pts_ms = rgba.pts_ms;
+                        composite_active_bitmap_subtitle(
+                            &mut rgba,
+                            active_subtitle_track,
+                            pts_ms,
+                            subtitle_delay_ms,
+                        );
+                        if !video_sink.push_stamped(DecodedVideoFrame::Rgba(rgba), generation) {
+                            break;
+                        }
+                        pts_hist.push(pts_ms);
+                    }
+                    _ => break,
+                }
             }
         }
     };
@@ -2331,12 +2676,12 @@ fn feed_video_packet_with_backpressure(
         packet.is_keyframe,
     ) {
         Ok(true) => {
-            drain_ready(vdec, overflow_frame);
+            drain_ready(vdec, video_sink);
         }
         Ok(false) => {
             // Decoder input queue full (EAGAIN): drain decoded output frames and retry once
-            drain_ready(vdec, overflow_frame);
-            if overflow_frame.is_some() {
+            drain_ready(vdec, video_sink);
+            if video_sink.has_overflow() {
                 *unsent_video_packet = Some(packet);
                 return;
             }
@@ -2347,7 +2692,7 @@ fn feed_video_packet_with_backpressure(
                 packet.is_keyframe,
             ) {
                 Ok(true) => {
-                    drain_ready(vdec, overflow_frame);
+                    drain_ready(vdec, video_sink);
                 }
                 Ok(false) => {
                     *unsent_video_packet = Some(packet);
@@ -2368,8 +2713,7 @@ fn perform_session_seek(
     target_ms: u64,
     was_playing: bool,
     clock: &MasterClock,
-    video_ring: &SpscRingBuffer<VideoFrameRGBA, VIDEO_RING_CAPACITY>,
-    overflow_frame: &mut Option<VideoFrameRGBA>,
+    video_sink: &mut WorkerVideoSink,
     audio_tx: &Sender<AudioWorkerCommand>,
     current_audio_generation: &mut u64,
     audio_delay_ms: i64,
@@ -2384,7 +2728,7 @@ fn perform_session_seek(
     let mut active_target = target_ms;
 
     loop {
-        *overflow_frame = None;
+        video_sink.clear_overflow();
         let now = Instant::now();
         clock.set_state(now, PlaybackState::Seeking);
 
@@ -2402,6 +2746,7 @@ fn perform_session_seek(
 
         match sess.seek_preroll(
             active_target,
+            video_sink.is_planar(),
             audio_tx,
             *current_audio_generation,
             audio_delay_ms,
@@ -2441,8 +2786,19 @@ fn perform_session_seek(
                 clock.seek_to(landed_pts as f64, resume_now);
                 let current_gen = clock.seek_generation();
                 if let Some(frame) = first_frame {
-                    let _ =
-                        push_video_frame_stamped(frame, current_gen, video_ring, overflow_frame);
+                    let (w, h) = frame.dimensions();
+                    let active_sub = sess
+                        .selected_subtitle_track_index
+                        .and_then(|idx| sess.available_subtitle_tracks.get(idx));
+                    video_sink.sync_bitmap_subtitle(
+                        active_sub,
+                        frame.pts_ms(),
+                        subtitle_delay_ms,
+                        w,
+                        h,
+                        Some(event_tx),
+                    );
+                    let _ = video_sink.push_stamped(frame, current_gen);
                 }
 
                 let restored_state = if was_playing {
@@ -2555,11 +2911,75 @@ pub fn run_playback_worker_with_hw_and_dirs(
     user_dirs: Option<UserDirs>,
     hwdec_override: Option<HwdecConfig>,
 ) {
+    run_playback_worker_core(
+        command_rx,
+        audio_tx,
+        event_tx,
+        exchange,
+        WorkerVideoSink::Rgba {
+            ring: video_ring,
+            overflow: None,
+        },
+        clock,
+        running,
+        user_dirs,
+        hwdec_override,
+    );
+}
+
+/// Runs the background playback worker loop delivering GPU-ready planar YUV/NV12/P010LE video
+/// frames via `PlanarFramePool` and emitting `UiEvent::BitmapSubtitleOverlay` for PGS/VobSub cues.
+#[allow(clippy::too_many_arguments)]
+pub fn run_playback_worker_planar_with_hw_and_dirs(
+    command_rx: Receiver<PlayerCommand>,
+    audio_tx: Sender<AudioWorkerCommand>,
+    event_tx: Sender<UiEvent>,
+    exchange: Arc<TripleBufferSnapshotExchange>,
+    video_ring: Arc<SpscRingBuffer<VideoFramePlanar, VIDEO_RING_CAPACITY>>,
+    clock: Arc<MasterClock>,
+    running: Arc<AtomicBool>,
+    user_dirs: Option<UserDirs>,
+    hwdec_override: Option<HwdecConfig>,
+) {
+    run_playback_worker_core(
+        command_rx,
+        audio_tx,
+        event_tx,
+        exchange,
+        WorkerVideoSink::Planar {
+            ring: video_ring,
+            overflow: None,
+            last_emitted_bitmap: None,
+        },
+        clock,
+        running,
+        user_dirs,
+        hwdec_override,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_playback_worker_core(
+    command_rx: Receiver<PlayerCommand>,
+    audio_tx: Sender<AudioWorkerCommand>,
+    event_tx: Sender<UiEvent>,
+    exchange: Arc<TripleBufferSnapshotExchange>,
+    mut video_sink: WorkerVideoSink,
+    clock: Arc<MasterClock>,
+    running: Arc<AtomicBool>,
+    user_dirs: Option<UserDirs>,
+    hwdec_override: Option<HwdecConfig>,
+) {
     let worker_start = Instant::now();
+    // Announce available host audio output devices to the UI on worker startup.
+    let _ = event_tx.send(UiEvent::AudioOutputDevicesDiscovered(
+        list_output_device_names(),
+    ));
     let settings = user_dirs
         .as_ref()
         .map(|d| Settings::load(&d.settings_path()))
         .unwrap_or_default();
+    let mut replay_gain_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
     let mut remember_settings = settings.get_bool(keys::REMEMBER_SETTINGS).unwrap_or(true);
     let mut remember_per_file = settings.get_bool(keys::REMEMBER_PER_FILE).unwrap_or(true);
     let mut resume_policy = settings
@@ -2654,7 +3074,6 @@ pub fn run_playback_worker_with_hw_and_dirs(
     let mut audio_delay_ms: i64 = 0;
     let mut subtitle_delay_ms: i64 = 0;
     let mut speed: f64 = 1.0;
-    let mut overflow_frame: Option<VideoFrameRGBA> = None;
     let mut last_snapshot_instant = Instant::now();
     let mut last_published_snapshot = PlayerUiSnapshot::default();
     let mut video_ring_starved_since: Option<Instant> = None;
@@ -2816,13 +3235,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     name: format_track_info(at),
                                 });
                             }
-                            let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                new_session.active_audio_replay_gain(rg_mode),
+                                new_session.active_audio_replay_gain(replay_gain_mode),
                             ));
 
                             session = Some(new_session);
-                            overflow_frame = None;
+                            video_sink.clear_overflow();
+                            video_sink.clear_bitmap_subtitle(&event_tx);
                             video_ring_starved_since = None;
                             is_video_buffering = false;
 
@@ -2855,8 +3274,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                 clamped_target_ms,
                                                 should_play,
                                                 &clock,
-                                                &video_ring,
-                                                &mut overflow_frame,
+                                                &mut video_sink,
                                                 &audio_tx,
                                                 &mut current_audio_generation,
                                                 audio_delay_ms,
@@ -2942,8 +3360,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                     resume_pos,
                                                     true,
                                                     &clock,
-                                                    &video_ring,
-                                                    &mut overflow_frame,
+                                                    &mut video_sink,
                                                     &audio_tx,
                                                     &mut current_audio_generation,
                                                     audio_delay_ms,
@@ -3027,7 +3444,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_file_key = None;
                             pending_resume_pos_ms = None;
                             session = None;
-                            overflow_frame = None;
+                            video_sink.clear_overflow();
+                            video_sink.clear_bitmap_subtitle(&event_tx);
                             current_file_path = None;
                             current_file_name = None;
                             current_file_size = 0;
@@ -3160,8 +3578,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     0,
                                     false,
                                     &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
+                                    &mut video_sink,
                                     &audio_tx,
                                     &mut current_audio_generation,
                                     audio_delay_ms,
@@ -3174,7 +3591,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     Some(&running),
                                 );
                             } else {
-                                overflow_frame = None;
+                                video_sink.clear_overflow();
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 clock.seek_to(0.0, now);
@@ -3373,7 +3790,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     // Drop active session, decoder contexts, file handles, and pooled RGBA frames
                     // immediately so stopping a high-resolution video frees memory right away.
                     session = None;
-                    overflow_frame = None;
+                    video_sink.clear_overflow();
+                    video_sink.clear_bitmap_subtitle(&event_tx);
                     current_file_path = None;
                     current_file_name = None;
                     current_file_size = 0;
@@ -3442,8 +3860,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             target_ms,
                             was_playing,
                             &clock,
-                            &video_ring,
-                            &mut overflow_frame,
+                            &mut video_sink,
                             &audio_tx,
                             &mut current_audio_generation,
                             audio_delay_ms,
@@ -3457,7 +3874,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         )
                     } else {
                         let now = Instant::now();
-                        overflow_frame = None;
+                        video_sink.clear_overflow();
                         current_audio_generation = current_audio_generation.wrapping_add(1);
                         let _ = audio_tx.send(AudioWorkerCommand::Reset);
                         clock.seek_to(target_ms as f64, now);
@@ -3558,9 +3975,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
-                                let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                                 let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                    sess.active_audio_replay_gain(rg_mode),
+                                    sess.active_audio_replay_gain(replay_gain_mode),
                                 ));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
@@ -3603,9 +4019,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             current_audio_generation = current_audio_generation.wrapping_add(1);
                             let _ = audio_tx.send(AudioWorkerCommand::Reset);
                             let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
-                            let rg_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
-                                sess.active_audio_replay_gain(rg_mode),
+                                sess.active_audio_replay_gain(replay_gain_mode),
                             ));
                             let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
@@ -3652,10 +4067,24 @@ pub fn run_playback_worker_with_hw_and_dirs(
                         sess.backfill_selected_subtitle_non_disruptive(cur_pts, None);
                         let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
                         let _ = event_tx.send(UiEvent::SubtitleDataDiscovered(ui_tracks));
-                        let _ = event_tx.send(UiEvent::SubtitleTrackSelected {
-                            track_index: idx,
-                            name: name.clone(),
-                        });
+                            let _ = event_tx.send(UiEvent::SubtitleTrackSelected {
+                                track_index: idx,
+                                name: name.clone(),
+                            });
+                            let active_sub = idx
+                                .and_then(|i| sess.available_subtitle_tracks.get(i));
+                            let (fw, fh) = (
+                                sess.video_metadata.width.unwrap_or(0),
+                                sess.video_metadata.height.unwrap_or(0),
+                            );
+                            video_sink.sync_bitmap_subtitle(
+                                active_sub,
+                                cur_pts,
+                                subtitle_delay_ms,
+                                fw,
+                                fh,
+                                Some(&event_tx),
+                            );
                         let notif = if idx.is_some() {
                             format!("Subtitles: {name}")
                         } else {
@@ -3678,6 +4107,20 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             track_index: next_idx,
                             name: name.clone(),
                         });
+                        let active_sub = next_idx
+                            .and_then(|i| sess.available_subtitle_tracks.get(i));
+                        let (fw, fh) = (
+                            sess.video_metadata.width.unwrap_or(0),
+                            sess.video_metadata.height.unwrap_or(0),
+                        );
+                        video_sink.sync_bitmap_subtitle(
+                            active_sub,
+                            cur_pts,
+                            subtitle_delay_ms,
+                            fw,
+                            fh,
+                            Some(&event_tx),
+                        );
                         let notif = match next_idx {
                             Some(idx) => format!(
                                 "Subtitles: [{}/{}] {}",
@@ -3731,6 +4174,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                             track_index: selected_idx,
                             name: name.clone(),
                         });
+                        video_sink.clear_bitmap_subtitle(&event_tx);
                         let _ = event_tx.send(UiEvent::HudNotification {
                             text: format!("Subtitles: {name}"),
                             timestamp: Instant::now(),
@@ -3927,8 +4371,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     bounded_target,
                                     was_playing,
                                     &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
+                                    &mut video_sink,
                                     &audio_tx,
                                     &mut current_audio_generation,
                                     audio_delay_ms,
@@ -3941,7 +4384,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     Some(&running),
                                 )
                             } else {
-                                overflow_frame = None;
+                                video_sink.clear_overflow();
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 clock.seek_to(bounded_target as f64, now);
@@ -4774,10 +5217,11 @@ pub fn run_playback_worker_with_hw_and_dirs(
 
                                 // Fast-path (<5ms): check already-decoded overflow frame or decode
                                 // the next single frame directly without flushing or keyframe re-seek.
-                                let fast_frame = match overflow_frame.take() {
+                                let fast_frame = match video_sink.take_overflow() {
                                     Some(f)
-                                        if f.pts_ms > current_pts
-                                            && f.pts_ms <= current_pts.saturating_add(max_fast_jump) =>
+                                        if f.pts_ms() > current_pts
+                                            && f.pts_ms()
+                                                <= current_pts.saturating_add(max_fast_jump) =>
                                     {
                                         Some(f)
                                     }
@@ -4786,13 +5230,14 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         // Advance past any already-displayed frame without flushing.
                                         for _ in 0..4 {
                                             let Some(f) = sess.decode_next_video_frame(
+                                                video_sink.is_planar(),
                                                 subtitle_delay_ms,
                                                 Some(&event_tx),
                                             ) else {
                                                 break;
                                             };
-                                            if f.pts_ms > current_pts {
-                                                if f.pts_ms
+                                            if f.pts_ms() > current_pts {
+                                                if f.pts_ms()
                                                     <= current_pts.saturating_add(max_fast_jump)
                                                 {
                                                     candidate = Some(f);
@@ -4805,7 +5250,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 };
 
                                 let landed = if let Some(frame) = fast_frame {
-                                    let landed_pts = frame.pts_ms;
+                                    let landed_pts = frame.pts_ms();
+                                    let (fw, fh) = frame.dimensions();
                                     let step_now = Instant::now();
                                     clock.seek_to(landed_pts as f64, step_now);
                                     clock.set_state(step_now, PlaybackState::Paused);
@@ -4814,12 +5260,18 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         current_audio_generation.wrapping_add(1);
                                     let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                     let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                                    let _ = push_video_frame_stamped(
-                                        frame,
-                                        step_gen,
-                                        &video_ring,
-                                        &mut overflow_frame,
+                                    let active_sub = sess
+                                        .selected_subtitle_track_index
+                                        .and_then(|idx| sess.available_subtitle_tracks.get(idx));
+                                    video_sink.sync_bitmap_subtitle(
+                                        active_sub,
+                                        landed_pts,
+                                        subtitle_delay_ms,
+                                        fw,
+                                        fh,
+                                        Some(&event_tx),
                                     );
+                                    let _ = video_sink.push_stamped(frame, step_gen);
                                     let mut step_snap = last_published_snapshot;
                                     step_snap.media_position_pts =
                                         landed_pts.saturating_mul(1_000_000);
@@ -4836,8 +5288,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         fallback_target_ms,
                                         false,
                                         &clock,
-                                        &video_ring,
-                                        &mut overflow_frame,
+                                        &mut video_sink,
                                         &audio_tx,
                                         &mut current_audio_generation,
                                         audio_delay_ms,
@@ -4874,8 +5325,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     target_ms,
                                     false,
                                     &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
+                                    &mut video_sink,
                                     &audio_tx,
                                     &mut current_audio_generation,
                                     audio_delay_ms,
@@ -4948,6 +5398,51 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 PlayerCommand::SetNightMode(enabled) => {
                     let _ = audio_tx.send(AudioWorkerCommand::SetNightMode(enabled));
                 }
+                PlayerCommand::SetAudioOutputDevice(dev) => {
+                    let label = dev
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("System Default")
+                        .to_string();
+                    if audio_tx
+                        .send(AudioWorkerCommand::SwitchDevice(dev))
+                        .is_err()
+                    {
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: format!("Audio Output switch failed ({label}): audio worker unavailable"),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+                PlayerCommand::SetReplayGainMode(mode) => {
+                    replay_gain_mode = parse_replay_gain_mode(&mode);
+                    let normalized = match replay_gain_mode {
+                        ReplayGainMode::Off => "off",
+                        ReplayGainMode::Album => "album",
+                        ReplayGainMode::Track => "track",
+                    };
+                    if let Some(ref dirs) = user_dirs {
+                        let path = dirs.settings_path();
+                        let mut s = Settings::load(&path);
+                        s.set_replay_gain_mode(normalized);
+                        let _ = s.save(&path);
+                    }
+                    let gain = session
+                        .as_ref()
+                        .map(|sess| sess.active_audio_replay_gain(replay_gain_mode))
+                        .unwrap_or(1.0);
+                    let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(gain));
+                    let label = match replay_gain_mode {
+                        ReplayGainMode::Off => "Off",
+                        ReplayGainMode::Track => "Track",
+                        ReplayGainMode::Album => "Album",
+                    };
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: format!("ReplayGain: {label}"),
+                        timestamp: Instant::now(),
+                    });
+                }
                 PlayerCommand::ResumeAccept => {
                     if let Some(target_ms) = pending_resume_pos_ms.take() {
                         if matches!(party_role, WatchPartyRole::None) {
@@ -4959,8 +5454,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     target_ms,
                                     clock.is_playing(),
                                     &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
+                                    &mut video_sink,
                                     &audio_tx,
                                     &mut current_audio_generation,
                                     audio_delay_ms,
@@ -5092,16 +5586,16 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 let current_gen = clock.seek_generation();
 
                 // First push any pending overflow frame if ring has space
-                if let Some(frame) = overflow_frame.take() {
-                    let frame_pts_ms = frame.pts_ms;
-                    if push_video_frame_stamped(frame, current_gen, &video_ring, &mut overflow_frame) {
+                if let Some(frame) = video_sink.take_overflow() {
+                    let frame_pts_ms = frame.pts_ms();
+                    if video_sink.push_stamped(frame, current_gen) {
                         pts_hist.push(frame_pts_ms);
                         did_work = true;
                     }
                 }
 
                 // Retry previously EAGAIN-rejected video packet before pulling new ones
-                if overflow_frame.is_none() {
+                if !video_sink.has_overflow() {
                     if let Some(packet) = sess.unsent_video_packet.take() {
                         if let Some(ref mut vdec) = sess.video_decoder {
                             let active_sub = sess
@@ -5111,12 +5605,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 packet,
                                 vdec,
                                 &sess.rgba_pool,
+                                &sess.planar_pool,
                                 &mut sess.unsent_video_packet,
                                 active_sub,
                                 subtitle_delay_ms,
                                 current_gen,
-                                &video_ring,
-                                &mut overflow_frame,
+                                &mut video_sink,
+                                Some(&event_tx),
                                 &mut pts_hist,
                             );
                         }
@@ -5128,7 +5623,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 // Cap per-iteration video decodes so UI commands (Seek/Pause/Audio switch) stay sub-frame.
                 const MAX_VIDEO_DECODE_PER_ITER: usize = 3;
                 let mut video_decoded_this_iter = 0usize;
-                while overflow_frame.is_none()
+                while !video_sink.has_overflow()
                     && sess.unsent_video_packet.is_none()
                     && !sess.pending_video_packets.is_empty()
                     && video_decoded_this_iter < MAX_VIDEO_DECODE_PER_ITER
@@ -5142,12 +5637,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 packet,
                                 vdec,
                                 &sess.rgba_pool,
+                                &sess.planar_pool,
                                 &mut sess.unsent_video_packet,
                                 active_sub,
                                 subtitle_delay_ms,
                                 current_gen,
-                                &video_ring,
-                                &mut overflow_frame,
+                                &mut video_sink,
+                                Some(&event_tx),
                                 &mut pts_hist,
                             );
                         }
@@ -5174,7 +5670,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     let pkt_dts = packet.dts_ms.unwrap_or(packet.pts_ms);
                                     sess.last_demuxed_video_dts = Some(pkt_dts);
                                     if sess.pending_video_packets.is_empty()
-                                        && overflow_frame.is_none()
+                                        && !video_sink.has_overflow()
                                         && sess.unsent_video_packet.is_none()
                                     {
                                         if let Some(ref mut vdec) = sess.video_decoder {
@@ -5185,12 +5681,13 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                                 packet,
                                                 vdec,
                                                 &sess.rgba_pool,
+                                                &sess.planar_pool,
                                                 &mut sess.unsent_video_packet,
                                                 active_sub,
                                                 subtitle_delay_ms,
                                                 current_gen,
-                                                &video_ring,
-                                                &mut overflow_frame,
+                                                &mut video_sink,
+                                                Some(&event_tx),
                                                 &mut pts_hist,
                                             );
                                             video_decoded_this_iter += 1;
@@ -5201,9 +5698,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 } else if Some(packet.track_id) == sess.audio_track_id {
                                     sess.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
                                     if let Some(ref mut adec) = sess.audio_decoder {
-                                        if let Ok(pcm_frames) =
-                                            adec.decode_packet_us(&packet.data, packet.pts_us)
-                                        {
+                                        if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
                                             for pcm in pcm_frames {
                                                 if !pcm.samples.is_empty() {
                                                     let _ = audio_tx.send(
@@ -5251,35 +5746,60 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         let _ = vdec.send_eof();
                                         sess.video_eof_sent = true;
                                     }
-                                    while overflow_frame.is_none() {
-                                        match vdec.receive_frame_rgba_pooled(
-                                            &sess.rgba_pool,
-                                            current_gen,
-                                        ) {
-                                            Ok(Some(mut rgba)) => {
-                                                let pts_ms = rgba.pts_ms;
-                                                let active_sub = sess
-                                                    .selected_subtitle_track_index
-                                                    .and_then(|idx| {
-                                                        sess.available_subtitle_tracks.get(idx)
-                                                    });
-                                                composite_active_bitmap_subtitle(
-                                                    &mut rgba,
-                                                    active_sub,
-                                                    pts_ms,
-                                                    subtitle_delay_ms,
-                                                );
-                                                if !push_video_frame_stamped(
-                                                    rgba,
-                                                    current_gen,
-                                                    &video_ring,
-                                                    &mut overflow_frame,
-                                                ) {
-                                                    break;
+                                    let use_planar = video_sink.is_planar();
+                                    while !video_sink.has_overflow() {
+                                        let active_sub = sess
+                                            .selected_subtitle_track_index
+                                            .and_then(|idx| sess.available_subtitle_tracks.get(idx));
+                                        if use_planar {
+                                            match vdec.receive_frame_planar_pooled(
+                                                &sess.planar_pool,
+                                                current_gen,
+                                            ) {
+                                                Ok(Some(planar)) => {
+                                                    let pts_ms = planar.pts_ms;
+                                                    let (fw, fh) = (planar.width, planar.height);
+                                                    video_sink.sync_bitmap_subtitle(
+                                                        active_sub,
+                                                        pts_ms,
+                                                        subtitle_delay_ms,
+                                                        fw,
+                                                        fh,
+                                                        Some(&event_tx),
+                                                    );
+                                                    if !video_sink.push_stamped(
+                                                        DecodedVideoFrame::Planar(planar),
+                                                        current_gen,
+                                                    ) {
+                                                        break;
+                                                    }
+                                                    pts_hist.push(pts_ms);
                                                 }
-                                                pts_hist.push(pts_ms);
+                                                _ => break,
                                             }
-                                            _ => break,
+                                        } else {
+                                            match vdec.receive_frame_rgba_pooled(
+                                                &sess.rgba_pool,
+                                                current_gen,
+                                            ) {
+                                                Ok(Some(mut rgba)) => {
+                                                    let pts_ms = rgba.pts_ms;
+                                                    composite_active_bitmap_subtitle(
+                                                        &mut rgba,
+                                                        active_sub,
+                                                        pts_ms,
+                                                        subtitle_delay_ms,
+                                                    );
+                                                    if !video_sink.push_stamped(
+                                                        DecodedVideoFrame::Rgba(rgba),
+                                                        current_gen,
+                                                    ) {
+                                                        break;
+                                                    }
+                                                    pts_hist.push(pts_ms);
+                                                }
+                                                _ => break,
+                                            }
                                         }
                                     }
                                 }
@@ -5356,8 +5876,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                     clamped_target,
                                     was_playing,
                                     &clock,
-                                    &video_ring,
-                                    &mut overflow_frame,
+                                    &mut video_sink,
                                     &audio_tx,
                                     &mut current_audio_generation,
                                     audio_delay_ms,
@@ -6330,8 +6849,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         clamped_ref_ms,
                                         false,
                                         &clock,
-                                        &video_ring,
-                                        &mut overflow_frame,
+                                        &mut video_sink,
                                         &audio_tx,
                                         &mut current_audio_generation,
                                         audio_delay_ms,
@@ -6401,8 +6919,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                         target_pts_ms,
                                         was_playing,
                                         &clock,
-                                        &video_ring,
-                                        &mut overflow_frame,
+                                        &mut video_sink,
                                         &audio_tx,
                                         &mut current_audio_generation,
                                         audio_delay_ms,
@@ -6582,7 +7099,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 Some(s) => (
                     s.eof_reached,
                     s.video_track_id.is_some(),
-                    video_ring.is_empty()
+                    video_sink.is_empty()
                         && s.pending_video_packets.is_empty()
                         && s.unsent_video_packet.is_none(),
                 ),
@@ -6595,7 +7112,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                     demux_eof,
                     has_video_track,
                     video_drained,
-                    overflow_frame.is_some(),
+                    video_sink.has_overflow(),
                 )
             {
                 let is_party_client = matches!(party_role, WatchPartyRole::Client { .. });
@@ -6609,8 +7126,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
                                 0,
                                 is_playing,
                                 &clock,
-                                &video_ring,
-                                &mut overflow_frame,
+                                &mut video_sink,
                                 &audio_tx,
                                 &mut current_audio_generation,
                                 audio_delay_ms,
@@ -6800,8 +7316,8 @@ pub fn run_playback_worker_with_hw_and_dirs(
                 && session
                     .as_ref()
                     .is_some_and(|s| s.video_track_id.is_some() && !s.eof_reached)
-                && video_ring.is_empty()
-                && overflow_frame.is_none();
+                && video_sink.is_empty()
+                && !video_sink.has_overflow();
             if ring_starved {
                 let since = *video_ring_starved_since.get_or_insert(now);
                 if now.duration_since(since) >= Duration::from_millis(VIDEO_BUFFERING_STARVATION_MS)
@@ -6942,18 +7458,21 @@ pub fn launch_desktop_player_app(
     launch_desktop_player_app_with_hwdec(initial_file, None)
 }
 
-/// Launches the full desktop graphical player with an explicit hardware decoding configuration.
+/// Launches the full desktop graphical player with an explicit hardware decoding configuration,
+/// using the zero-copy planar GPU video pipeline (`PlanarFramePool` + `VideoFramePlanar` ring)
+/// and GPU/egui bitmap subtitle overlay events.
 pub fn launch_desktop_player_app_with_hwdec(
     initial_file: Option<PathBuf>,
     hwdec: Option<HwdecConfig>,
 ) -> Result<(), CoreError> {
     let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-    let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, VIDEO_RING_CAPACITY>::new());
+    let video_ring = Arc::new(SpscRingBuffer::<VideoFramePlanar, VIDEO_RING_CAPACITY>::new());
     let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
     let (command_tx, command_rx) = channel::<PlayerCommand>();
     let (audio_tx, audio_rx) = channel::<AudioWorkerCommand>();
     let audio_shutdown_tx = audio_tx.clone();
     let (event_tx, event_rx) = channel::<UiEvent>();
+    let audio_event_tx = event_tx.clone();
     let running = Arc::new(AtomicBool::new(true));
 
     // Spawn dedicated audio sink worker thread
@@ -6962,11 +7481,11 @@ pub fn launch_desktop_player_app_with_hwdec(
     let audio_handle = thread::Builder::new()
         .name("syncverse-audio-worker".to_string())
         .spawn(move || {
-            run_audio_sink_worker(audio_rx, audio_clock, audio_running);
+            run_audio_sink_worker(audio_rx, audio_clock, audio_running, audio_event_tx);
         })
         .map_err(|e| CoreError::Runtime(format!("Failed to spawn audio worker thread: {e}")))?;
 
-    // Spawn dedicated background playback coordinator thread
+    // Spawn dedicated background playback coordinator thread (planar GPU video pipeline)
     let thread_exchange = Arc::clone(&exchange);
     let thread_video_ring = Arc::clone(&video_ring);
     let thread_clock = Arc::clone(&clock);
@@ -6975,7 +7494,7 @@ pub fn launch_desktop_player_app_with_hwdec(
     let worker_handle = thread::Builder::new()
         .name("syncverse-playback-worker".to_string())
         .spawn(move || {
-            run_playback_worker_with_hw_and_dirs(
+            run_playback_worker_planar_with_hw_and_dirs(
                 command_rx,
                 audio_tx,
                 event_tx,
@@ -6990,7 +7509,7 @@ pub fn launch_desktop_player_app_with_hwdec(
         .map_err(|e| CoreError::Runtime(format!("Failed to spawn playback worker thread: {e}")))?;
 
     // Run native graphical player on main thread (blocks until window is closed)
-    let gui_res = syncverse_ui::run_desktop_player(
+    let gui_res = syncverse_ui::run_desktop_player_planar(
         initial_file,
         exchange,
         video_ring,
@@ -7364,6 +7883,7 @@ mod tests {
             &resampler,
             &mut wsola,
             &clock,
+            None,
         ));
         assert!((speed - 1.5).abs() < 1e-6);
         assert!((wsola.speed() - 1.5).abs() < 1e-6);
@@ -7387,6 +7907,7 @@ mod tests {
             &resampler,
             &mut wsola,
             &clock,
+            None,
         ));
         assert!(!should_use_wsola(speed));
 
@@ -7408,6 +7929,7 @@ mod tests {
             &resampler,
             &mut wsola,
             &clock,
+            None,
         ));
         assert!(night_mode.is_enabled());
 
@@ -7429,6 +7951,7 @@ mod tests {
             &resampler,
             &mut wsola,
             &clock,
+            None,
         ));
         assert!((replay_gain - 0.5).abs() < 1e-6);
 
@@ -7450,9 +7973,80 @@ mod tests {
             &resampler,
             &mut wsola,
             &clock,
+            None,
         ));
         assert_eq!(local_gen, 1);
         assert!(needs_fade_in);
         assert!((replay_gain - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_worker_video_sink_planar_bitmap_subtitle_dedup_and_clear() {
+        use syncverse_common::subtitles::{
+            SubtitleBitmap, SubtitleCue as CommonSubtitleCue, SubtitleSource,
+            SubtitleTrack as CommonSubtitleTrack,
+        };
+        use syncverse_common::time::MediaTime;
+
+        let ring = Arc::new(SpscRingBuffer::<VideoFramePlanar, VIDEO_RING_CAPACITY>::new());
+        let mut sink = WorkerVideoSink::Planar {
+            ring,
+            overflow: None,
+            last_emitted_bitmap: None,
+        };
+        let (tx, rx) = channel::<UiEvent>();
+
+        let rgba: Arc<[u8]> = Arc::from(vec![255u8; 4 * 4 * 2]);
+        let rgba_ptr = Arc::as_ptr(&rgba) as *const u8 as usize;
+        let bmp = SubtitleBitmap {
+            x: 100,
+            y: 800,
+            width: 4,
+            height: 2,
+            canvas_width: 1920,
+            canvas_height: 1080,
+            rgba,
+        };
+        let cue = CommonSubtitleCue::new_bitmap(
+            MediaTime::from_millis(1000),
+            MediaTime::from_millis(3000),
+            bmp,
+        );
+        let track = CommonSubtitleTrack::new(
+            0,
+            SubtitleSource::Embedded,
+            "hdmv_pgs_subtitle",
+            Some("eng".to_string()),
+            "English PGS",
+            vec![cue],
+        );
+
+        // Inside cue window -> emits BitmapSubtitleOverlay(Some(_)) sharing exact Arc buffer (zero-copy).
+        sink.sync_bitmap_subtitle(Some(&track), 1500, 0, 1920, 1080, Some(&tx));
+        match rx.try_recv().expect("must emit initial bitmap overlay") {
+            UiEvent::BitmapSubtitleOverlay(Some(ov)) => {
+                assert_eq!(ov.width, 4);
+                assert_eq!(ov.height, 2);
+                assert_eq!(ov.x, 100);
+                assert_eq!(ov.y, 800);
+                assert_eq!(Arc::as_ptr(&ov.rgba) as *const u8 as usize, rgba_ptr);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Same cue on subsequent frame -> deduplicated (no redundant event emitted).
+        sink.sync_bitmap_subtitle(Some(&track), 2000, 0, 1920, 1080, Some(&tx));
+        assert!(rx.try_recv().is_err(), "duplicate bitmap overlay must be suppressed");
+
+        // Past cue end -> emits BitmapSubtitleOverlay(None) once.
+        sink.sync_bitmap_subtitle(Some(&track), 3500, 0, 1920, 1080, Some(&tx));
+        assert!(matches!(
+            rx.try_recv().expect("must emit clear event"),
+            UiEvent::BitmapSubtitleOverlay(None)
+        ));
+
+        // Staying outside cue window -> no redundant None event.
+        sink.sync_bitmap_subtitle(Some(&track), 4000, 0, 1920, 1080, Some(&tx));
+        assert!(rx.try_recv().is_err(), "redundant None clear must be suppressed");
     }
 }

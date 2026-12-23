@@ -26,7 +26,8 @@ pub mod viewport;
 
 pub use ab_loop::AbRepeatState;
 pub use app::{
-    create_native_options, run_desktop_gui, run_desktop_player, SyncplayApp, SyncverseApp,
+    create_native_options, run_desktop_gui, run_desktop_player, run_desktop_player_planar,
+    SyncplayApp, SyncverseApp,
 };
 pub use aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 pub use controls::{
@@ -77,6 +78,6 @@ pub use updater::{
 };
 pub use video_effects::VideoColorAdjustments;
 pub use viewport::{
-    VideoFrameSource, VideoTextureBuffer, VideoViewport, ViewportAction, ViewportDisplayMode,
-    ViewportGeometry,
+    PlanarVideoFrameSource, VideoFrameSource, VideoRingSource, VideoTextureBuffer, VideoViewport,
+    ViewportAction, ViewportDisplayMode, ViewportGeometry,
 };

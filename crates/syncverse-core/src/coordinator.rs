@@ -244,7 +244,9 @@ impl PlayerCoordinator {
             | PlayerCommand::SetResumePolicy(_)
             | PlayerCommand::SetRememberPerFile(_)
             | PlayerCommand::SetRememberSettings(_)
-            | PlayerCommand::SetHwdecMode(_) => {
+            | PlayerCommand::SetHwdecMode(_)
+            | PlayerCommand::SetAudioOutputDevice(_)
+            | PlayerCommand::SetReplayGainMode(_) => {
                 // Handled in watch-party networking integration / playback runtime
             }
         }

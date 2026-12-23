@@ -80,6 +80,57 @@ impl<const N: usize> PlanarVideoFrameSource for SpscRingBuffer<VideoFramePlanar,
     }
 }
 
+/// Polymorphic video frame ring source supporting either packed RGBA or GPU-native planar YUV/NV12/P010LE rings.
+#[derive(Clone)]
+pub enum VideoRingSource {
+    /// Legacy packed RGBA8888 frame ring buffer.
+    Rgba(Arc<dyn VideoFrameSource>),
+    /// Zero-copy planar YUV420p / NV12 / P010LE GPU frame ring buffer.
+    Planar(Arc<dyn PlanarVideoFrameSource>),
+}
+
+impl VideoRingSource {
+    /// Wraps a typed packed-RGBA SPSC ring buffer.
+    pub fn from_rgba<const N: usize>(ring: Arc<SpscRingBuffer<VideoFrameRGBA, N>>) -> Self {
+        Self::Rgba(ring)
+    }
+
+    /// Wraps a typed planar YUV/NV12/P010LE SPSC ring buffer.
+    pub fn from_planar<const N: usize>(ring: Arc<SpscRingBuffer<VideoFramePlanar, N>>) -> Self {
+        Self::Planar(ring)
+    }
+
+    /// Returns the number of frames currently queued in the underlying ring buffer.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Rgba(r) => r.len(),
+            Self::Planar(r) => r.len(),
+        }
+    }
+
+    /// Returns the fixed capacity of the underlying ring buffer.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Rgba(r) => r.capacity(),
+            Self::Planar(r) => r.capacity(),
+        }
+    }
+
+    /// Returns `true` if the underlying ring buffer currently holds zero frames.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` when this source delivers planar GPU frames.
+    #[inline]
+    pub fn is_planar(&self) -> bool {
+        matches!(self, Self::Planar(_))
+    }
+}
+
 /// Geometric display mode for the video viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewportDisplayMode {
@@ -656,6 +707,25 @@ impl VideoViewport {
         }
     }
 
+    /// Consumes incoming video frames from a polymorphic [`VideoRingSource`] (either RGBA or
+    /// planar GPU frames) according to `MasterClock` pacing.
+    pub fn update_playback_ring(
+        &mut self,
+        ctx: &Context,
+        video_ring: &VideoRingSource,
+        clock: &MasterClock,
+        now: Instant,
+    ) {
+        match video_ring {
+            VideoRingSource::Rgba(ring) => {
+                self.update_playback_source(ctx, ring.as_ref(), clock, now);
+            }
+            VideoRingSource::Planar(ring) => {
+                self.update_playback_planar_source(ctx, ring.as_ref(), clock, now);
+            }
+        }
+    }
+
     /// Consumes incoming video frames from an SPSC ring buffer of any capacity `N`
     /// according to `MasterClock` pacing.
     ///
@@ -795,6 +865,7 @@ impl VideoViewport {
         self.pending_click = None;
         self.last_double_click = None;
         self.recent_upload_times.clear();
+        self.clear_bitmap_subtitle();
     }
 
     /// Returns `true` when at least one video frame texture or planar GPU frame has been uploaded for the current stream.
@@ -897,6 +968,9 @@ impl VideoViewport {
     }
 
     /// Returns a copy of the most recently presented video frame for lossless screenshot saving.
+    ///
+    /// When the viewport holds a planar GPU frame, performs on-demand CPU color/HDR conversion
+    /// only when invoked (zero overhead during normal playback).
     pub fn capture_frame(&self) -> Option<VideoFrameRGBA> {
         if let Some(ref frame) = self.last_frame {
             return Some(frame.clone());
@@ -908,6 +982,12 @@ impl VideoViewport {
                 self.gpu_presenter.tonemap_operator(),
             )
         })
+    }
+
+    /// Alias for [`Self::capture_frame`], returning a packed RGBA frame from either the active
+    /// RGBA frame or on-demand converted planar GPU frame.
+    pub fn take_screenshot_rgba(&self) -> Option<VideoFrameRGBA> {
+        self.capture_frame()
     }
 
     /// Returns the currently active video dimensions `(width, height)`.

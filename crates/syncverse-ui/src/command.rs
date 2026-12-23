@@ -129,6 +129,10 @@ pub enum PlayerCommand {
     SetAudioStereoPan(f32),
     /// Enable or disable Night Mode (dialogue boost + 4:1 dynamics compressor + ceiling limiter).
     SetNightMode(bool),
+    /// Select the active audio output device (`None` = system default).
+    SetAudioOutputDevice(Option<String>),
+    /// Set ReplayGain loudness normalization mode (`"off"`, `"track"`, or `"album"`).
+    SetReplayGainMode(String),
 }
 
 #[cfg(test)]

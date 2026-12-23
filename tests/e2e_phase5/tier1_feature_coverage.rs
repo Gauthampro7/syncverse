@@ -64,8 +64,8 @@ fn test_f1_update_check_missing_asset_fallback() {
     let assets = vec![
         ("syncplay-alt-generic-source.tar.gz".to_string(), "https://example.com/src.tar.gz".to_string()),
     ];
-    // Fallback selects first asset if no OS string matches
-    assert_eq!(select_asset_for_os(&assets, "solaris"), Some("https://example.com/src.tar.gz".to_string()));
+    // Unmatched OS returns None so callers fall back to release_url instead of a wrong-OS binary
+    assert_eq!(select_asset_for_os(&assets, "solaris"), None);
     // Empty asset list returns None
     assert_eq!(select_asset_for_os(&[], "linux"), None);
 }

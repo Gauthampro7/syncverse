@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, CornerRadius, Stroke, ViewportBuilder, ViewportCommand};
 use syncverse_chat::ChatRecord;
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
-use syncverse_codecs::VideoFrameRGBA;
+use syncverse_codecs::{VideoFramePlanar, VideoFrameRGBA};
 
 use crate::command::PlayerCommand;
 use crate::event::{SubtitleBitmapCue, TrackSubtitleEvent, UiEvent};
@@ -25,7 +25,7 @@ use crate::gui::subtitle_overlay::{
 };
 use crate::gui::theme::{apply_syncverse_theme, OptimisticToggle};
 use crate::gui::viewport::{
-    AudioNowPlayingContext, VideoFrameSource, VideoViewport, WelcomeHubContext,
+    AudioNowPlayingContext, VideoRingSource, VideoViewport, WelcomeHubContext,
 };
 use crate::osd::OsdOverlay;
 use crate::overlay::{ShutterFlash, TransportGlyph, TransportGlyphKind};
@@ -123,7 +123,7 @@ pub struct SyncverseApp {
     shortcuts_dialog: ShortcutsDialog,
     about_dialog: AboutDialog,
     exchange: Arc<TripleBufferSnapshotExchange>,
-    video_ring: Arc<dyn VideoFrameSource>,
+    video_ring: VideoRingSource,
     clock: Arc<MasterClock>,
     command_tx: Sender<PlayerCommand>,
     event_rx: Receiver<UiEvent>,
@@ -209,7 +209,8 @@ pub type SyncplayApp = SyncverseApp;
 impl Default for SyncverseApp {
     fn default() -> Self {
         let exchange = Arc::new(TripleBufferSnapshotExchange::new());
-        let video_ring = Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new());
+        let video_ring =
+            VideoRingSource::from_rgba(Arc::new(SpscRingBuffer::<VideoFrameRGBA, 32>::new()));
         let clock = Arc::new(MasterClock::new(0.0, 1.0, PlaybackState::Paused));
         let (command_tx, _command_rx) = channel::<PlayerCommand>();
         let (_event_tx, event_rx) = channel::<UiEvent>();
@@ -407,11 +408,53 @@ impl SyncverseApp {
         self.cached_clipboard = Some(text.into());
     }
 
-    /// Constructs a `SyncverseApp` with explicit presentation subsystems and eframe context.
+    /// Constructs a `SyncverseApp` with explicit packed-RGBA presentation subsystems and eframe context.
     pub fn with_subsystems<const N: usize>(
         cc: &eframe::CreationContext<'_>,
         exchange: Arc<TripleBufferSnapshotExchange>,
         video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, N>>,
+        clock: Arc<MasterClock>,
+        command_tx: Sender<PlayerCommand>,
+        event_rx: Receiver<UiEvent>,
+        initial_file: Option<PathBuf>,
+    ) -> Self {
+        Self::with_subsystems_source(
+            cc,
+            exchange,
+            VideoRingSource::from_rgba(video_ring),
+            clock,
+            command_tx,
+            event_rx,
+            initial_file,
+        )
+    }
+
+    /// Constructs a `SyncverseApp` backed by a GPU-native planar YUV/NV12/P010LE frame ring buffer
+    /// and eframe creation context.
+    pub fn with_planar_subsystems<const N: usize>(
+        cc: &eframe::CreationContext<'_>,
+        exchange: Arc<TripleBufferSnapshotExchange>,
+        video_ring: Arc<SpscRingBuffer<VideoFramePlanar, N>>,
+        clock: Arc<MasterClock>,
+        command_tx: Sender<PlayerCommand>,
+        event_rx: Receiver<UiEvent>,
+        initial_file: Option<PathBuf>,
+    ) -> Self {
+        Self::with_subsystems_source(
+            cc,
+            exchange,
+            VideoRingSource::from_planar(video_ring),
+            clock,
+            command_tx,
+            event_rx,
+            initial_file,
+        )
+    }
+
+    fn with_subsystems_source(
+        cc: &eframe::CreationContext<'_>,
+        exchange: Arc<TripleBufferSnapshotExchange>,
+        video_ring: VideoRingSource,
         clock: Arc<MasterClock>,
         command_tx: Sender<PlayerCommand>,
         event_rx: Receiver<UiEvent>,
@@ -546,11 +589,45 @@ impl SyncverseApp {
         app
     }
 
-    /// Constructs a `SyncverseApp` with explicit subsystems for headless integration testing
-    /// without requiring an `eframe::CreationContext` or spawning network update checks.
+    /// Constructs a `SyncverseApp` with explicit packed-RGBA subsystems for headless integration
+    /// testing without requiring an `eframe::CreationContext` or spawning network update checks.
     pub fn with_headless_subsystems<const N: usize>(
         exchange: Arc<TripleBufferSnapshotExchange>,
         video_ring: Arc<SpscRingBuffer<VideoFrameRGBA, N>>,
+        clock: Arc<MasterClock>,
+        command_tx: Sender<PlayerCommand>,
+        event_rx: Receiver<UiEvent>,
+    ) -> Self {
+        Self::with_headless_subsystems_source(
+            exchange,
+            VideoRingSource::from_rgba(video_ring),
+            clock,
+            command_tx,
+            event_rx,
+        )
+    }
+
+    /// Constructs a `SyncverseApp` with a planar YUV/NV12/P010LE video frame ring buffer for
+    /// headless integration testing without requiring an `eframe::CreationContext`.
+    pub fn with_headless_planar_subsystems<const N: usize>(
+        exchange: Arc<TripleBufferSnapshotExchange>,
+        video_ring: Arc<SpscRingBuffer<VideoFramePlanar, N>>,
+        clock: Arc<MasterClock>,
+        command_tx: Sender<PlayerCommand>,
+        event_rx: Receiver<UiEvent>,
+    ) -> Self {
+        Self::with_headless_subsystems_source(
+            exchange,
+            VideoRingSource::from_planar(video_ring),
+            clock,
+            command_tx,
+            event_rx,
+        )
+    }
+
+    fn with_headless_subsystems_source(
+        exchange: Arc<TripleBufferSnapshotExchange>,
+        video_ring: VideoRingSource,
         clock: Arc<MasterClock>,
         command_tx: Sender<PlayerCommand>,
         event_rx: Receiver<UiEvent>,
@@ -1242,6 +1319,10 @@ impl SyncverseApp {
                     self.controls_state.video_dialog.hwdec_mode = norm;
                 }
             }
+            if settings.get(keys::REPLAY_GAIN_MODE).is_some() {
+                self.controls_state.audio_dialog.replay_gain_mode =
+                    settings.replay_gain_mode().to_string();
+            }
         }
     }
 
@@ -1376,9 +1457,28 @@ impl SyncverseApp {
             let filename = format!("Syncverse_Snapshot_{}.png", timestamp);
             let target_path = pictures_dir.join(&filename);
 
+            let packed_bytes: std::borrow::Cow<'_, [u8]> = {
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                let row_bytes = w.saturating_mul(4);
+                if frame.stride == row_bytes {
+                    std::borrow::Cow::Borrowed(&frame.data[..row_bytes.saturating_mul(h)])
+                } else {
+                    let mut packed = Vec::with_capacity(row_bytes.saturating_mul(h));
+                    for y in 0..h {
+                        let start = y.saturating_mul(frame.stride);
+                        let end = start.saturating_add(row_bytes);
+                        if end <= frame.data.len() {
+                            packed.extend_from_slice(&frame.data[start..end]);
+                        }
+                    }
+                    std::borrow::Cow::Owned(packed)
+                }
+            };
+
             match image::save_buffer_with_format(
                 &target_path,
-                &frame.data,
+                &packed_bytes,
                 frame.width,
                 frame.height,
                 image::ColorType::Rgba8,
@@ -2114,6 +2214,7 @@ impl SyncverseApp {
                     self.subtitle_track_index = track_index;
                     self.controls_state.subtitle_dialog.select_track(track_index);
                     self.active_subtitle_cues.clear();
+                    self.viewport.clear_bitmap_subtitle();
                     self.invalidate_subtitle_cache();
                     ctx.request_repaint();
                     let msg = if name == "Off" || track_index.is_none() {
@@ -2362,6 +2463,13 @@ impl SyncverseApp {
                     self.connect_dialog.nat_kind = Some(kind);
                     self.connect_dialog.public_addr = public_addr;
                     self.connect_dialog.nat_error = err_str;
+                }
+                UiEvent::BitmapSubtitleOverlay(overlay) => {
+                    self.viewport.set_bitmap_subtitle(overlay);
+                    ctx.request_repaint();
+                }
+                UiEvent::AudioOutputDevicesDiscovered(devices) => {
+                    self.controls_state.audio_dialog.available_output_devices = devices;
                 }
             }
         }
@@ -3327,7 +3435,7 @@ impl SyncverseApp {
 
         // 7. Update video frames from SPSC ring against presentation clock
         self.viewport
-            .update_playback_source(&ctx, self.video_ring.as_ref(), &self.clock, now);
+            .update_playback_ring(&ctx, &self.video_ring, &self.clock, now);
         if self.viewport.has_texture()
             || (self.is_loading_file.is_some()
                 && snapshot.is_playing()
@@ -5177,13 +5285,25 @@ impl SyncverseApp {
                     let _ = self.command_tx.send(PlayerCommand::SetAudioDelay(delay_ms));
                 }
                 crate::gui::AudioConfigAction::SelectOutputDevice(device) => {
-                    let label = device.as_deref().unwrap_or("System Default");
-                    self.osd_overlay
-                        .show_notification(format!("Audio Output: {label}"), now);
+                    let label = device.as_deref().unwrap_or("System Default").to_string();
+                    if self
+                        .command_tx
+                        .send(PlayerCommand::SetAudioOutputDevice(device))
+                        .is_err()
+                    {
+                        self.osd_overlay
+                            .show_notification(format!("Audio Output: {label}"), now);
+                    }
                 }
                 crate::gui::AudioConfigAction::SetReplayGainMode(mode) => {
-                    self.osd_overlay
-                        .show_notification(format!("ReplayGain: {mode}"), now);
+                    if self
+                        .command_tx
+                        .send(PlayerCommand::SetReplayGainMode(mode.clone()))
+                        .is_err()
+                    {
+                        self.osd_overlay
+                            .show_notification(format!("ReplayGain: {mode}"), now);
+                    }
                 }
             }
         }
@@ -5726,7 +5846,7 @@ pub fn create_native_options() -> eframe::NativeOptions {
     }
 }
 
-/// Runs the native desktop graphical player with explicit subsystems.
+/// Runs the native desktop graphical player with explicit packed-RGBA subsystems.
 pub fn run_desktop_player<const N: usize>(
     initial_file: Option<PathBuf>,
     exchange: Arc<TripleBufferSnapshotExchange>,
@@ -5742,6 +5862,34 @@ pub fn run_desktop_player<const N: usize>(
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(SyncverseApp::with_subsystems(
+                cc,
+                exchange,
+                video_ring,
+                clock,
+                command_tx,
+                event_rx,
+                initial_file,
+            )))
+        }),
+    )
+}
+
+/// Runs the native desktop graphical player with a GPU-native planar YUV/NV12/P010LE video frame ring.
+pub fn run_desktop_player_planar<const N: usize>(
+    initial_file: Option<PathBuf>,
+    exchange: Arc<TripleBufferSnapshotExchange>,
+    video_ring: Arc<SpscRingBuffer<VideoFramePlanar, N>>,
+    clock: Arc<MasterClock>,
+    command_tx: Sender<PlayerCommand>,
+    event_rx: Receiver<UiEvent>,
+) -> Result<(), eframe::Error> {
+    let native_options = create_native_options();
+
+    eframe::run_native(
+        "Syncverse — Desktop Media Player",
+        native_options,
+        Box::new(move |cc| {
+            Ok(Box::new(SyncverseApp::with_planar_subsystems(
                 cc,
                 exchange,
                 video_ring,

@@ -502,7 +502,7 @@ fn test_updater_release_json_parsing_and_asset_selection() {
     assert_eq!(select_asset_for_os(&assets, "windows"), Some("http://win".to_string()));
     assert_eq!(select_asset_for_os(&assets, "linux"), Some("http://linux".to_string()));
     assert_eq!(select_asset_for_os(&assets, "macos"), Some("http://mac".to_string()));
-    assert_eq!(select_asset_for_os(&assets, "freebsd"), Some("http://win".to_string())); // Fallback to first
+    assert_eq!(select_asset_for_os(&assets, "freebsd"), None); // Unmatched OS falls back to release_url, never wrong-OS binary
 }
 
 // ============================================================================

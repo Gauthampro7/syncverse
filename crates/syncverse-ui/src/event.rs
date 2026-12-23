@@ -267,6 +267,11 @@ pub enum UiEvent {
     },
     /// Playback reached the end of the loaded media (EOF).
     PlaybackEofReached,
+    /// Active rasterized bitmap subtitle overlay (PGS / VobSub / DVB) to render directly on top
+    /// of the video viewport rectangle, or `None` to clear the active bitmap subtitle.
+    BitmapSubtitleOverlay(Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>),
+    /// Enumerated host audio output device names discovered on worker startup.
+    AudioOutputDevicesDiscovered(Vec<String>),
 }
 
 #[cfg(test)]

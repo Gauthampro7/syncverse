@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use syncverse_codecs::frame::VideoFrameRGBA;
 use syncverse_codecs::subtitle_decoder::{DecodedSubtitleEvent, UniversalSubtitleDecoder};
 use syncverse_common::subtitles::{
@@ -13,7 +14,7 @@ use syncverse_common::time::MediaTime;
 use syncverse_demux::{TrackInfo, TrackType, UniversalDemuxer};
 use syncverse_ui::event::UiEvent;
 use syncverse_ui::gui::subtitle_overlay::{
-    SubtitleCue as UiSubtitleCue, SubtitleTrack as UiSubtitleTrack,
+    BitmapSubtitleOverlay, SubtitleCue as UiSubtitleCue, SubtitleTrack as UiSubtitleTrack,
 };
 
 /// Metadata and stateful decoder entry for an embedded container subtitle stream.
@@ -229,6 +230,92 @@ pub(crate) fn process_embedded_subtitle_packet(
             }
         }
     }
+}
+
+/// Lightweight deduplication key identifying an emitted GPU/egui bitmap subtitle overlay so
+/// `UiEvent::BitmapSubtitleOverlay` is only dispatched when the active bitmap cue changes or clears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BitmapOverlayKey {
+    start_ms: u64,
+    end_ms: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    rgba_ptr: usize,
+}
+
+/// Extracts the active rasterized RGBA bitmap subtitle (PGS / DVD VobSub / DVB) at `pts_ms`
+/// without performing any CPU alpha-blending on the decode thread.
+///
+/// Shares the decoded RGBA pixel buffer via `Arc::clone` (O(1) zero-copy) and returns a
+/// deduplication [`BitmapOverlayKey`] paired with the [`BitmapSubtitleOverlay`] ready for
+/// GPU/egui rendering on top of `video_rect`.
+pub(crate) fn extract_active_bitmap_subtitle(
+    active_track: Option<&CommonSubtitleTrack>,
+    pts_ms: u64,
+    subtitle_delay_ms: i64,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(BitmapOverlayKey, BitmapSubtitleOverlay)> {
+    let track = active_track?;
+    let effective_pts_ms = (pts_ms as i64).saturating_sub(subtitle_delay_ms).max(0) as u64;
+    let effective_time = MediaTime::from_millis(effective_pts_ms);
+    let active_cues = track.active_cues_at(effective_time);
+
+    for cue in active_cues.into_iter().rev() {
+        let Some(ref bmp) = cue.bitmap else {
+            continue;
+        };
+        let bw = bmp.width as usize;
+        let bh = bmp.height as usize;
+        if bw == 0 || bh == 0 {
+            continue;
+        }
+        let expected_rgba_len = bw.saturating_mul(bh).saturating_mul(4);
+        if bmp.rgba.len() < expected_rgba_len {
+            continue;
+        }
+
+        let canvas_w = if bmp.canvas_width > 0 {
+            bmp.canvas_width
+        } else {
+            frame_w
+        };
+        let canvas_h = if bmp.canvas_height > 0 {
+            bmp.canvas_height
+        } else {
+            frame_h
+        };
+        let x = bmp.x as i32;
+        let y = bmp.y as i32;
+
+        let key = BitmapOverlayKey {
+            start_ms: cue.start.as_millis(),
+            end_ms: cue.end.as_millis(),
+            x,
+            y,
+            width: bmp.width,
+            height: bmp.height,
+            canvas_w,
+            canvas_h,
+            rgba_ptr: Arc::as_ptr(&bmp.rgba) as *const u8 as usize,
+        };
+        let overlay = BitmapSubtitleOverlay {
+            rgba: Arc::clone(&bmp.rgba),
+            width: bmp.width,
+            height: bmp.height,
+            x,
+            y,
+            canvas_w,
+            canvas_h,
+        };
+        return Some((key, overlay));
+    }
+
+    None
 }
 
 /// Composites any active rasterized RGBA bitmap subtitles (PGS, DVD VobSub, DVB) onto

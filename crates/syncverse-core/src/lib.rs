@@ -27,7 +27,9 @@ pub use playback_runtime::{
     compute_playback_idle_timeout, compute_session_replay_gain_linear,
     evaluate_host_lost_migration, evaluate_host_lost_migration_with_metrics,
     launch_desktop_player_app, parse_replay_gain_mode, run_audio_sink_worker_with_sink,
-    run_playback_worker, AudioWorkerCommand, HostLostDecision, VIDEO_RING_CAPACITY,
+    run_audio_sink_worker_with_sink_and_events, run_playback_worker,
+    run_playback_worker_planar_with_hw_and_dirs, AudioWorkerCommand, HostLostDecision,
+    VIDEO_RING_CAPACITY,
 };
 pub use subtitle_runtime::{to_ui_subtitle_cue, to_ui_subtitle_tracks};
 pub use syncverse_common::normalize_target_path;
