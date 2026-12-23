@@ -261,6 +261,12 @@ pub struct SidebarState {
     pub request_open_host_dialog: bool,
     /// Request opening Connect Party dialog.
     pub request_open_connect_dialog: bool,
+    /// Request one-click rejoin to the last watch-party room after disconnect/failure.
+    pub request_rejoin: bool,
+    /// Shareable `syncverse://...` invite link for the active hosted room (if any).
+    pub active_invite_link: Option<String>,
+    /// Visual confirmation timer for the in-session "Copy Invite" button.
+    pub invite_copy_feedback: crate::gui::theme::CopyFeedback,
     /// Local user readiness state ("Ready to Watch" checkbox).
     pub local_ready: bool,
     /// Host force play bypass state.
@@ -312,6 +318,9 @@ impl Default for SidebarState {
             local_username: default_user,
             request_open_host_dialog: false,
             request_open_connect_dialog: false,
+            request_rejoin: false,
+            active_invite_link: None,
+            invite_copy_feedback: crate::gui::theme::CopyFeedback::new(),
             local_ready: false,
             force_play: false,
             show_search: false,
@@ -510,6 +519,17 @@ impl SidebarState {
             };
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(label).small().strong().color(color));
+                if matches!(
+                    conn_state,
+                    crate::event::PartyConnectionState::Failed { .. }
+                        | crate::event::PartyConnectionState::Closed
+                ) && ui
+                    .small_button("🔄 Rejoin")
+                    .on_hover_text("Reconnect to the last watch-party room")
+                    .clicked()
+                {
+                    self.request_rejoin = true;
+                }
             });
         }
 
@@ -593,6 +613,17 @@ impl SidebarState {
                                         .strong()
                                         .color(Color32::from_rgb(250, 204, 21)),
                                 );
+                                if let Some(ref invite_uri) = self.active_invite_link {
+                                    if self
+                                        .invite_copy_feedback
+                                        .copy_button(ui, "sidebar_copy_invite", "🔗 Copy Invite")
+                                        .on_hover_text("Copy shareable syncverse:// invite link")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(invite_uri.clone());
+                                        self.invite_copy_feedback.trigger("sidebar_copy_invite");
+                                    }
+                                }
                             } else {
                                 ui.label(
                                     egui::RichText::new("● CONNECTED")
@@ -608,6 +639,7 @@ impl SidebarState {
                             {
                                 let _ = command_tx.send(PlayerCommand::DisconnectParty);
                                 self.party_connection_state = None;
+                                self.active_invite_link = None;
                                 self.members = vec![RoomMember::new(
                                     self.local_username.clone(),
                                     true,

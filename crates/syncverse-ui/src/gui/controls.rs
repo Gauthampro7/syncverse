@@ -130,6 +130,8 @@ pub struct ControlsBarState {
     pub last_mouse_activity: Instant,
     /// Whether fullscreen mode is active.
     pub is_fullscreen: bool,
+    /// Whether Mini-Player / Always-On-Top PiP mode is active (auto-hides bottom controls on idle).
+    pub is_mini_player: bool,
     /// Auto-hide timeout duration (default 2.5s).
     pub autohide_delay_secs: f64,
     /// Audio configuration modal dialog.
@@ -184,6 +186,7 @@ impl Default for ControlsBarState {
             hover_pts_ms: None,
             last_mouse_activity: Instant::now(),
             is_fullscreen: false,
+            is_mini_player: false,
             autohide_delay_secs: 2.5,
             audio_dialog: AudioConfigDialog::default(),
             subtitle_dialog: SubtitleConfigDialog::default(),
@@ -222,9 +225,9 @@ impl ControlsBarState {
     /// Returns whether playback controls bar should be visible.
     ///
     /// In windowed mode: always visible.
-    /// In fullscreen mode: visible only if recent mouse activity occurred within `autohide_delay_secs`.
+    /// In fullscreen or Mini-Player PiP mode: visible only if recent mouse activity occurred within `autohide_delay_secs`.
     pub fn is_visible(&self, now: Instant) -> bool {
-        if !self.is_fullscreen {
+        if !self.is_fullscreen && !self.is_mini_player {
             true
         } else {
             now.saturating_duration_since(self.last_mouse_activity).as_secs_f64() < self.autohide_delay_secs

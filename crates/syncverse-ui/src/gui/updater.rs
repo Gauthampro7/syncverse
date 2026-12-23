@@ -12,8 +12,52 @@ use thiserror::Error;
 pub const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/Gauthampro7/syncverse/releases/latest";
 
+/// Fallback GitHub releases web page URL.
+const DEFAULT_RELEASES_HTML_URL: &str =
+    "https://github.com/Gauthampro7/syncverse/releases/latest";
+
+/// Maximum allowed HTTP response body size when fetching release JSON (1 MiB).
+pub const MAX_UPDATE_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Maximum allowed HTTP error response body size read for diagnostics (4 KiB).
+const MAX_ERROR_RESPONSE_BYTES: usize = 4096;
+
 /// Default network timeout in seconds for GitHub Releases API queries.
 pub const DEFAULT_UPDATE_TIMEOUT_SECS: u64 = 5;
+
+/// Validates that `url` uses `https://` and targets an allowlisted GitHub host
+/// (`github.com` or `objects.githubusercontent.com`) without control characters,
+/// whitespace, backslashes, userinfo (`@`), or unexpected ports.
+pub fn is_allowed_release_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com" | "objects.githubusercontent.com"
+    )
+}
 
 /// Information describing an available remote application update.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,8 +171,9 @@ pub fn select_asset_for_os(assets: &[(String, String)], os: &str) -> Option<Stri
         }
         _ => {}
     }
-    // Fallback to first asset if no OS-specific match found
-    assets.first().map(|(_, url)| url.clone())
+    // Return None when no OS-specific match is found so callers fall back to `release_url`
+    // rather than offering an executable built for a different operating system.
+    None
 }
 
 /// Selects the best download URL from the available release assets for the current host operating system.
@@ -146,11 +191,17 @@ pub fn parse_release_json(
         .and_then(|v| v.as_str())
         .ok_or_else(|| UpdateError::ParseError("Missing 'tag_name' in release JSON".to_string()))?;
 
-    let html_url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or(GITHUB_RELEASES_URL)
-        .to_string();
+    let html_url = match json.get("html_url").and_then(|v| v.as_str()) {
+        Some(raw) => {
+            if !is_allowed_release_url(raw) {
+                return Err(UpdateError::ParseError(format!(
+                    "Disallowed release URL host or scheme: '{raw}'"
+                )));
+            }
+            raw.to_string()
+        }
+        None => DEFAULT_RELEASES_HTML_URL.to_string(),
+    };
 
     let release_notes = json
         .get("body")
@@ -170,7 +221,7 @@ pub fn parse_release_json(
 
     let clean_version = clean_semver_tag(tag_name);
 
-    // Extract assets
+    // Extract assets whose download URL passes the strict HTTPS GitHub host allowlist
     let assets = json
         .get("assets")
         .and_then(|a| a.as_array())
@@ -178,8 +229,11 @@ pub fn parse_release_json(
             arr.iter()
                 .filter_map(|item| {
                     let name = item.get("name")?.as_str()?.to_string();
-                    let url = item.get("browser_download_url")?.as_str()?.to_string();
-                    Some((name, url))
+                    let url = item.get("browser_download_url")?.as_str()?;
+                    if !is_allowed_release_url(url) {
+                        return None;
+                    }
+                    Some((name, url.to_string()))
                 })
                 .collect::<Vec<_>>()
         })
@@ -234,8 +288,20 @@ pub fn check_for_updates_at_endpoint(
 
     match response {
         Ok(resp) => {
-            let json_body: serde_json::Value = resp
-                .into_json()
+            use std::io::Read;
+            let mut body_bytes = Vec::new();
+            let read_limit = (MAX_UPDATE_RESPONSE_BYTES + 1) as u64;
+            resp.into_reader()
+                .take(read_limit)
+                .read_to_end(&mut body_bytes)
+                .map_err(|e| UpdateError::ParseError(e.to_string()))?;
+            if body_bytes.len() > MAX_UPDATE_RESPONSE_BYTES {
+                return Err(UpdateError::ParseError(format!(
+                    "GitHub release response exceeds {} byte limit",
+                    MAX_UPDATE_RESPONSE_BYTES
+                )));
+            }
+            let json_body: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| UpdateError::ParseError(e.to_string()))?;
             parse_release_json(current_version, &json_body)
         }
@@ -248,7 +314,17 @@ pub fn check_for_updates_at_endpoint(
                 return Err(rate_err);
             }
 
-            let msg = resp.into_string().unwrap_or_else(|_| "Unknown error".to_string());
+            use std::io::Read;
+            let mut msg_bytes = Vec::new();
+            let _ = resp
+                .into_reader()
+                .take(MAX_ERROR_RESPONSE_BYTES as u64)
+                .read_to_end(&mut msg_bytes);
+            let msg = if msg_bytes.is_empty() {
+                "Unknown error".to_string()
+            } else {
+                String::from_utf8_lossy(&msg_bytes).into_owned()
+            };
             Err(UpdateError::HttpStatus {
                 status,
                 message: msg,
@@ -308,8 +384,15 @@ pub fn spawn_update_check(
         });
 }
 
-/// Launches the system default web browser or desktop handler for the given URL.
+/// Launches the system default web browser or desktop handler for an allowlisted GitHub HTTPS URL.
 pub fn open_browser_url(url: &str) -> std::io::Result<()> {
+    if !is_allowed_release_url(url) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open disallowed URL (must be https://github.com or https://objects.githubusercontent.com)",
+        ));
+    }
+
     #[cfg(target_os = "linux")]
     {
         std::process::Command::new("xdg-open")
@@ -320,8 +403,8 @@ pub fn open_browser_url(url: &str) -> std::io::Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .map(|_| ())
     }
@@ -499,14 +582,74 @@ mod tests {
             Some("https://example.com/macos.dmg".to_string())
         );
 
-        // Fallback for unknown OS is first asset
-        assert_eq!(
-            select_asset_for_os(&assets, "freebsd"),
-            Some("https://example.com/linux.tar.gz".to_string())
-        );
+        // Unknown OS returns None (never falls back to wrong-OS asset)
+        assert_eq!(select_asset_for_os(&assets, "freebsd"), None);
+
+        // Windows-only assets on Linux return None (falls back to release_url)
+        let win_only = vec![(
+            "syncverse-setup.exe".to_string(),
+            "https://github.com/org/repo/releases/download/v1/setup.exe".to_string(),
+        )];
+        assert_eq!(select_asset_for_os(&win_only, "linux"), None);
+        assert_eq!(select_asset_for_os(&win_only, "macos"), None);
 
         // Empty assets
         assert_eq!(select_asset_for_os(&[], "linux"), None);
+    }
+
+    #[test]
+    fn test_url_allowlist_and_rejection() {
+        assert!(is_allowed_release_url(
+            "https://github.com/Gauthampro7/syncverse/releases/tag/v0.10.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/12345"
+        ));
+        assert!(is_allowed_release_url("https://github.com:443/org/repo"));
+
+        // Reject insecure HTTP, disallowed hosts, userinfo spoofing, control chars, shell chars
+        assert!(!is_allowed_release_url("http://github.com/org/repo"));
+        assert!(!is_allowed_release_url("https://evil.com/org/repo"));
+        assert!(!is_allowed_release_url("https://github.com.evil.com/org/repo"));
+        assert!(!is_allowed_release_url("https://github.com@evil.com/org/repo"));
+        assert!(!is_allowed_release_url("https://github.com:8080/org/repo"));
+        assert!(!is_allowed_release_url("https://github.com/a\r\nb"));
+        assert!(!is_allowed_release_url("javascript:alert(1)"));
+        assert!(!is_allowed_release_url("file:///etc/passwd"));
+        assert!(!is_allowed_release_url("https://github.com/a\\b"));
+
+        // open_browser_url refuses disallowed URLs
+        let err = open_browser_url("https://evil.example/malware.exe").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // parse_release_json rejects disallowed html_url and filters disallowed assets
+        let bad_html = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "html_url": "https://evil.example/phish",
+            "assets": []
+        });
+        assert!(matches!(
+            parse_release_json("0.1.0", &bad_html),
+            Err(UpdateError::ParseError(_))
+        ));
+
+        let mixed_assets = serde_json::json!({
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/Gauthampro7/syncverse/releases/tag/v9.9.9",
+            "assets": [
+                {
+                    "name": "syncverse-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://evil.example/syncverse-linux.tar.gz"
+                }
+            ]
+        });
+        let info = parse_release_json("0.1.0", &mixed_assets)
+            .expect("valid release")
+            .expect("newer");
+        assert!(
+            info.download_url.is_none(),
+            "disallowed asset URL must be filtered out"
+        );
     }
 
     #[test]
