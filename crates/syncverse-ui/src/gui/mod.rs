@@ -25,6 +25,7 @@ pub mod theme;
 pub mod updater;
 pub mod video_effects;
 pub mod viewport;
+pub mod win_media;
 
 pub use ab_loop::AbRepeatState;
 pub use app::{
@@ -89,3 +90,4 @@ pub use viewport::{
     PlanarVideoFrameSource, VideoFrameSource, VideoRingSource, VideoTextureBuffer, VideoViewport,
     ViewportAction, ViewportDisplayMode, ViewportGeometry,
 };
+pub use win_media::{WindowsMediaController, WindowsMediaMetadata};
