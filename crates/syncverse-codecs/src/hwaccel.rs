@@ -622,6 +622,271 @@ impl fmt::Display for DecoderBackend {
     }
 }
 
+/// Diagnostic availability status for a single [`DecoderBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwBackendStatus {
+    /// The decoder backend this status describes.
+    pub backend: DecoderBackend,
+    /// `true` if support for this backend is compiled into the linked FFmpeg build.
+    pub compiled_in: bool,
+    /// `true` if this backend was detected as usable on the current host.
+    pub available: bool,
+    /// Readiness indicator for direct GPU zero-copy import (e.g. VA-API DMA-BUF, Vulkan Video,
+    /// or D3D11VA shared handle).
+    pub zero_copy_capable: bool,
+    /// Concise human-readable status or reason why the backend is unavailable.
+    pub detail: String,
+}
+
+/// Aggregated hardware decode capability diagnostics for the current host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HwdecDiagnostics {
+    /// Host operating system identifier (matches `std::env::consts::OS`).
+    pub platform: &'static str,
+    /// Discovered Linux DRM render nodes (`/dev/dri/renderD*`); empty on non-Linux platforms.
+    pub render_nodes: Vec<String>,
+    /// Per-backend capability probe results in platform preference order.
+    pub backends: Vec<HwBackendStatus>,
+    /// Highest-priority available backend (always falls back to [`DecoderBackend::Software`]).
+    pub recommended_backend: DecoderBackend,
+}
+
+impl HwdecDiagnostics {
+    /// Formats a crisp multi-line diagnostic report suitable for `syncverse --diagnose`.
+    pub fn format_report(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "Hardware Decode Diagnostics");
+        let _ = writeln!(out, "Platform: {}", self.platform);
+        if self.platform == "linux" {
+            if self.render_nodes.is_empty() {
+                let _ = writeln!(out, "DRM Render Nodes: none");
+            } else {
+                let _ = writeln!(out, "DRM Render Nodes: {}", self.render_nodes.join(", "));
+            }
+        }
+        let _ = writeln!(out, "Recommended Backend: {}", self.recommended_backend);
+        let _ = writeln!(out, "Backends:");
+        for status in &self.backends {
+            let avail = if status.available {
+                "available"
+            } else {
+                "unavailable"
+            };
+            let compiled = if status.compiled_in { "yes" } else { "no" };
+            let zero_copy = if status.zero_copy_capable {
+                "yes"
+            } else {
+                "no"
+            };
+            let _ = writeln!(
+                out,
+                "  - {}: {} [compiled={}, zero-copy={}] - {}",
+                status.backend, avail, compiled, zero_copy, status.detail
+            );
+        }
+        out
+    }
+}
+
+/// Performs a fast, non-blocking, panic-free probe of hardware decode capabilities on the current
+/// host.
+///
+/// Inspects compiled FFmpeg hardware device types via `av_hwdevice_iterate_types`, discovers
+/// `/dev/dri/renderD*` nodes on Linux, and checks platform availability safely in headless or CI
+/// environments. [`DecoderBackend::Software`] is always included and marked `available: true`.
+pub fn probe_hwdec_capabilities() -> HwdecDiagnostics {
+    let platform = std::env::consts::OS;
+    let render_nodes: Vec<String> = if cfg!(target_os = "linux") {
+        discover_drm_render_nodes()
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let probe_results = probe_available_backends();
+    let mut backends = Vec::with_capacity(probe_results.len());
+    for probe in probe_results {
+        let compiled_in = match probe.backend {
+            HwAccelBackend::Software => true,
+            other => other
+                .ffmpeg_device_type()
+                .map(ffmpeg_has_hwdevice_type)
+                .unwrap_or(false),
+        };
+        let (backend, zero_copy_capable) = match probe.backend {
+            HwAccelBackend::VaApi => (
+                DecoderBackend::Vaapi {
+                    device: probe
+                        .device_path
+                        .unwrap_or_else(|| PathBuf::from("auto")),
+                },
+                probe.available && cfg!(target_os = "linux"),
+            ),
+            HwAccelBackend::Vulkan => (
+                DecoderBackend::Vulkan {
+                    device: probe
+                        .device_path
+                        .unwrap_or_else(|| PathBuf::from("default")),
+                },
+                probe.available,
+            ),
+            HwAccelBackend::D3d11va => (
+                DecoderBackend::D3d11va {
+                    device: probe
+                        .device_path
+                        .unwrap_or_else(|| PathBuf::from("default")),
+                },
+                probe.available && cfg!(target_os = "windows"),
+            ),
+            HwAccelBackend::Cuda => (
+                DecoderBackend::Cuda {
+                    device: probe
+                        .device_path
+                        .unwrap_or_else(|| PathBuf::from("default")),
+                },
+                false,
+            ),
+            HwAccelBackend::Software => (DecoderBackend::Software, false),
+            // `DecoderBackend` has no VideoToolbox variant yet.
+            HwAccelBackend::VideoToolbox => continue,
+        };
+        backends.push(HwBackendStatus {
+            backend,
+            compiled_in,
+            available: probe.available,
+            zero_copy_capable,
+            detail: probe.detail,
+        });
+    }
+
+    if !backends
+        .iter()
+        .any(|status| status.backend == DecoderBackend::Software)
+    {
+        backends.push(HwBackendStatus {
+            backend: DecoderBackend::Software,
+            compiled_in: true,
+            available: true,
+            zero_copy_capable: false,
+            detail: "CPU software decoder (always available)".to_string(),
+        });
+    }
+
+    let recommended_backend = backends
+        .iter()
+        .find(|status| status.available)
+        .map(|status| status.backend.clone())
+        .unwrap_or(DecoderBackend::Software);
+
+    HwdecDiagnostics {
+        platform,
+        render_nodes,
+        backends,
+        recommended_backend,
+    }
+}
+
+/// Exponential moving average smoothing factor for [`HwTransferStats`].
+const HW_TRANSFER_EMA_ALPHA: f32 = 0.2;
+
+/// Zero-allocation inline telemetry tracker for hardware-to-system frame transfers.
+///
+/// Tracks CPU readback latency (last, EMA, peak), transferred byte volume, and zero-copy frame
+/// counts without performing any heap allocations on the hot recording path.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HwTransferStats {
+    /// Total number of frames downloaded from GPU surfaces to system memory.
+    pub frames_transferred: u64,
+    /// Total number of frames delivered via a zero-copy GPU import path.
+    pub zero_copy_frames: u64,
+    /// Latency of the most recent download transfer in microseconds.
+    pub last_transfer_us: u32,
+    /// Exponential moving average of download transfer latency in microseconds.
+    pub ema_transfer_us: f32,
+    /// Peak observed download transfer latency in microseconds.
+    pub peak_transfer_us: u32,
+    /// Cumulative bytes transferred from hardware surfaces to system memory.
+    pub total_bytes_transferred: u64,
+}
+
+impl HwTransferStats {
+    /// Creates a zero-initialized transfer statistics tracker.
+    pub const fn new() -> Self {
+        Self {
+            frames_transferred: 0,
+            zero_copy_frames: 0,
+            last_transfer_us: 0,
+            ema_transfer_us: 0.0,
+            peak_transfer_us: 0,
+            total_bytes_transferred: 0,
+        }
+    }
+
+    /// Records a hardware-to-system memory download taking `elapsed_us` microseconds and copying
+    /// `bytes` bytes.
+    #[inline]
+    pub fn record_download(&mut self, elapsed_us: u32, bytes: u64) {
+        self.frames_transferred = self.frames_transferred.saturating_add(1);
+        self.last_transfer_us = elapsed_us;
+        let sample = elapsed_us as f32;
+        if self.frames_transferred == 1 {
+            self.ema_transfer_us = sample;
+        } else {
+            self.ema_transfer_us =
+                self.ema_transfer_us * (1.0 - HW_TRANSFER_EMA_ALPHA) + sample * HW_TRANSFER_EMA_ALPHA;
+        }
+        if elapsed_us > self.peak_transfer_us {
+            self.peak_transfer_us = elapsed_us;
+        }
+        self.total_bytes_transferred = self.total_bytes_transferred.saturating_add(bytes);
+    }
+
+    /// Records a single frame delivered via a zero-copy GPU path (no CPU readback).
+    #[inline]
+    pub fn record_zero_copy(&mut self) {
+        self.zero_copy_frames = self.zero_copy_frames.saturating_add(1);
+    }
+
+    /// Returns the rounded EMA transfer latency in microseconds (`0` if no downloads recorded).
+    #[inline]
+    pub fn average_transfer_us(&self) -> u32 {
+        if self.frames_transferred == 0 || !self.ema_transfer_us.is_finite() {
+            return 0;
+        }
+        self.ema_transfer_us.round().clamp(0.0, u32::MAX as f32) as u32
+    }
+
+    /// Returns the estimated download bandwidth in megabits per second (Mbps), derived from
+    /// average frame size and EMA transfer latency. Returns `0.0` when no downloads or only
+    /// zero-microsecond samples have been recorded.
+    #[inline]
+    pub fn estimated_bandwidth_mbps(&self) -> f32 {
+        if self.frames_transferred == 0
+            || !self.ema_transfer_us.is_finite()
+            || self.ema_transfer_us <= 0.0
+        {
+            return 0.0;
+        }
+        let avg_bytes_per_frame = self.total_bytes_transferred as f64 / self.frames_transferred as f64;
+        // (bytes * 8 bits/byte) / (elapsed_us * 1e-6 s) / 1e6 bits/Mbit = (bytes * 8) / elapsed_us
+        let mbps = (avg_bytes_per_frame * 8.0) / self.ema_transfer_us as f64;
+        if mbps.is_finite() && mbps >= 0.0 {
+            mbps as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Resets all counters and latency statistics back to zero.
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// Why a requested hardware decode session ended up (or switched to) software decode.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum HwFallbackReason {
