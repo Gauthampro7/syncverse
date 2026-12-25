@@ -20,6 +20,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
 - **Deterministic Long-Distance Sync**: Perfect synchronization over high-RTT WAN links (250–400ms RTT, $\pm 30\text{ms}$ jitter) using RFC 5905 NTP 4-timestamp exchange, sliding-window minimum RTT filtering, discrete Proportional-Integral (PI) Phase-Locked Loop (PLL) micro-speed steering ($r \in [0.96, 1.04]$), and barrier-synchronized two-phase commit unpausing ($< 10\text{ms}$ peer alignment).
 - **Locally Persisted Dual-Temporal Smart Chat**: Crash-resilient append-only binary log storage (`syncplay_chat.bin`) with `0xAA55` framing, dual timestamps ($t_{\text{wall}}, t_{\text{media}}$), click-to-seek timestamp links, full-text search, and slash commands.
 - **v0.8 / v0.9 Desktop & Watch-Party Polish**: Late-joiner sync prompt, file-mismatch warning banner, Audio Now-Playing view with embedded cover art, styled subtitle rendering, Mini-Player PiP mode, Night Mode (dynamic audio compression / loudness balancing), lossless `/clip` export, and seekbar thumbnail previews.
+- **v1.1.0 Rendering, HW Decode & Watch-Party Upgrades**:
+  - **Video Quality & HDR**: GPU FidelityFX CAS sharpening & stochastic debanding, and adaptive HDR10 BT.2390 tone-mapping.
+  - **Hardware Video Decoding**: Expanded Vulkan Video and CUDA/NVDEC backends alongside VA-API / D3D11VA (`--hwdec=auto`).
+  - **Subtitles & Language Automation**: MKV embedded font extraction & full ASS styling, 2-tap subtitle sync, preferred audio/subtitle language rules, and auto-next-episode.
+  - **Watch-Party Governance**: Host DJ lock (`/dj`), authoritative polls (`/poll close`), and voluntary `/transfer-host`.
+  - **Desktop UX & Diagnostics**: Themes & UI zoom, draggable A–B repeat handles, `syncverse --diagnose` system check, and a Windows WinGet manifest.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---

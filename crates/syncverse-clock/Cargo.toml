@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 syncverse-codecs = { path = "../syncverse-codecs" }
 thiserror.workspace = true
+
+[[bench]]
+name = "clock_spsc_bench"
+harness = false
