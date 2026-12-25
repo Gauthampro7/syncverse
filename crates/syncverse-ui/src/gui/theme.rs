@@ -51,62 +51,204 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245);
 /// Secondary muted foreground text (`#A1A1AA`).
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170);
 
+/// Selectable application color theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    /// Standard Syncverse slate-dark theme.
+    #[default]
+    Dark,
+    /// Pure-black OLED theme for minimal glare and OLED power savings.
+    OledBlack,
+    /// Crisp light theme for bright environments.
+    Light,
+}
+
+impl ThemeMode {
+    /// Ordered list of all selectable theme modes.
+    pub const ALL: [Self; 3] = [Self::Dark, Self::OledBlack, Self::Light];
+
+    /// Human-readable display name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::OledBlack => "OLED Black",
+            Self::Light => "Light",
+        }
+    }
+}
+
+/// Selectable UI accent color palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccentColor {
+    /// Default sky-blue accent (`#38BDF8`).
+    #[default]
+    Sky,
+    /// Emerald green accent (`#34D399`).
+    Emerald,
+    /// Soft violet accent (`#A78BFA`).
+    Violet,
+    /// Warm amber accent (`#FBBF24`).
+    Amber,
+    /// Vibrant rose accent (`#FB7185`).
+    Rose,
+}
+
+impl AccentColor {
+    /// Ordered list of all selectable accent colors.
+    pub const ALL: [Self; 5] = [
+        Self::Sky,
+        Self::Emerald,
+        Self::Violet,
+        Self::Amber,
+        Self::Rose,
+    ];
+
+    /// Human-readable display name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Sky => "Sky",
+            Self::Emerald => "Emerald",
+            Self::Violet => "Violet",
+            Self::Amber => "Amber",
+            Self::Rose => "Rose",
+        }
+    }
+
+    /// Primary highlight accent color.
+    pub fn primary(&self) -> Color32 {
+        match self {
+            Self::Sky => ACCENT_SKY,
+            Self::Emerald => Color32::from_rgb(52, 211, 153),
+            Self::Violet => Color32::from_rgb(167, 139, 250),
+            Self::Amber => Color32::from_rgb(251, 191, 36),
+            Self::Rose => Color32::from_rgb(251, 113, 133),
+        }
+    }
+
+    /// Translucent selection fill derived from the accent color.
+    pub fn selection_fill(&self) -> Color32 {
+        let [r, g, b, _] = self.primary().to_array();
+        Color32::from_rgba_unmultiplied(r, g, b, 64)
+    }
+}
+
+/// Configures the Syncverse visual theme on an `egui::Context` using explicit mode and accent.
+pub fn apply_syncverse_theme_with(ctx: &Context, mode: ThemeMode, accent: AccentColor) {
+    let accent_color = accent.primary();
+    let mut visuals = match mode {
+        ThemeMode::Dark => {
+            let mut v = Visuals::dark();
+            v.panel_fill = Color32::from_rgb(20, 20, 23);
+            v.window_fill = Color32::from_rgb(24, 24, 27);
+            v.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            v.faint_bg_color = Color32::from_rgb(30, 30, 34);
+            v.extreme_bg_color = Color32::from_rgb(14, 14, 17);
+
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 27);
+            v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(24, 24, 27);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(39, 39, 42));
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+
+            v.widgets.inactive.bg_fill = SURFACE_INACTIVE;
+            v.widgets.inactive.weak_bg_fill = SURFACE_INACTIVE;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+
+            v.widgets.hovered.bg_fill = SURFACE_HOVERED;
+            v.widgets.hovered.weak_bg_fill = SURFACE_HOVERED;
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVERED);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+
+            v.widgets.active.bg_fill = SURFACE_PRESSED;
+            v.widgets.active.weak_bg_fill = SURFACE_PRESSED;
+            v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+
+            v.widgets.open.bg_fill = SURFACE_HOVERED;
+            v.widgets.open.weak_bg_fill = SURFACE_HOVERED;
+            v.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+            v
+        }
+        ThemeMode::OledBlack => {
+            let mut v = Visuals::dark();
+            v.panel_fill = Color32::BLACK;
+            v.window_fill = Color32::from_rgb(6, 6, 8);
+            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(36, 36, 40));
+            v.faint_bg_color = Color32::from_rgb(12, 12, 14);
+            v.extreme_bg_color = Color32::BLACK;
+
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(6, 6, 8);
+            v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(6, 6, 8);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(30, 30, 34));
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+
+            v.widgets.inactive.bg_fill = Color32::from_rgb(18, 18, 20);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(18, 18, 20);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(44, 44, 48));
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+
+            v.widgets.hovered.bg_fill = Color32::from_rgb(34, 34, 38);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 34, 38);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(72, 72, 78));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+
+            v.widgets.active.bg_fill = Color32::from_rgb(20, 26, 36);
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(20, 26, 36);
+            v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+
+            v.widgets.open.bg_fill = Color32::from_rgb(30, 30, 34);
+            v.widgets.open.weak_bg_fill = Color32::from_rgb(30, 30, 34);
+            v.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+            v
+        }
+        ThemeMode::Light => {
+            let mut v = Visuals::light();
+            v.panel_fill = Color32::from_rgb(244, 244, 245);
+            v.window_fill = Color32::from_rgb(255, 255, 255);
+            v.window_stroke = Stroke::new(1.0, Color32::from_rgb(212, 212, 216));
+            v.faint_bg_color = Color32::from_rgb(236, 236, 240);
+            v.extreme_bg_color = Color32::from_rgb(228, 228, 231);
+
+            v.widgets.inactive.bg_fill = Color32::from_rgb(236, 236, 240);
+            v.widgets.inactive.weak_bg_fill = Color32::from_rgb(236, 236, 240);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(212, 212, 216));
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(24, 24, 27));
+
+            v.widgets.hovered.bg_fill = Color32::from_rgb(224, 224, 230);
+            v.widgets.hovered.weak_bg_fill = Color32::from_rgb(224, 224, 230);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(161, 161, 170));
+            v.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::from_rgb(9, 9, 11));
+
+            v.widgets.active.bg_fill = Color32::from_rgb(212, 212, 216);
+            v.widgets.active.weak_bg_fill = Color32::from_rgb(212, 212, 216);
+            v.widgets.active.fg_stroke = Stroke::new(1.5, Color32::from_rgb(9, 9, 11));
+            v
+        }
+    };
+
+    visuals.interact_cursor = Some(CursorIcon::PointingHand);
+    visuals.disabled_alpha = 0.40;
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.selection.bg_fill = accent.selection_fill();
+    visuals.selection.stroke = Stroke::new(1.0, accent_color);
+
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent_color);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, accent_color);
+    visuals.widgets.open.corner_radius = CornerRadius::same(6);
+
+    ctx.set_visuals(visuals);
+}
+
 /// Configures the Syncverse dark desktop visual theme on an `egui::Context`.
 ///
 /// Sets `interact_cursor = Some(CursorIcon::PointingHand)` and applies distinct
 /// inactive (`#27272A`), hovered (`#3F3F46` + subtle border), pressed (`#1E293B`),
 /// and dimmed disabled styling across all widgets.
 pub fn apply_syncverse_theme(ctx: &Context) {
-    let mut visuals = Visuals::dark();
-    visuals.interact_cursor = Some(CursorIcon::PointingHand);
-    visuals.disabled_alpha = 0.40;
-
-    visuals.panel_fill = Color32::from_rgb(20, 20, 23);
-    visuals.window_fill = Color32::from_rgb(24, 24, 27);
-    visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.window_corner_radius = CornerRadius::same(8);
-    visuals.faint_bg_color = Color32::from_rgb(30, 30, 34);
-    visuals.extreme_bg_color = Color32::from_rgb(14, 14, 17);
-
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(14, 165, 233, 64);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT_SKY);
-
-    // Non-interactive surfaces
-    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(24, 24, 27);
-    visuals.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(24, 24, 27);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(39, 39, 42));
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-
-    // Idle interactive controls (#27272A)
-    visuals.widgets.inactive.bg_fill = SURFACE_INACTIVE;
-    visuals.widgets.inactive.weak_bg_fill = SURFACE_INACTIVE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-
-    // Hovered controls (#3F3F46 + subtle crisp border)
-    visuals.widgets.hovered.bg_fill = SURFACE_HOVERED;
-    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVERED;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVERED);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-
-    // Pressed / active controls (#1E293B)
-    visuals.widgets.active.bg_fill = SURFACE_PRESSED;
-    visuals.widgets.active.weak_bg_fill = SURFACE_PRESSED;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_SKY);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
-
-    // Open combo/menu triggers
-    visuals.widgets.open.bg_fill = SURFACE_HOVERED;
-    visuals.widgets.open.weak_bg_fill = SURFACE_HOVERED;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, ACCENT_SKY);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.open.corner_radius = CornerRadius::same(6);
-
-    ctx.set_visuals(visuals);
+    apply_syncverse_theme_with(ctx, ThemeMode::Dark, AccentColor::Sky);
 }
 
 /// Visual and interaction state for a tactile [`control_button`].

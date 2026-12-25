@@ -275,6 +275,92 @@ pub fn find_active_cue_text(cues: &[SubtitleCue], pts_ms: i64) -> Option<String>
     }
 }
 
+/// One-click subtitle appearance presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitlePreset {
+    /// Clean white text with a translucent dark pill and subtle shadow.
+    #[default]
+    Default,
+    /// Classic broadcast yellow subtitles with crisp dark outline.
+    ClassicYellow,
+    /// High-contrast white text inside an opaque black box with subtle border.
+    HighContrastBox,
+    /// Soft cinema-style white subtitles with no background pill and strong drop shadow.
+    CinemaShadow,
+    /// Minimal transparent background with crisp outline only.
+    MinimalOutline,
+}
+
+impl SubtitlePreset {
+    /// Ordered list of all built-in subtitle presets.
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::ClassicYellow,
+        Self::HighContrastBox,
+        Self::CinemaShadow,
+        Self::MinimalOutline,
+    ];
+
+    /// Human-readable preset display name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::ClassicYellow => "Classic Yellow",
+            Self::HighContrastBox => "High-Contrast Box",
+            Self::CinemaShadow => "Cinema Shadow",
+            Self::MinimalOutline => "Minimal Outline",
+        }
+    }
+
+    /// Returns the [`SubtitleOverlayConfig`] corresponding to this preset.
+    pub fn to_config(self) -> SubtitleOverlayConfig {
+        SubtitleOverlayConfig::from_preset(self)
+    }
+}
+
+impl SubtitleOverlayConfig {
+    /// Constructs a [`SubtitleOverlayConfig`] from a built-in [`SubtitlePreset`].
+    pub fn from_preset(preset: SubtitlePreset) -> Self {
+        match preset {
+            SubtitlePreset::Default => Self::default(),
+            SubtitlePreset::ClassicYellow => Self {
+                text_color: Color32::from_rgb(255, 224, 66),
+                pill_background_color: Color32::TRANSPARENT,
+                text_shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 245),
+                border_stroke: Stroke::NONE,
+                enable_shadow: true,
+                ..Self::default()
+            },
+            SubtitlePreset::HighContrastBox => Self {
+                text_color: Color32::WHITE,
+                pill_background_color: Color32::from_rgba_unmultiplied(0, 0, 0, 245),
+                text_shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 255),
+                border_stroke: Stroke::new(1.0, Color32::from_rgb(82, 82, 91)),
+                enable_shadow: true,
+                ..Self::default()
+            },
+            SubtitlePreset::CinemaShadow => Self {
+                text_color: Color32::from_rgb(248, 250, 252),
+                pill_background_color: Color32::TRANSPARENT,
+                text_shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 235),
+                border_stroke: Stroke::NONE,
+                enable_shadow: true,
+                font_scale_ratio: 0.038,
+                ..Self::default()
+            },
+            SubtitlePreset::MinimalOutline => Self {
+                text_color: Color32::from_rgb(244, 244, 245),
+                pill_background_color: Color32::TRANSPARENT,
+                text_shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+                border_stroke: Stroke::NONE,
+                enable_shadow: true,
+                font_scale_ratio: 0.032,
+                ..Self::default()
+            },
+        }
+    }
+}
+
 /// Configuration settings for subtitle overlay presentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleOverlayConfig {

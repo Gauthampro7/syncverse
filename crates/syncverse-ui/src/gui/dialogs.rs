@@ -897,8 +897,12 @@ impl ShortcutsDialog {
                             ui.label("Toggle Audio Mute");
                             ui.end_row();
 
-                            ui.label(RichText::new("Tab").monospace().strong());
+                            ui.label(RichText::new("Ctrl + B").monospace().strong());
                             ui.label("Toggle Watch-Party Sidebar & Chat");
+                            ui.end_row();
+
+                            ui.label(RichText::new("Ctrl + + / - / 0").monospace().strong());
+                            ui.label("Zoom UI In / Out / Reset (75%–200%)");
                             ui.end_row();
 
                             ui.label(RichText::new("Left Arrow (←)").monospace().strong());
@@ -2043,6 +2047,8 @@ pub struct SubtitleConfigDialog {
     file_dialog_rx: Option<Receiver<PathBuf>>,
     /// Whether file picker dialog is currently open in background.
     is_file_dialog_active: bool,
+    /// Last directory used in the external subtitle file picker.
+    last_dir: Option<PathBuf>,
     /// Transient status message (e.g. "Loaded external subtitle: movie.en.srt").
     pub status_message: Option<String>,
     /// True while an external subtitle file is currently being parsed in the background.
@@ -2055,6 +2061,10 @@ pub struct SubtitleConfigDialog {
     pub font_scale_percent: f32,
     /// Background pill fill opacity percentage [0.0, 100.0].
     pub background_opacity_percent: f32,
+    /// Recorded PTS (ms) from step 1 of the interactive 2-tap "Tap to Sync" wizard.
+    pub tap_sync_heard_pts_ms: Option<i64>,
+    /// Latest playback PTS (ms) fed by the application coordinator for 2-tap sync.
+    pub current_pts_ms: i64,
 }
 
 impl Default for SubtitleConfigDialog {
@@ -2069,12 +2079,15 @@ impl Default for SubtitleConfigDialog {
             delay_ms: 0,
             file_dialog_rx: None,
             is_file_dialog_active: false,
+            last_dir: None,
             status_message: None,
             is_loading_external: false,
             status_is_error: false,
             overlay_config,
             font_scale_percent: 100.0,
             background_opacity_percent,
+            tap_sync_heard_pts_ms: None,
+            current_pts_ms: 0,
         }
     }
 }
@@ -2159,6 +2172,36 @@ impl SubtitleConfigDialog {
         self.delay_ms = 0;
     }
 
+    /// Advances the 2-tap "Tap to Sync" subtitle delay wizard.
+    ///
+    /// - 1st tap: stores `current_pts_ms` as the moment dialogue was heard and returns `None`.
+    /// - 2nd tap: computes `delay_ms = (seen - heard).clamp(-5000, 5000)`, applies it, and returns `Some(delay_ms)`.
+    pub fn tap_sync_mark(&mut self, current_pts_ms: i64) -> Option<i64> {
+        if let Some(heard_ms) = self.tap_sync_heard_pts_ms.take() {
+            let computed = (current_pts_ms - heard_ms).clamp(-5000, 5000);
+            self.set_delay_ms(computed);
+            Some(self.delay_ms)
+        } else {
+            self.tap_sync_heard_pts_ms = Some(current_pts_ms);
+            None
+        }
+    }
+
+    /// Cancels an in-progress 2-tap "Tap to Sync" measurement.
+    pub fn cancel_tap_sync(&mut self) {
+        self.tap_sync_heard_pts_ms = None;
+    }
+
+    /// Returns the last directory remembered by the subtitle file picker.
+    pub fn last_dir(&self) -> Option<&std::path::Path> {
+        self.last_dir.as_deref()
+    }
+
+    /// Explicitly sets the initial directory used by the subtitle file picker.
+    pub fn set_last_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.last_dir = Some(dir.into());
+    }
+
     /// Spawns native asynchronous non-blocking file picker for subtitle files.
     pub fn open_file_picker(&mut self) {
         if self.is_file_dialog_active {
@@ -2168,9 +2211,10 @@ impl SubtitleConfigDialog {
         let (tx, rx) = channel();
         self.file_dialog_rx = Some(rx);
         self.is_file_dialog_active = true;
+        let initial_dir = self.last_dir.clone();
 
         std::thread::spawn(move || {
-            let picked = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new()
                 .set_title("Open Subtitle File — Syncverse")
                 .add_filter(
                     "All Supported Subtitles (*.srt, *.vtt, *.ass, *.ssa, *.sub)",
@@ -2180,10 +2224,13 @@ impl SubtitleConfigDialog {
                 .add_filter("WebVTT Subtitles (*.vtt)", &["vtt"])
                 .add_filter("Advanced SubStation Alpha (*.ass, *.ssa)", &["ass", "ssa"])
                 .add_filter("MicroDVD / SubViewer (*.sub)", &["sub"])
-                .add_filter("All Files (*)", &["*"])
-                .pick_file();
+                .add_filter("All Files (*)", &["*"]);
 
-            if let Some(path) = picked {
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+
+            if let Some(path) = dialog.pick_file() {
                 let _ = tx.send(path);
             }
         });
@@ -2196,6 +2243,11 @@ impl SubtitleConfigDialog {
             Ok(path) => {
                 self.file_dialog_rx = None;
                 self.is_file_dialog_active = false;
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        self.last_dir = Some(parent.to_path_buf());
+                    }
+                }
                 Some(path)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -2398,6 +2450,27 @@ impl SubtitleConfigDialog {
                     actions.push(SubtitleConfigAction::SetDelayMs(self.delay_ms));
                 }
 
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let btn_label = if let Some(heard_ms) = self.tap_sync_heard_pts_ms {
+                        format!("2. Mark seen subtitle (heard @ {} ms)", heard_ms)
+                    } else {
+                        "1. Mark heard dialogue".to_string()
+                    };
+                    if ui
+                        .button(btn_label)
+                        .on_hover_text("Tap once when you hear a line, then again when its subtitle appears to compute the exact sync offset.")
+                        .clicked()
+                    {
+                        if let Some(computed_ms) = self.tap_sync_mark(self.current_pts_ms) {
+                            actions.push(SubtitleConfigAction::SetDelayMs(computed_ms));
+                        }
+                    }
+                    if self.tap_sync_heard_pts_ms.is_some() && ui.button("Cancel").clicked() {
+                        self.cancel_tap_sync();
+                    }
+                });
+
                 ui.add_space(8.0);
                 ui.separator();
 
@@ -2410,6 +2483,19 @@ impl SubtitleConfigDialog {
                 );
 
                 let mut config_changed = false;
+
+                // One-click subtitle appearance presets
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Presets:");
+                    for preset in crate::gui::subtitle_overlay::SubtitlePreset::ALL {
+                        if ui.button(preset.name()).clicked() {
+                            self.set_overlay_config(
+                                crate::gui::subtitle_overlay::SubtitleOverlayConfig::from_preset(preset),
+                            );
+                            config_changed = true;
+                        }
+                    }
+                });
 
                 // Font scale slider (50% to 200%)
                 ui.horizontal_wrapped(|ui| {
@@ -2475,7 +2561,7 @@ impl SubtitleConfigDialog {
 }
 
 /// Actions emitted by [`PreferencesDialog`] when user preferences are modified.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PreferencesAction {
     /// Resume policy changed (`"ask"`, `"always"`, `"never"`).
     SetResumePolicy(String),
@@ -2483,6 +2569,14 @@ pub enum PreferencesAction {
     SetRememberPerFile(bool),
     /// Global settings persistence toggled.
     SetRememberSettings(bool),
+    /// UI zoom scale factor changed (`0.75..=2.0`).
+    SetUiZoom(f32),
+    /// Mute-on-minimize preference toggled.
+    SetMuteOnMinimize(bool),
+    /// Application color theme mode changed.
+    SetThemeMode(crate::gui::theme::ThemeMode),
+    /// Application accent color changed.
+    SetAccentColor(crate::gui::theme::AccentColor),
 }
 
 /// Preferences dialog for persistence, resume-playback policy, and general settings.
@@ -2496,6 +2590,14 @@ pub struct PreferencesDialog {
     pub remember_per_file: bool,
     /// Whether global settings (volume, sidebar, username, port) are remembered.
     pub remember_settings: bool,
+    /// Global UI zoom scale factor clamped to `[0.75, 2.0]` (default `1.0`).
+    pub ui_zoom: f32,
+    /// Whether audio should automatically mute when the window is minimized and restore on unminimize.
+    pub mute_on_minimize: bool,
+    /// Selected theme mode (`Dark`, `OledBlack`, `Light`).
+    pub theme_mode: crate::gui::theme::ThemeMode,
+    /// Selected UI accent color.
+    pub accent_color: crate::gui::theme::AccentColor,
 }
 
 impl Default for PreferencesDialog {
@@ -2505,11 +2607,31 @@ impl Default for PreferencesDialog {
             resume_policy: "ask".to_string(),
             remember_per_file: true,
             remember_settings: true,
+            ui_zoom: 1.0,
+            mute_on_minimize: false,
+            theme_mode: crate::gui::theme::ThemeMode::Dark,
+            accent_color: crate::gui::theme::AccentColor::Sky,
         }
     }
 }
 
 impl PreferencesDialog {
+    /// Minimum allowed UI zoom scale factor (75%).
+    pub const MIN_UI_ZOOM: f32 = 0.75;
+    /// Maximum allowed UI zoom scale factor (200%).
+    pub const MAX_UI_ZOOM: f32 = 2.0;
+
+    /// Clamps and updates the UI zoom scale factor into `[0.75, 2.0]`.
+    pub fn set_ui_zoom(&mut self, zoom: f32) -> f32 {
+        let clamped = if zoom.is_finite() {
+            zoom.clamp(Self::MIN_UI_ZOOM, Self::MAX_UI_ZOOM)
+        } else {
+            1.0
+        };
+        self.ui_zoom = (clamped * 100.0).round() / 100.0;
+        self.ui_zoom
+    }
+
     /// Opens the preferences dialog.
     pub fn open(&mut self) {
         self.is_open = true;
@@ -2593,6 +2715,67 @@ impl PreferencesDialog {
                         self.remember_settings,
                     ));
                 }
+
+                if ui
+                    .checkbox(
+                        &mut self.mute_on_minimize,
+                        "Mute audio when minimized (restore on unminimize)",
+                    )
+                    .changed()
+                {
+                    actions.push(PreferencesAction::SetMuteOnMinimize(self.mute_on_minimize));
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.heading("Appearance & Accessibility");
+                ui.add_space(6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("UI Scale / Zoom:");
+                    let zoom_slider = egui::Slider::new(
+                        &mut self.ui_zoom,
+                        Self::MIN_UI_ZOOM..=Self::MAX_UI_ZOOM,
+                    )
+                    .step_by(0.05)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0));
+                    if ui.add(zoom_slider).changed() {
+                        let clamped = self.set_ui_zoom(self.ui_zoom);
+                        actions.push(PreferencesAction::SetUiZoom(clamped));
+                    }
+                    if ui.button("Reset (100%)").clicked() {
+                        let clamped = self.set_ui_zoom(1.0);
+                        actions.push(PreferencesAction::SetUiZoom(clamped));
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Theme:");
+                    for mode in crate::gui::theme::ThemeMode::ALL {
+                        if ui
+                            .radio_value(&mut self.theme_mode, mode, mode.name())
+                            .changed()
+                        {
+                            actions.push(PreferencesAction::SetThemeMode(mode));
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Accent:");
+                    for accent in crate::gui::theme::AccentColor::ALL {
+                        if ui
+                            .selectable_label(self.accent_color == accent, accent.name())
+                            .clicked()
+                            && self.accent_color != accent
+                        {
+                            self.accent_color = accent;
+                            actions.push(PreferencesAction::SetAccentColor(accent));
+                        }
+                    }
+                });
 
                 ui.add_space(10.0);
                 ui.separator();

@@ -144,6 +144,8 @@ pub struct ControlsBarState {
     pub chapters: Vec<syncverse_demux::MediaChapter>,
     /// Active A-B repeat playback looping state.
     pub ab_repeat: AbRepeatState,
+    /// Whether A-B loop handles on the seekbar are interactively draggable (disabled for watch-party clients).
+    pub ab_loop_editable: bool,
     /// Whether the watch-party sidebar panel is currently expanded (lights up `💬`).
     pub sidebar_open: bool,
     /// Whether the playlist queue dialog is currently open (lights up `🎶`).
@@ -193,6 +195,7 @@ impl Default for ControlsBarState {
             video_dialog: VideoConfigDialog::default(),
             chapters: Vec::new(),
             ab_repeat: AbRepeatState::default(),
+            ab_loop_editable: true,
             sidebar_open: false,
             playlist_open: false,
             media_info_open: false,
@@ -338,6 +341,10 @@ pub enum ControlsBarAction {
     CycleAbRepeat,
     /// Clear A-B repeat playback looping immediately.
     ClearAbRepeat,
+    /// Update A-B loop Point A directly from dragging the seekbar handle (ms).
+    SetAbPointA(u64),
+    /// Update A-B loop Point B directly from dragging the seekbar handle (ms).
+    SetAbPointB(u64),
     /// Toggle playlist queue dialog window.
     TogglePlaylist,
     /// Toggle technical media and codec statistics dialog window.
@@ -381,6 +388,20 @@ pub mod style {
     pub const TOOLTIP_BG: Color32 = Color32::from_rgba_premultiplied(24, 24, 27, 245);
     /// Tooltip border stroke (#52525B).
     pub const TOOLTIP_BORDER: Color32 = Color32::from_rgb(82, 82, 91);
+}
+
+/// Computes the interactive drag hit-rect centered around an A-B loop marker at `ms` on `track_rect`.
+pub fn compute_ab_handle_rect(track_rect: egui::Rect, ms: u64, duration_ms: u64) -> egui::Rect {
+    let frac = if duration_ms > 0 {
+        (ms as f64 / duration_ms as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let x = track_rect.min.x + (frac as f32 * track_rect.width());
+    egui::Rect::from_center_size(
+        egui::pos2(x, track_rect.center().y),
+        egui::vec2(12.0, track_rect.height().max(16.0) + 4.0),
+    )
 }
 
 /// Renderer for bottom docked playback controls bar.
@@ -459,6 +480,9 @@ impl PlaybackControlsBar {
         } else {
             0.0
         };
+        response.widget_info(|| {
+            egui::WidgetInfo::slider(has_seekable_media, progress_fraction, "Playback seekbar")
+        });
 
         let painter = ui.painter();
 
@@ -571,6 +595,71 @@ impl PlaybackControlsBar {
                     ],
                     Stroke::new(2.5, Color32::from_rgb(74, 222, 128)),
                 );
+
+                // Interactive draggable A-B loop handles (gated by ab_loop_editable)
+                if state.ab_loop_editable {
+                    let a_rect = compute_ab_handle_rect(rect, a_ms, duration_ms);
+                    let a_resp = ui
+                        .interact(
+                            a_rect,
+                            ui.make_persistent_id("ab_loop_handle_a"),
+                            egui::Sense::drag(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text(format!(
+                            "A: {} (drag to adjust)",
+                            ControlsBarState::format_timestamp(a_ms)
+                        ));
+                    if a_resp.dragged() {
+                        state.on_user_activity(now);
+                        if let Some(pos) = a_resp.interact_pointer_pos() {
+                            let rel = ((pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
+                            let mut new_a = (rel as f64 * duration_ms as f64).round() as u64;
+                            if let Some(b_ms) = state.ab_repeat.point_b() {
+                                if new_a + 100 >= b_ms {
+                                    new_a = b_ms.saturating_sub(100);
+                                }
+                            }
+                            state.ab_repeat.set_point_a(new_a);
+                            actions.push(ControlsBarAction::SetAbPointA(new_a));
+                            a_resp.show_tooltip_text(format!(
+                                "A: {}",
+                                ControlsBarState::format_timestamp(new_a)
+                            ));
+                        }
+                    }
+
+                    if let Some(b_ms) = state.ab_repeat.point_b() {
+                        let b_rect = compute_ab_handle_rect(rect, b_ms, duration_ms);
+                        let b_resp = ui
+                            .interact(
+                                b_rect,
+                                ui.make_persistent_id("ab_loop_handle_b"),
+                                egui::Sense::drag(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                            .on_hover_text(format!(
+                                "B: {} (drag to adjust)",
+                                ControlsBarState::format_timestamp(b_ms)
+                            ));
+                        if b_resp.dragged() {
+                            state.on_user_activity(now);
+                            if let Some(pos) = b_resp.interact_pointer_pos() {
+                                let rel = ((pos.x - rect.min.x) / safe_width).clamp(0.0, 1.0);
+                                let mut new_b = (rel as f64 * duration_ms as f64).round() as u64;
+                                if new_b <= a_ms + 100 {
+                                    new_b = (a_ms + 100).min(duration_ms);
+                                }
+                                state.ab_repeat.set_point_b(new_b);
+                                actions.push(ControlsBarAction::SetAbPointB(new_b));
+                                b_resp.show_tooltip_text(format!(
+                                    "B: {}",
+                                    ControlsBarState::format_timestamp(new_b)
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
