@@ -899,6 +899,7 @@ impl Demuxer for EbmlDemuxer {
             font_attachments: Vec::new(),
             has_video_stream,
             has_attached_pic: false,
+            is_live_stream: false,
         };
 
         self.info = Some(info.clone());

@@ -173,6 +173,9 @@ pub struct ContainerInfo {
     /// `true` if the container carries embedded album cover art (`AV_DISPOSITION_ATTACHED_PIC`,
     /// e.g., MP3 APIC, FLAC PICTURE, or M4A `covr`).
     pub has_attached_pic: bool,
+    /// `true` if the media source is an unbounded live network stream (e.g., live HLS/DASH/RTSP/RTMP
+    /// with unknown or zero duration).
+    pub is_live_stream: bool,
 }
 
 impl ContainerInfo {

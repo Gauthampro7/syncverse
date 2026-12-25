@@ -9,9 +9,11 @@
 //! - Flash Video (`.flv`)
 //! - Ogg (`.ogg`, `.ogv`)
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::SeekFrom;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 use ffmpeg_next as ffmpeg;
 use ffmpeg::packet::Ref as _;
 
@@ -211,11 +213,131 @@ fn normalize_display_rotation_deg(ccw_deg: f64) -> Option<i32> {
     Some(cw)
 }
 
+/// Ensures `avformat_network_init()` is invoked once per process for network streaming.
+static FFMPEG_NETWORK_INIT: Once = Once::new();
+
+/// Supported network streaming URL schemes (matched ASCII case-insensitively).
+const ALLOWED_NETWORK_SCHEMES: &[&str] = &["http://", "https://", "rtsp://", "rtmp://"];
+
+/// Returns `true` if `input` begins with a supported network streaming URL scheme
+/// (`http://`, `https://`, `rtsp://`, or `rtmp://`, matched ASCII case-insensitively).
+pub fn is_network_stream_url(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    ALLOWED_NETWORK_SCHEMES.iter().any(|scheme| {
+        let s = scheme.as_bytes();
+        bytes
+            .get(..s.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(s))
+    })
+}
+
+/// Validates a network stream URL before passing it to FFmpeg's network demuxer.
+///
+/// Allows only `http://`, `https://`, `rtsp://`, and `rtmp://` URLs (case-insensitive)
+/// with a non-empty authority/host segment, and rejects empty strings, control characters,
+/// whitespace, or unsupported/dangerous FFmpeg protocol schemes (`file://`, `pipe:`,
+/// `concat:`, `subfile:`, etc.).
+pub fn validate_stream_url(input: &str) -> Result<&str, DemuxError> {
+    if input.is_empty() {
+        return Err(DemuxError::InvalidHeader(
+            "stream URL must not be empty".into(),
+        ));
+    }
+
+    if let Some(ch) = input.chars().find(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DemuxError::InvalidHeader(format!(
+            "stream URL contains forbidden control or whitespace character (U+{:04X})",
+            ch as u32
+        )));
+    }
+
+    if !is_network_stream_url(input) {
+        return Err(DemuxError::InvalidHeader(
+            "unsupported or forbidden stream URL scheme (only http://, https://, rtsp://, and rtmp:// are allowed)".into(),
+        ));
+    }
+
+    let scheme_end = input
+        .find("://")
+        .map(|idx| idx + 3)
+        .unwrap_or(input.len());
+    let remainder = &input[scheme_end..];
+    let authority = remainder
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err(DemuxError::InvalidHeader(
+            "stream URL is missing a host/authority component".into(),
+        ));
+    }
+
+    Ok(input)
+}
+
+/// Owns the heap-allocated `Arc<AtomicBool>` passed as `AVIOInterruptCB::opaque`.
+///
+/// MUST be dropped strictly AFTER the owning `AVFormatContext` (`ictx`) is closed so FFmpeg
+/// can never invoke [`avio_interrupt_callback`] with a dangling `opaque` pointer during
+/// `avformat_close_input` teardown.
+struct InterruptOpaque(*mut Arc<AtomicBool>);
+
+// SAFETY: `InterruptOpaque` exclusively owns a heap-allocated `Box<Arc<AtomicBool>>`.
+// `Arc<AtomicBool>` is `Send + Sync`, and the raw pointer is only read via shared
+// `&Arc<AtomicBool>` inside `avio_interrupt_callback` and reclaimed once in `Drop`.
+unsafe impl Send for InterruptOpaque {}
+
+impl InterruptOpaque {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(Box::into_raw(Box::new(flag)))
+    }
+
+    fn as_opaque(&self) -> *mut std::ffi::c_void {
+        self.0.cast::<std::ffi::c_void>()
+    }
+}
+
+impl Drop for InterruptOpaque {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated via `Box::into_raw(Box::new(flag))` in
+            // `InterruptOpaque::new` and is reclaimed exactly once here. Callers guarantee
+            // `AVFormatContext` has already been closed/freed before `InterruptOpaque::drop`
+            // runs, so FFmpeg holds no live reference to this pointer.
+            unsafe {
+                drop(Box::from_raw(self.0));
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// FFmpeg `AVIOInterruptCB` callback polling a heap-allocated `Arc<AtomicBool>`.
+///
+/// Returns `1` when cancellation has been requested so FFmpeg immediately aborts blocking
+/// network open/read/seek calls with `AVERROR_EXIT`, or `0` to continue normally.
+///
+/// # Safety
+/// `opaque` must be either null or a valid pointer allocated via `InterruptOpaque::new`
+/// whose owning `InterruptOpaque` outlives the associated `AVFormatContext`.
+unsafe extern "C" fn avio_interrupt_callback(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
+    if opaque.is_null() {
+        return 0;
+    }
+    // SAFETY: `open_url` installs `opaque` from `InterruptOpaque::as_opaque` and guarantees
+    // `InterruptOpaque` outlives `AVFormatContext` (freed strictly after `avformat_close_input`).
+    let flag = unsafe { &*opaque.cast::<Arc<AtomicBool>>() };
+    if flag.load(Ordering::Acquire) { 1 } else { 0 }
+}
+
 /// Universal container demuxer delegating container demuxing and packet parsing
 /// to system FFmpeg shared libraries via `ffmpeg-next`.
 pub struct UniversalDemuxer {
     /// Underlying FFmpeg format input context.
     ictx: Option<ffmpeg::format::context::Input>,
+    /// Heap-allocated cancellation flag backing `AVIOInterruptCB::opaque` for network streams.
+    /// Dropped strictly after `ictx` in `Drop`.
+    interrupt_opaque: Option<InterruptOpaque>,
     /// Container-level metadata and track inventory.
     info: Option<ContainerInfo>,
     /// Per-stream rational time bases indexed by stream index.
@@ -240,6 +362,16 @@ pub struct UniversalDemuxer {
     preferred_seek_stream_index: Option<usize>,
 }
 
+impl Drop for UniversalDemuxer {
+    fn drop(&mut self) {
+        // Explicitly close `AVFormatContext` (`avformat_close_input`) BEFORE freeing
+        // `interrupt_opaque` so FFmpeg never invokes `avio_interrupt_callback` with a
+        // dangling `opaque` pointer during teardown.
+        self.ictx = None;
+        self.interrupt_opaque = None;
+    }
+}
+
 impl Default for UniversalDemuxer {
     fn default() -> Self {
         Self::new()
@@ -254,6 +386,7 @@ impl UniversalDemuxer {
         ffmpeg::util::log::set_level(ffmpeg::util::log::level::Level::Error);
         Self {
             ictx: None,
+            interrupt_opaque: None,
             info: None,
             time_bases: Vec::new(),
             frame_rates: Vec::new(),
@@ -279,10 +412,106 @@ impl UniversalDemuxer {
         Ok(demuxer)
     }
 
+    /// Opens a network media stream (`http://`, `https://`, `rtsp://`, `rtmp://`, including
+    /// HLS `.m3u8` and DASH `.mpd`) with safe FFmpeg network options and a cancellable
+    /// `AVIOInterruptCB` backed by `cancel`.
+    ///
+    /// Setting `cancel.store(true, Ordering::Release)` from another thread immediately
+    /// unblocks any stalled network open, packet read, or seek operation.
+    pub fn open_url(url: &str, cancel: Arc<AtomicBool>) -> Result<Self, DemuxError> {
+        let validated_url = validate_stream_url(url)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(DemuxError::Io("network stream open cancelled".into()));
+        }
+
+        ffmpeg::init().map_err(|e| DemuxError::Io(format!("FFmpeg init failure: {}", e)))?;
+        ffmpeg::util::log::set_level(ffmpeg::util::log::level::Level::Error);
+        FFMPEG_NETWORK_INIT.call_once(ffmpeg::format::network::init);
+
+        let c_url = CString::new(validated_url)
+            .map_err(|_| DemuxError::InvalidHeader("stream URL contains interior NUL byte".into()))?;
+
+        let mut options = ffmpeg::Dictionary::new();
+        options.set("reconnect", "1");
+        options.set("reconnect_streamed", "1");
+        options.set("reconnect_delay_max", "5");
+        options.set("rw_timeout", "10000000");
+        options.set("user_agent", "Syncverse/1.2.0");
+
+        let interrupt_opaque = InterruptOpaque::new(cancel);
+
+        // SAFETY:
+        // 1. `avformat_alloc_context` allocates a fresh `AVFormatContext`; we verify it is non-null.
+        // 2. `interrupt_opaque` owns a heap-allocated `Box<Arc<AtomicBool>>` whose raw pointer
+        //    is installed into `(*ps).interrupt_callback.opaque`. It remains alive on the stack
+        //    throughout `avformat_open_input` and `avformat_find_stream_info`, and is moved into
+        //    `UniversalDemuxer::interrupt_opaque` (dropped strictly AFTER `ictx` closes).
+        // 3. On `avformat_open_input` failure, FFmpeg frees `ps` and sets it to null before we
+        //    return, so `interrupt_opaque` drops strictly after `AVFormatContext` is freed.
+        // 4. On `avformat_find_stream_info` failure, we explicitly call `avformat_close_input(&mut ps)`
+        //    before returning, so `interrupt_opaque` drops strictly after `AVFormatContext` closes.
+        // 5. `opts` is disowned from `ffmpeg::Dictionary` and immediately re-owned via
+        //    `ffmpeg::Dictionary::own(opts)` right after `avformat_open_input` to prevent leaks.
+        let ictx = unsafe {
+            let mut ps = ffmpeg::ffi::avformat_alloc_context();
+            if ps.is_null() {
+                return Err(DemuxError::Io(
+                    "FFmpeg avformat_alloc_context returned null".into(),
+                ));
+            }
+            (*ps).interrupt_callback = ffmpeg::ffi::AVIOInterruptCB {
+                callback: Some(avio_interrupt_callback),
+                opaque: interrupt_opaque.as_opaque(),
+            };
+
+            let mut opts = options.disown();
+            let open_res = ffmpeg::ffi::avformat_open_input(
+                &mut ps,
+                c_url.as_ptr(),
+                std::ptr::null_mut(),
+                &mut opts,
+            );
+            let _remaining_opts = ffmpeg::Dictionary::own(opts);
+
+            if open_res != 0 {
+                return Err(DemuxError::Io(format!(
+                    "FFmpeg network input open failure: {}",
+                    ffmpeg::Error::from(open_res)
+                )));
+            }
+
+            let info_res = ffmpeg::ffi::avformat_find_stream_info(ps, std::ptr::null_mut());
+            if info_res < 0 {
+                ffmpeg::ffi::avformat_close_input(&mut ps);
+                return Err(DemuxError::Io(format!(
+                    "FFmpeg network stream info failure: {}",
+                    ffmpeg::Error::from(info_res)
+                )));
+            }
+
+            ffmpeg::format::context::Input::wrap(ps)
+        };
+
+        let mut demuxer = Self::new();
+        demuxer.interrupt_opaque = Some(interrupt_opaque);
+        demuxer.init_from_context_with_source(ictx, true)?;
+        Ok(demuxer)
+    }
+
     /// Internal helper initializing track state and time bases from an open `Input` context.
     fn init_from_context(
         &mut self,
+        ictx: ffmpeg::format::context::Input,
+    ) -> Result<ContainerInfo, DemuxError> {
+        self.init_from_context_with_source(ictx, false)
+    }
+
+    /// Internal helper initializing track state and time bases from an open `Input` context,
+    /// recording whether the container was opened from a network URL.
+    fn init_from_context_with_source(
+        &mut self,
         mut ictx: ffmpeg::format::context::Input,
+        is_network_source: bool,
     ) -> Result<ContainerInfo, DemuxError> {
         let mut tracks = Vec::new();
         let mut font_attachments = Vec::new();
@@ -721,6 +950,8 @@ impl UniversalDemuxer {
             .or_else(|| tracks.iter().find(|t| t.track_type == TrackType::Audio))
             .map(|t| t.track_id as usize);
 
+        let is_live_stream = is_network_source && duration_ms.unwrap_or(0) == 0;
+
         let info = ContainerInfo {
             duration_ms,
             timescale: 1_000_000,
@@ -730,6 +961,7 @@ impl UniversalDemuxer {
             font_attachments,
             has_video_stream,
             has_attached_pic,
+            is_live_stream,
         };
 
         self.time_bases = time_bases;
@@ -1876,6 +2108,248 @@ mod tests {
         assert_eq!(demuxer.seek_to(0).expect("seek(0)"), 0);
         assert_eq!(demuxer.seek_to(5_000).expect("seek(5000)"), 0);
         assert_eq!(demuxer.seek_to(u64::MAX).expect("seek(u64::MAX)"), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_network_stream_url() {
+        assert!(is_network_stream_url("http://example.com/video.mp4"));
+        assert!(is_network_stream_url("https://cdn.example.com/live/master.m3u8"));
+        assert!(is_network_stream_url("HTTPS://CDN.EXAMPLE.COM/manifest.mpd"));
+        assert!(is_network_stream_url("Http://127.0.0.1:8080/stream"));
+        assert!(is_network_stream_url("rtsp://camera.local:554/h264"));
+        assert!(is_network_stream_url("RTSP://camera.local/live"));
+        assert!(is_network_stream_url("rtmp://ingest.example.com/live/key"));
+        assert!(is_network_stream_url("RTMP://ingest.example.com/app/stream"));
+
+        assert!(!is_network_stream_url(""));
+        assert!(!is_network_stream_url("/home/user/movie.mkv"));
+        assert!(!is_network_stream_url("C:\\Videos\\clip.mp4"));
+        assert!(!is_network_stream_url("file:///etc/passwd"));
+        assert!(!is_network_stream_url("pipe:0"));
+        assert!(!is_network_stream_url("concat:a.ts|b.ts"));
+        assert!(!is_network_stream_url("subfile,,start,0,end,1024,,:/etc/passwd"));
+        assert!(!is_network_stream_url("ftp://example.com/video.mp4"));
+        assert!(!is_network_stream_url("http:/missing-slash"));
+    }
+
+    #[test]
+    fn test_validate_stream_url() {
+        // Valid network streaming URLs (HTTP, HTTPS, HLS, DASH, RTSP, RTMP, IPv6)
+        for valid in [
+            "http://example.com/video.mp4",
+            "https://cdn.example.com/hls/master.m3u8?token=abc123",
+            "HTTPS://cdn.example.com/dash/manifest.mpd#segment=1",
+            "rtsp://192.168.1.10:554/stream1",
+            "rtmp://live.example.com/app/stream_key",
+            "http://[::1]:8080/live.m3u8",
+        ] {
+            assert_eq!(
+                validate_stream_url(valid),
+                Ok(valid),
+                "expected valid stream URL: {valid}"
+            );
+        }
+
+        // Rejected: empty, missing host, dangerous/unsupported schemes, whitespace, control chars
+        for invalid in [
+            "",
+            "http://",
+            "https:///path/only.m3u8",
+            "file:///etc/passwd",
+            "FILE:///C:/Windows/win.ini",
+            "pipe:0",
+            "PIPE:1",
+            "concat:http://example.com/a.ts|http://example.com/b.ts",
+            "subfile,,start,0,end,1024,,:http://example.com/a.mp4",
+            "ftp://example.com/video.mp4",
+            "crypto:https://example.com/seg.ts",
+            "data:text/plain,hello",
+            "https://example.com/with space.m3u8",
+            " https://example.com/leading.m3u8",
+            "https://example.com/trailing.m3u8 ",
+            "https://example.com/tab\tchar.m3u8",
+            "https://example.com/crlf\r\nX-Injected: 1",
+            "https://example.com/newline\n.m3u8",
+            "https://example.com/nul\0byte.m3u8",
+            "https://example.com/esc\x1b[31m.m3u8",
+        ] {
+            assert!(
+                validate_stream_url(invalid).is_err(),
+                "expected invalid stream URL to be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_avio_interrupt_callback_and_cancellation() {
+        // 1. Null opaque pointer must safely return 0 (do not interrupt)
+        // SAFETY: `avio_interrupt_callback` explicitly handles null pointers.
+        assert_eq!(unsafe { avio_interrupt_callback(std::ptr::null_mut()) }, 0);
+
+        // 2. Non-null InterruptOpaque reflects AtomicBool state and drops cleanly
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let opaque = InterruptOpaque::new(Arc::clone(&cancel));
+            assert_eq!(Arc::strong_count(&cancel), 2);
+            // SAFETY: `opaque` is live for the duration of this block.
+            assert_eq!(unsafe { avio_interrupt_callback(opaque.as_opaque()) }, 0);
+
+            cancel.store(true, Ordering::Release);
+            // SAFETY: `opaque` is live for the duration of this block.
+            assert_eq!(unsafe { avio_interrupt_callback(opaque.as_opaque()) }, 1);
+        }
+        assert_eq!(
+            Arc::strong_count(&cancel),
+            1,
+            "InterruptOpaque::drop must release its Arc<AtomicBool> clone"
+        );
+
+        // 3. Pre-cancelled open_url returns an error immediately
+        let err = UniversalDemuxer::open_url(
+            "http://127.0.0.1:9/live.m3u8",
+            Arc::new(AtomicBool::new(true)),
+        );
+        assert!(err.is_err());
+
+        // 4. Stalled loopback TCP server is unblocked promptly when `cancel` is set to true
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback listener");
+        let port = listener.local_addr().expect("local_addr").port();
+        let live_cancel = Arc::new(AtomicBool::new(false));
+        let server_cancel = Arc::clone(&live_cancel);
+        let server_done = Arc::new(AtomicBool::new(false));
+        let server_done_clone = Arc::clone(&server_done);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _addr)) = listener.accept() {
+                // FFmpeg has connected and is now blocked awaiting HTTP headers.
+                // Trigger AVIOInterruptCB cancellation immediately.
+                server_cancel.store(true, Ordering::Release);
+                // Hold the socket open until `open_url` returns so the abort comes from
+                // AVIOInterruptCB rather than an EOF/reset from the peer.
+                let _ = done_rx.recv();
+            }
+            server_done_clone.store(true, Ordering::Release);
+        });
+
+        let url = format!("http://127.0.0.1:{port}/stalled_live.m3u8");
+        let started = std::time::Instant::now();
+        let res = UniversalDemuxer::open_url(&url, Arc::clone(&live_cancel));
+        let elapsed = started.elapsed();
+
+        let _ = done_tx.send(());
+        let _ = server.join();
+
+        assert!(res.is_err(), "cancelled open_url must return Err");
+        assert!(
+            server_done.load(Ordering::Acquire),
+            "loopback server must have completed"
+        );
+        // Must unblock well before the 10-second `rw_timeout` (generous 5s CI margin)
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "open_url took too long after cancel ({elapsed:?}); AVIOInterruptCB did not unblock promptly"
+        );
+    }
+
+    #[test]
+    fn test_container_info_is_live_stream() {
+        // Default ContainerInfo is not a live stream
+        let default_info = ContainerInfo::default();
+        assert!(!default_info.is_live_stream);
+
+        // Verify live-stream vs VOD classification over a real loopback HTTP server
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_live_stream_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4_path = dir.join("vod.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x64:d=1.0:r=10",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                mp4_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if !matches!(status, Ok(s) if s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // Local file must always report is_live_stream == false
+        let local_demuxer = UniversalDemuxer::open_file(&mp4_path).expect("open local vod mp4");
+        let local_info = local_demuxer.container_info().expect("local container info");
+        assert!(!local_info.is_live_stream);
+        assert!(local_info.duration_ms.unwrap_or(0) > 0);
+
+        // Serve the VOD MP4 over loopback HTTP: finite duration => is_live_stream == false
+        let payload = std::fs::read(&mp4_path).expect("read vod mp4");
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback HTTP server");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server_payload = payload.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_payload.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&server_payload);
+                let _ = stream.flush();
+            }
+        });
+
+        let vod_url = format!("http://127.0.0.1:{port}/vod.mp4");
+        let vod_demuxer =
+            UniversalDemuxer::open_url(&vod_url, Arc::new(AtomicBool::new(false)))
+                .expect("open loopback HTTP VOD mp4");
+        let vod_info = vod_demuxer.container_info().expect("vod container info");
+        assert!(
+            !vod_info.is_live_stream,
+            "finite-duration HTTP VOD stream must report is_live_stream == false"
+        );
+        assert!(vod_info.duration_ms.unwrap_or(0) > 0);
+        drop(vod_demuxer);
+        let _ = server.join();
+
+        // Now verify that opening a zero-duration network source sets is_live_stream == true
+        let mut live_demuxer = UniversalDemuxer::new();
+        let ictx = ffmpeg::format::input(&mp4_path).expect("open mp4 context");
+        // Simulate an unbounded network stream by clearing duration on the AVFormatContext
+        // before calling init_from_context_with_source(ictx, true).
+        // SAFETY: `ictx.as_mut_ptr()` is a valid, exclusively owned `AVFormatContext`.
+        unsafe {
+            let mut ictx = ictx;
+            (*ictx.as_mut_ptr()).duration = ffmpeg::ffi::AV_NOPTS_VALUE;
+            let live_info = live_demuxer
+                .init_from_context_with_source(ictx, true)
+                .expect("init live network context");
+            assert_eq!(live_info.duration_ms, None);
+            assert!(
+                live_info.is_live_stream,
+                "network stream with unknown/zero duration must report is_live_stream == true"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

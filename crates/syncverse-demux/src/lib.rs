@@ -37,7 +37,7 @@ pub use traits::{
     ContainerInfo, DemuxPacket, Demuxer, FontAttachment, MediaChapter, ReadSeek, ReplayGainTags,
     TrackInfo, TrackType,
 };
-pub use universal::UniversalDemuxer;
+pub use universal::{is_network_stream_url, validate_stream_url, UniversalDemuxer};
 pub use vint::parse_vint;
 
 
