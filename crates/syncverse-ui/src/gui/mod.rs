@@ -85,7 +85,7 @@ pub use theme::{
 pub use updater::{
     check_for_updates, open_browser_url, spawn_update_check, UpdateError, UpdateInfo,
 };
-pub use video_effects::VideoColorAdjustments;
+pub use video_effects::{VideoColorAdjustments, VideoScalingFilter};
 pub use viewport::{
     PlanarVideoFrameSource, VideoFrameSource, VideoRingSource, VideoTextureBuffer, VideoViewport,
     ViewportAction, ViewportDisplayMode, ViewportGeometry,

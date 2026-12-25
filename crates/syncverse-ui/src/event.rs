@@ -296,6 +296,13 @@ pub enum UiEvent {
         /// Active audio channel count (e.g. `1`, `2`, `6`, `8`).
         channels: u16,
     },
+    /// Live video hardware-decode backend and HW-to-system transfer telemetry (~4 Hz, emitted on change).
+    VideoTelemetryUpdated {
+        /// Active decoder backend label (e.g. `"VA-API"`, `"D3D11VA"`, `"Vulkan"`, `"CUDA"`, `"software"`).
+        hwdec_backend: String,
+        /// Rolling EMA hardware-to-system surface transfer latency in microseconds.
+        hw_transfer_avg_us: u32,
+    },
     /// Monotonic progress update (`0..=100`) emitted during a background smart clip export.
     ClipExportProgress {
         /// Completion percentage in `0..=100`.

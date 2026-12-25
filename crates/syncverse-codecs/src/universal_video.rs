@@ -25,7 +25,7 @@ use crate::frame::{
 };
 use crate::hwaccel::{
     self, DecoderBackend, HwAccelBackend, HwDeviceContext, HwFallbackReason, HwNegotiation,
-    HwdecConfig, HwdecPolicy, MAX_CONSECUTIVE_HW_ERRORS,
+    HwTransferStats, HwdecConfig, HwdecPolicy, MAX_CONSECUTIVE_HW_ERRORS,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -167,6 +167,8 @@ pub struct UniversalVideoDecoder {
     hwdec_config: HwdecConfig,
     /// Packets queued for the freshly rebuilt software decoder (replay after fallback).
     pending_replay: VecDeque<ffmpeg::Packet>,
+    /// Zero-allocation rolling telemetry for GPU-to-system hardware surface downloads.
+    hw_transfer_stats: HwTransferStats,
 }
 
 impl UniversalVideoDecoder {
@@ -215,6 +217,7 @@ impl UniversalVideoDecoder {
             fallback_reason,
             hwdec_config: config.clone(),
             pending_replay: VecDeque::new(),
+            hw_transfer_stats: HwTransferStats::new(),
         }
     }
 
@@ -799,6 +802,34 @@ impl UniversalVideoDecoder {
         self.hw.as_ref().map_or(0, |h| h.frames)
     }
 
+    /// Rolling telemetry for hardware-to-system surface download transfers.
+    pub fn hw_transfer_stats(&self) -> &HwTransferStats {
+        &self.hw_transfer_stats
+    }
+
+    /// Estimates the byte footprint of a transferred system-memory FFmpeg video frame.
+    #[inline]
+    fn estimate_frame_transfer_bytes(frame: &ffmpeg::util::frame::Video) -> u64 {
+        let mut total = 0u64;
+        for plane in 0..frame.planes() {
+            total = total.saturating_add(frame.data(plane).len() as u64);
+        }
+        total
+    }
+
+    /// Downloads a hardware surface frame to system memory and records transfer latency/bytes.
+    fn transfer_hw_frame(
+        &mut self,
+        hw_frame: &ffmpeg::util::frame::Video,
+    ) -> Result<ffmpeg::util::frame::Video, i32> {
+        let start = std::time::Instant::now();
+        let sw = hwaccel::transfer_to_system(hw_frame)?;
+        let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let bytes = Self::estimate_frame_transfer_bytes(&sw);
+        self.hw_transfer_stats.record_download(elapsed_us, bytes);
+        Ok(sw)
+    }
+
     /// Human-readable decoder description for media info, e.g. `"h264 (VA-API)"` or `"h264 (software)"`.
     pub fn decoder_description(&self) -> String {
         format!("{} ({})", self.decoder.id().name(), self.backend.label())
@@ -1056,7 +1087,7 @@ impl UniversalVideoDecoder {
                         }
                     }
                 }
-                match hwaccel::transfer_to_system(decoded) {
+                match self.transfer_hw_frame(decoded) {
                     Ok(sw) => {
                         *decoded = sw;
                         Ok(())
@@ -1413,7 +1444,7 @@ impl UniversalVideoDecoder {
                     }
                     // Defense-in-depth: never pass an un-transferred hardware surface into swscale.
                     if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
-                        match hwaccel::transfer_to_system(&decoded) {
+                        match self.transfer_hw_frame(&decoded) {
                             Ok(sw) => decoded = sw,
                             Err(code) => {
                                 let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
@@ -2417,7 +2448,7 @@ impl UniversalVideoDecoder {
                     }
                     // Defense-in-depth: never pass an un-transferred hardware surface into planar mapping/swscale.
                     if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
-                        match hwaccel::transfer_to_system(&decoded) {
+                        match self.transfer_hw_frame(&decoded) {
                             Ok(sw) => decoded = sw,
                             Err(code) => {
                                 let _ = self.fall_back(HwFallbackReason::TransferFailed { code });

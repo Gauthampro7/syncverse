@@ -1256,8 +1256,12 @@ impl ShortcutsDialog {
                             ui.label("Toggle Playlist Queue Dialog Window");
                             ui.end_row();
 
+                            ui.label(RichText::new("Shift + I").monospace().strong());
+                            ui.label("Toggle Pipeline Stats HUD (Stats for Nerds + Sparkline)");
+                            ui.end_row();
+
                             ui.label(RichText::new("Ctrl + I").monospace().strong());
-                            ui.label("Toggle Stats-for-Nerds Live Overlay");
+                            ui.label("Toggle Compact Stats-for-Nerds Overlay");
                             ui.end_row();
 
                             ui.label(RichText::new("Ctrl + J").monospace().strong());

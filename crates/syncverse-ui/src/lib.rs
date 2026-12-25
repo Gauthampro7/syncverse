@@ -32,10 +32,11 @@ pub use gui::{
     PlanarVideoFrameSource, PlaybackControlsBar, PlaylistAction, PlaylistDialog, PlaylistItem,
     PlaylistManager, PlaylistRepeatMode, ReactionParticle, ReactionSystem, RecentFilesManager,
     RoomMember, SidebarState, SubtitleCue, SubtitleOverlay, SubtitleOverlayConfig, SubtitleTrack,
-    SyncplayApp, SyncverseApp, VideoRingSource, VideoTextureBuffer, VideoViewport, ViewportAction,
-    ViewportDisplayMode, ViewportGeometry, VolumeControlState, ZoomMode, compute_effective_pts,
-    find_active_cue, find_active_cue_text, find_active_cues, REACTION_PRESETS,
-    SUPPORTED_EXTENSIONS, SUPPORTED_PLAYLIST_EXTENSIONS, SUPPORTED_SPEEDS,
+    SyncplayApp, SyncverseApp, VideoColorAdjustments, VideoRingSource, VideoScalingFilter,
+    VideoTextureBuffer, VideoViewport, ViewportAction, ViewportDisplayMode, ViewportGeometry,
+    VolumeControlState, WindowsMediaController, WindowsMediaMetadata, ZoomMode,
+    compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
+    REACTION_PRESETS, SUPPORTED_EXTENSIONS, SUPPORTED_PLAYLIST_EXTENSIONS, SUPPORTED_SPEEDS,
 };
 pub use osd::{
     calculate_alpha_dwell_fade, evaluate_tight_sync_badge, render_faded_chat_comment,

@@ -46,8 +46,9 @@ pub use clip_export::{
 };
 pub use subtitle_decoder::{DecodedSubtitleEvent, UniversalSubtitleDecoder};
 pub use hwaccel::{
-    DecoderBackend, HwDeviceContext, HwFallbackReason, HwdecConfig, HwdecPolicy, HwdecPolicyError,
-    ENV_HWDEC, ENV_HWDEC_DEVICE, MAX_CONSECUTIVE_HW_ERRORS,
+    probe_hwdec_capabilities, DecoderBackend, HwBackendStatus, HwDeviceContext, HwFallbackReason,
+    HwTransferStats, HwdecConfig, HwdecDiagnostics, HwdecPolicy, HwdecPolicyError, ENV_HWDEC,
+    ENV_HWDEC_DEVICE, MAX_CONSECUTIVE_HW_ERRORS,
 };
 pub use thumbnail::{
     compute_thumbnail_dimensions, quantize_thumbnail_bucket, ThumbnailCache, ThumbnailConfig,

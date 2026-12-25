@@ -3937,6 +3937,9 @@ fn run_playback_worker_core(
     let mut speed: f64 = 1.0;
     let mut last_snapshot_instant = Instant::now();
     let mut last_published_snapshot = PlayerUiSnapshot::default();
+    let mut last_video_telemetry_instant = Instant::now();
+    let mut last_video_telemetry_backend: &'static str = "";
+    let mut last_video_telemetry_xfer_us: u32 = 0;
     let mut video_ring_starved_since: Option<Instant> = None;
     let mut is_video_buffering: bool = false;
     let mut deferred_commands: VecDeque<PlayerCommand> = VecDeque::new();
@@ -9408,6 +9411,25 @@ fn run_playback_worker_core(
             };
             last_published_snapshot = snap;
             exchange.publish(snap);
+
+            // Throttled (~4 Hz) hardware decode & surface-transfer telemetry (emitted only on change).
+            if now.duration_since(last_video_telemetry_instant) >= Duration::from_millis(250) {
+                last_video_telemetry_instant = now;
+                if let Some(vdec) = session.as_ref().and_then(|s| s.video_decoder.as_ref()) {
+                    let backend_label = vdec.active_backend().label();
+                    let xfer_us = vdec.hw_transfer_stats().average_transfer_us();
+                    if backend_label != last_video_telemetry_backend
+                        || xfer_us != last_video_telemetry_xfer_us
+                    {
+                        last_video_telemetry_backend = backend_label;
+                        last_video_telemetry_xfer_us = xfer_us;
+                        let _ = event_tx.send(UiEvent::VideoTelemetryUpdated {
+                            hwdec_backend: backend_label.to_string(),
+                            hw_transfer_avg_us: xfer_us,
+                        });
+                    }
+                }
+            }
 
             if session
                 .as_ref()

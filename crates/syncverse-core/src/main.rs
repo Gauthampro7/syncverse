@@ -584,30 +584,8 @@ pub fn format_diagnostic_report() -> String {
     }
 
     out.push_str("\n## Hardware Decode Backends\n");
-    let backends = syncverse_codecs::hwaccel::probe_available_backends();
-    for probe in backends {
-        let status = if probe.available {
-            "available"
-        } else {
-            "unavailable"
-        };
-        if let Some(ref dev) = probe.device_path {
-            out.push_str(&format!(
-                "- **{}**: {} (`{}`) — {}\n",
-                probe.backend.as_str(),
-                status,
-                dev.display(),
-                probe.detail
-            ));
-        } else {
-            out.push_str(&format!(
-                "- **{}**: {} — {}\n",
-                probe.backend.as_str(),
-                status,
-                probe.detail
-            ));
-        }
-    }
+    let hw_diag = syncverse_codecs::probe_hwdec_capabilities();
+    out.push_str(&hw_diag.format_report());
 
     out.push_str("\n## Audio Output Devices\n");
     let devices = syncverse_core::list_output_device_names();

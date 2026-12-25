@@ -459,6 +459,7 @@ pub struct VideoViewport {
     last_double_click: Option<Instant>,
     video_adjustments: VideoColorAdjustments,
     recent_upload_times: VecDeque<Instant>,
+    dropped_frames: u64,
     bitmap_subtitle: Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>,
     bitmap_subtitle_generation: u64,
     bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay,
@@ -495,6 +496,7 @@ impl VideoViewport {
             last_double_click: None,
             video_adjustments: VideoColorAdjustments::default(),
             recent_upload_times: VecDeque::with_capacity(64),
+            dropped_frames: 0,
             bitmap_subtitle: None,
             bitmap_subtitle_generation: 0,
             bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay::default(),
@@ -701,6 +703,7 @@ impl VideoViewport {
                     break;
                 }
                 PresentationAction::DropLateFrame => {
+                    self.dropped_frames = self.dropped_frames.saturating_add(1);
                     continue;
                 }
             }
@@ -831,6 +834,7 @@ impl VideoViewport {
                     break;
                 }
                 PresentationAction::DropLateFrame => {
+                    self.dropped_frames = self.dropped_frames.saturating_add(1);
                     continue;
                 }
             }
@@ -865,7 +869,14 @@ impl VideoViewport {
         self.pending_click = None;
         self.last_double_click = None;
         self.recent_upload_times.clear();
+        self.dropped_frames = 0;
         self.clear_bitmap_subtitle();
+    }
+
+    /// Returns the cumulative count of late video frames dropped during presentation pacing.
+    #[inline]
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
     }
 
     /// Returns `true` when at least one video frame texture or planar GPU frame has been uploaded for the current stream.

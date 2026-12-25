@@ -5,7 +5,7 @@ use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, V
 use syncverse_codecs::audio::{
     AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, BAND_FREQUENCIES,
 };
-use crate::gui::video_effects::VideoColorAdjustments;
+use crate::gui::video_effects::{VideoColorAdjustments, VideoScalingFilter};
 
 /// Duration for displaying the subtle `"✓ Auto-enabled"` inline badge after dragging a slider.
 const AUTO_ENABLE_HINT_DURATION: Duration = Duration::from_secs(2);
@@ -1016,11 +1016,44 @@ impl EffectsDialog {
 
                             ui.separator();
                             ui.label(
-                                RichText::new("GPU Post-Processing (CAS & Deband)")
+                                RichText::new("GPU Post-Processing (Upscaler, CAS & Deband)")
                                     .small()
                                     .strong()
                                     .color(Color32::from_rgb(156, 163, 175)),
                             );
+
+                            // GPU Upscaling Filter selector (Bilinear / Catmull-Rom Bicubic)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Upscaling Filter:")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let current_filter = self.video_adjustments.scaling_filter;
+                                ComboBox::from_id_salt("effects_video_scaling_filter")
+                                    .selected_text(current_filter.label())
+                                    .show_ui(ui, |ui| {
+                                        for filter in VideoScalingFilter::ALL {
+                                            let selected =
+                                                self.video_adjustments.scaling_filter == filter;
+                                            if ui
+                                                .selectable_label(selected, filter.label())
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                self.video_adjustments.scaling_filter = filter;
+                                                if filter != VideoScalingFilter::Bilinear
+                                                    && !self.video_adjustments.enabled
+                                                {
+                                                    self.video_adjustments.enabled = true;
+                                                    self.video_auto_enabled_until =
+                                                        Some(now + AUTO_ENABLE_HINT_DURATION);
+                                                }
+                                                vid_changed = true;
+                                            }
+                                        }
+                                    });
+                            });
 
                             // CAS Sharpness slider (0–100%)
                             ui.horizontal(|ui| {

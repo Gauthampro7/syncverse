@@ -16,6 +16,9 @@ All notable changes to Syncverse are documented in this file.
 ### Changed
 - Updated `README.md` with `v1.4.0` feature highlights, `Shift+I` Stats for Nerds shortcut, and `cargo bench` / `--diagnose` developer commands.
 
+### Fixed
+- **ISOBMFF `stts`/`ctts`/`stss` OOM/DoS Hardening**: Bounded sample-table allocation sizes against malformed MP4/ISOBMFF boxes discovered during adversarial fuzzing so crafted atom counts cannot trigger unbounded allocations or panics.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

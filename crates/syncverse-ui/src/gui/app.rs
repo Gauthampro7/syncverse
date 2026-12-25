@@ -167,6 +167,7 @@ pub struct SyncverseApp {
     reaction_system: crate::gui::reactions::ReactionSystem,
     idle_inhibitor: crate::gui::inhibit::IdleInhibitor,
     mpris_manager: crate::gui::mpris::MprisManager,
+    windows_media: crate::gui::win_media::WindowsMediaController,
     taskbar_progress: crate::gui::taskbar::TaskbarProgressController,
     loop_enabled: bool,
     cached_clipboard: Option<String>,
@@ -186,6 +187,9 @@ pub struct SyncverseApp {
     last_queue_sig: u64,
     is_loading_file: Option<(String, Instant)>,
     show_stats_overlay: bool,
+    stats_overlay: crate::stats_overlay::StatsOverlay,
+    last_frame_instant: Option<Instant>,
+    hw_transfer_avg_us: u32,
     active_transport_glyph: Option<TransportGlyph>,
     active_transport_glyph_caption: Option<String>,
     shutter_flash: ShutterFlash,
@@ -280,6 +284,7 @@ impl Default for SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx.clone()),
+            windows_media: crate::gui::win_media::WindowsMediaController::noop(),
             taskbar_progress: crate::gui::taskbar::TaskbarProgressController::noop(),
             loop_enabled: false,
             cached_clipboard: None,
@@ -299,6 +304,9 @@ impl Default for SyncverseApp {
             last_queue_sig: 0,
             is_loading_file: None,
             show_stats_overlay: false,
+            stats_overlay: crate::stats_overlay::StatsOverlay::new(),
+            last_frame_instant: None,
+            hw_transfer_avg_us: 0,
             active_transport_glyph: None,
             active_transport_glyph_caption: None,
             shutter_flash: ShutterFlash::new(),
@@ -547,6 +555,7 @@ impl SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx.clone()),
+            windows_media: crate::gui::win_media::WindowsMediaController::start(command_tx.clone()),
             taskbar_progress: crate::gui::taskbar::TaskbarProgressController::new(),
             loop_enabled: false,
             cached_clipboard: None,
@@ -566,6 +575,9 @@ impl SyncverseApp {
             last_queue_sig: 0,
             is_loading_file: None,
             show_stats_overlay: false,
+            stats_overlay: crate::stats_overlay::StatsOverlay::new(),
+            last_frame_instant: None,
+            hw_transfer_avg_us: 0,
             active_transport_glyph: None,
             active_transport_glyph_caption: None,
             shutter_flash: ShutterFlash::new(),
@@ -710,6 +722,7 @@ impl SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx),
+            windows_media: crate::gui::win_media::WindowsMediaController::noop(),
             taskbar_progress: crate::gui::taskbar::TaskbarProgressController::noop(),
             loop_enabled: false,
             cached_clipboard: None,
@@ -729,6 +742,9 @@ impl SyncverseApp {
             last_queue_sig: 0,
             is_loading_file: None,
             show_stats_overlay: false,
+            stats_overlay: crate::stats_overlay::StatsOverlay::new(),
+            last_frame_instant: None,
+            hw_transfer_avg_us: 0,
             active_transport_glyph: None,
             active_transport_glyph_caption: None,
             shutter_flash: ShutterFlash::new(),
@@ -1327,6 +1343,21 @@ impl SyncverseApp {
     /// Toggles visibility of the live Stats-for-Nerds overlay (`Ctrl+I`).
     pub fn toggle_stats_overlay(&mut self) {
         self.show_stats_overlay = !self.show_stats_overlay;
+    }
+
+    /// Returns a reference to the zero-allocation mpv-style Pipeline Stats HUD (`Shift+I`).
+    pub fn stats_overlay(&self) -> &crate::stats_overlay::StatsOverlay {
+        &self.stats_overlay
+    }
+
+    /// Returns a mutable reference to the zero-allocation mpv-style Pipeline Stats HUD (`Shift+I`).
+    pub fn stats_overlay_mut(&mut self) -> &mut crate::stats_overlay::StatsOverlay {
+        &mut self.stats_overlay
+    }
+
+    /// Returns a reference to the Windows native global media keys controller.
+    pub fn windows_media_controller(&self) -> &crate::gui::win_media::WindowsMediaController {
+        &self.windows_media
     }
 
     /// Returns a reference to the screenshot camera shutter flash overlay state.
@@ -2006,6 +2037,7 @@ impl SyncverseApp {
         let path_str = path.to_string_lossy();
         let is_stream = syncverse_demux::is_network_stream_url(&path_str);
         self.viewport.reset();
+        self.hw_transfer_avg_us = 0;
         self.clear_thumbnail_preview();
         self.thumbnail_worker = if is_stream {
             None
@@ -2289,6 +2321,20 @@ impl SyncverseApp {
             self.theme_applied = true;
         }
 
+        // Record per-frame render delta into zero-alloc StatsOverlay inline ring buffer.
+        let dt_ms = if let Some(prev) = self.last_frame_instant {
+            let elapsed_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+            if elapsed_ms > 0.0 {
+                elapsed_ms
+            } else {
+                ctx.input(|i| i.unstable_dt * 1000.0)
+            }
+        } else {
+            ctx.input(|i| i.unstable_dt * 1000.0)
+        };
+        self.last_frame_instant = Some(now);
+        self.stats_overlay.record_frame_time_ms(dt_ms);
+
         // Scan raw events for any Event::Paste to keep cached clipboard text fresh without cloning Vec<Event>
         ctx.input(|i| {
             for ev in &i.raw.events {
@@ -2481,6 +2527,18 @@ impl SyncverseApp {
                             self.controls_state
                                 .video_dialog
                                 .set_active_hwdec_backend("VA-API");
+                        } else if lower.contains("d3d11va") {
+                            self.controls_state
+                                .video_dialog
+                                .set_active_hwdec_backend("D3D11VA");
+                        } else if lower.contains("vulkan") {
+                            self.controls_state
+                                .video_dialog
+                                .set_active_hwdec_backend("Vulkan");
+                        } else if lower.contains("cuda") || lower.contains("nvdec") {
+                            self.controls_state
+                                .video_dialog
+                                .set_active_hwdec_backend("CUDA");
                         } else if self.controls_state.video_dialog.hwdec_mode == "off" {
                             self.controls_state
                                 .video_dialog
@@ -2754,7 +2812,21 @@ impl SyncverseApp {
                         sample_rate,
                         channels,
                     );
-                    if self.effects_dialog.is_open {
+                    if self.effects_dialog.is_open || self.stats_overlay.is_visible() {
+                        ctx.request_repaint();
+                    }
+                }
+                UiEvent::VideoTelemetryUpdated {
+                    hwdec_backend,
+                    hw_transfer_avg_us,
+                } => {
+                    if !hwdec_backend.is_empty() {
+                        self.controls_state
+                            .video_dialog
+                            .set_active_hwdec_backend(hwdec_backend);
+                    }
+                    self.hw_transfer_avg_us = hw_transfer_avg_us;
+                    if self.stats_overlay.is_visible() {
                         ctx.request_repaint();
                     }
                 }
@@ -2917,13 +2989,31 @@ impl SyncverseApp {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("Syncverse");
+        let pos_ms = snapshot.media_position_pts / 1_000_000;
+        let dur_ms = snapshot.media_duration_pts / 1_000_000;
+        let is_playing = snapshot.is_playing();
         self.mpris_manager.update(
             media_title,
-            snapshot.is_playing(),
-            snapshot.media_position_pts / 1_000_000,
-            snapshot.media_duration_pts / 1_000_000,
+            is_playing,
+            pos_ms,
+            dur_ms,
             self.controls_state.volume.effective_volume(),
         );
+        let last_win = self.windows_media.last_metadata();
+        if last_win.is_playing != is_playing
+            || last_win.duration_ms != dur_ms
+            || last_win.position_ms != pos_ms
+            || last_win.title != media_title
+        {
+            self.windows_media
+                .update_metadata(crate::gui::win_media::WindowsMediaMetadata {
+                    title: media_title.to_string(),
+                    artist: String::new(),
+                    is_playing,
+                    duration_ms: dur_ms,
+                    position_ms: pos_ms,
+                });
+        }
 
         // Wayland / 0x0 minimized & degenerate surface guard: skip UI layout when minimized or < 64x64
         let content_rect = ctx.content_rect();
@@ -3548,9 +3638,30 @@ impl SyncverseApp {
                 self.playlist_dialog.toggle();
             }
 
+            // Pipeline Stats HUD (Shift+I) — zero-alloc mpv-style telemetry HUD with sparkline
+            if ctx.input(|i| {
+                i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::I)
+            }) {
+                let now_visible = self.stats_overlay.toggle();
+                if now_visible {
+                    self.show_stats_overlay = false;
+                }
+            }
+
             // Stats-for-Nerds Live Overlay (Ctrl+I)
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::I)) {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::I)
+            }) {
                 self.show_stats_overlay = !self.show_stats_overlay;
+                if self.show_stats_overlay {
+                    self.stats_overlay.set_visible(false);
+                }
             }
 
             // Media Info & Codec Statistics Dialog (Ctrl+J)
@@ -5672,8 +5783,11 @@ impl SyncverseApp {
                 // 11c-2. Screenshot 120ms camera shutter flash overlay
                 self.shutter_flash.paint(&ctx, overlay_rect, t_secs);
 
-                // 11d. Stats-for-Nerds Live Diagnostic Overlay (Ctrl+I)
-                if self.show_stats_overlay {
+                // 11d. Stats-for-Nerds Live Diagnostic Overlay (Ctrl+I) & Pipeline Stats HUD (Shift+I)
+                if self.stats_overlay.is_visible() {
+                    let stats_snap = self.build_stats_overlay_snapshot(&snapshot);
+                    self.stats_overlay.render(&ctx, central_rect, &stats_snap);
+                } else if self.show_stats_overlay {
                     self.render_stats_for_nerds_overlay(ui, central_rect, &snapshot, now);
                 }
 
@@ -5755,7 +5869,10 @@ impl SyncverseApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.osd_overlay.active_notification(now).is_some() {
             ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.show_stats_overlay || self.is_loading_file.is_some() {
+        } else if self.show_stats_overlay
+            || self.stats_overlay.is_visible()
+            || self.is_loading_file.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
@@ -6309,6 +6426,17 @@ impl SyncverseApp {
             ui.close();
             self.media_info_dialog.toggle();
         }
+        let mut hud_visible = self.stats_overlay.is_visible();
+        if ui
+            .checkbox(&mut hud_visible, "⚡ Pipeline Stats HUD (Shift+I)")
+            .changed()
+        {
+            self.stats_overlay.set_visible(hud_visible);
+            if hud_visible {
+                self.show_stats_overlay = false;
+            }
+            ui.close();
+        }
         let stats_label = if self.show_stats_overlay {
             "✓ Stats for Nerds Overlay (Ctrl+I)"
         } else {
@@ -6317,6 +6445,9 @@ impl SyncverseApp {
         if ui.button(stats_label).clicked() {
             ui.close();
             self.show_stats_overlay = !self.show_stats_overlay;
+            if self.show_stats_overlay {
+                self.stats_overlay.set_visible(false);
+            }
         }
     }
 
@@ -6381,6 +6512,138 @@ impl SyncverseApp {
         if ui.button("ℹ About Syncverse").clicked() {
             ui.close();
             self.about_dialog.open();
+        }
+    }
+
+    /// Builds a live [`crate::stats_overlay::StatsOverlaySnapshot`] strictly on demand when
+    /// [`Self::stats_overlay`] is visible (zero overhead while hidden).
+    fn build_stats_overlay_snapshot(
+        &self,
+        snapshot: &crate::snapshot::PlayerUiSnapshot,
+    ) -> crate::stats_overlay::StatsOverlaySnapshot {
+        let meta = &self.controls_state.video_dialog.metadata;
+        let (vw, vh) = self.viewport.video_dimensions();
+        let width = if vw > 0 { vw } else { meta.width.unwrap_or(0) };
+        let height = if vh > 0 { vh } else { meta.height.unwrap_or(0) };
+
+        let pixel_format = self
+            .viewport
+            .current_planar_frame()
+            .map(|f| match f.format {
+                syncverse_codecs::PlanarPixelFormat::Yuv420p8 => "yuv420p".to_string(),
+                syncverse_codecs::PlanarPixelFormat::Nv12 => "nv12".to_string(),
+                syncverse_codecs::PlanarPixelFormat::P010Le => "p010le".to_string(),
+            })
+            .or_else(|| meta.pixel_format.clone())
+            .unwrap_or_default();
+
+        let hdr_transfer = match self.viewport.current_colorimetry() {
+            Some(c) => match c.transfer {
+                syncverse_codecs::VideoTransferFunction::Pq => "HDR10 (PQ)".to_string(),
+                syncverse_codecs::VideoTransferFunction::Hlg => "HDR (HLG)".to_string(),
+                syncverse_codecs::VideoTransferFunction::Linear => "Linear".to_string(),
+                syncverse_codecs::VideoTransferFunction::Sdr
+                | syncverse_codecs::VideoTransferFunction::Unspecified => match c.color_space {
+                    syncverse_codecs::VideoColorSpace::Bt709 => "SDR (BT.709)".to_string(),
+                    syncverse_codecs::VideoColorSpace::Bt601 => "SDR (BT.601)".to_string(),
+                    syncverse_codecs::VideoColorSpace::Bt2020Ncl
+                    | syncverse_codecs::VideoColorSpace::Bt2020Cl => "SDR (BT.2020)".to_string(),
+                    syncverse_codecs::VideoColorSpace::Unspecified => "SDR".to_string(),
+                },
+            },
+            None => "SDR".to_string(),
+        };
+
+        let media_title = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let audio_codec = self
+            .controls_state
+            .audio_dialog
+            .tracks
+            .get(self.audio_track_index)
+            .map(|t| t.codec.clone())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_default();
+
+        let is_host = self
+            .sidebar_state
+            .members
+            .iter()
+            .any(|m| m.is_local && m.is_host);
+        let party_active = self.sidebar_state.is_in_room_or_connecting();
+        let has_relay = !self.host_dialog.relay_addr.trim().is_empty()
+            || !self.connect_dialog.relay_addr.trim().is_empty();
+        let transport_path = if !party_active {
+            "Solo".to_string()
+        } else if has_relay {
+            "Relay (SVREL1)".to_string()
+        } else {
+            "Direct P2P".to_string()
+        };
+        let pll_rate = if snapshot.pll_speed_ratio_q16 == 0 {
+            1.0
+        } else {
+            snapshot.pll_speed_ratio_q16 as f64 / 65536.0
+        };
+
+        crate::stats_overlay::StatsOverlaySnapshot {
+            media_title,
+            video: crate::stats_overlay::VideoStatsInfo {
+                codec: meta.codec.clone().unwrap_or_default(),
+                width,
+                height,
+                pixel_format,
+                hwdec_backend: self
+                    .controls_state
+                    .video_dialog
+                    .active_hwdec_backend
+                    .clone(),
+                hdr_transfer,
+                scaling_filter: {
+                    let adj = self.viewport.video_adjustments();
+                    let active_filter = if adj.enabled {
+                        adj.scaling_filter
+                    } else {
+                        crate::gui::video_effects::VideoScalingFilter::Bilinear
+                    };
+                    active_filter.label().to_string()
+                },
+                target_fps: meta.frame_rate.unwrap_or(0.0) as f32,
+                dropped_frames: self.viewport.dropped_frames(),
+                hw_transfer_avg_us: self.hw_transfer_avg_us,
+            },
+            audio: crate::stats_overlay::AudioStatsInfo {
+                codec: audio_codec,
+                sample_rate: self.effects_dialog.active_sample_rate,
+                channels: self.effects_dialog.active_channels,
+                output_mode: crate::gui::effects_dialog::audio_output_mode_label(
+                    self.effects_dialog.audio_output_mode,
+                )
+                .to_string(),
+                momentary_lufs: self.effects_dialog.momentary_lufs,
+                sample_peak_dbfs: self.effects_dialog.sample_peak_dbfs,
+                av_sync_offset_ms: self.audio_delay_ms as f32,
+            },
+            sync: crate::stats_overlay::SyncStatsInfo {
+                active: party_active,
+                role: if is_host { "Host" } else { "Guest" }.to_string(),
+                peer_count: self
+                    .sidebar_state
+                    .members
+                    .len()
+                    .max(snapshot.peer_count as usize),
+                rtt_ms: (snapshot.network_rtt_nanos as f64 / 1_000_000.0) as f32,
+                dispersion_ms: 0.0,
+                drift_ms: (snapshot.phase_error_nanos as f64 / 1_000_000.0) as f32,
+                pll_rate,
+                transport_path,
+            },
         }
     }
 
