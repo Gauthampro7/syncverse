@@ -10,3 +10,7 @@ syncverse-common = { path = "../syncverse-common" }
 syncverse-demux = { path = "../syncverse-demux" }
 thiserror.workspace = true
 ffmpeg-next.workspace = true
+
+[[bench]]
+name = "dsp_color_bench"
+harness = false
