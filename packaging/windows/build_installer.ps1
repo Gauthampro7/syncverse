@@ -73,7 +73,7 @@ if (-not (Test-Path $IconPath)) {
     exit 1
 }
 $version = (Get-Content "$ProjectRoot\Cargo.toml" | Select-String '^version = "(.*)"' | Select-Object -First 1 | ForEach-Object { $_.Matches.Groups[1].Value })
-if (-not $version) { $version = "1.1.0" }
+if (-not $version) { $version = "1.2.0" }
 & $Iscc "/DMyAppVersion=$version" "$IssPath"
 if ($LASTEXITCODE -ne 0) {
     Write-Error "ISCC compilation failed with exit code $LASTEXITCODE"
