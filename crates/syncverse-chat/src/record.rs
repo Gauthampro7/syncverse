@@ -31,6 +31,9 @@ pub const RECORD_TYPE_COMMAND: u8 = 4;
 /// Flag bit indicating a tombstoned / deleted record eligible for removal by compaction.
 pub const FLAG_TOMBSTONE: u8 = 0x01;
 
+/// Flag bit indicating a bookmark payload is prefixed with a 32-byte SHA-256 media hash.
+pub const FLAG_HAS_MEDIA_HASH: u8 = 0x02;
+
 /// Dual-temporal chat record stored in `syncplay_chat.bin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRecord {
@@ -92,6 +95,35 @@ impl ChatRecord {
         }
     }
 
+    /// Constructs a persistent `/bookmark` record (`record_type = 3`) scoped to a specific
+    /// 32-byte SHA-256 `media_hash`.
+    ///
+    /// Sets [`FLAG_HAS_MEDIA_HASH`] and prefixes the payload with the 32-byte hash followed by
+    /// the optional UTF-8 label, preserving full backward compatibility with legacy un-hashed
+    /// `syncplay_chat.bin` records.
+    pub fn new_bookmark_for_media(
+        wall_ms: u64,
+        media_ms: u64,
+        sender_id: [u8; 16],
+        sender_name: String,
+        label: Option<&str>,
+        media_hash: [u8; 32],
+    ) -> Self {
+        let label_bytes = label.unwrap_or("").as_bytes();
+        let mut payload = Vec::with_capacity(32 + label_bytes.len());
+        payload.extend_from_slice(&media_hash);
+        payload.extend_from_slice(label_bytes);
+        Self {
+            record_type: RECORD_TYPE_BOOKMARK,
+            flags: FLAG_HAS_MEDIA_HASH,
+            wall_timestamp_utc_ms: wall_ms,
+            media_timestamp_ms: media_ms,
+            sender_id,
+            sender_name,
+            payload,
+        }
+    }
+
     /// Returns `true` if this record is marked as tombstoned / deleted (`flags & 1 != 0`).
     #[inline]
     pub fn is_tombstoned(&self) -> bool {
@@ -104,14 +136,36 @@ impl ChatRecord {
         self.record_type == RECORD_TYPE_BOOKMARK && !self.is_tombstoned()
     }
 
-    /// Extracts the optional UTF-8 bookmark label if this record is a live bookmark.
+    /// Returns the 32-byte SHA-256 media hash attached to this bookmark record, if present.
     ///
-    /// Returns `None` for unlabeled bookmarks (empty payload) or non-bookmark records.
-    pub fn bookmark_label(&self) -> Option<String> {
-        if !self.is_bookmark() || self.payload.is_empty() {
+    /// Returns `None` for non-bookmarks, tombstoned bookmarks, or legacy un-hashed bookmarks.
+    pub fn bookmark_media_hash(&self) -> Option<[u8; 32]> {
+        if !self.is_bookmark() || (self.flags & FLAG_HAS_MEDIA_HASH) == 0 || self.payload.len() < 32
+        {
             return None;
         }
-        Some(String::from_utf8_lossy(&self.payload).into_owned())
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&self.payload[..32]);
+        Some(hash)
+    }
+
+    /// Extracts the optional UTF-8 bookmark label if this record is a live bookmark.
+    ///
+    /// Automatically strips the leading 32-byte media hash prefix when [`FLAG_HAS_MEDIA_HASH`]
+    /// is set. Returns `None` for unlabeled bookmarks (empty label) or non-bookmark records.
+    pub fn bookmark_label(&self) -> Option<String> {
+        if !self.is_bookmark() {
+            return None;
+        }
+        let label_bytes = if (self.flags & FLAG_HAS_MEDIA_HASH) != 0 && self.payload.len() >= 32 {
+            &self.payload[32..]
+        } else {
+            &self.payload[..]
+        };
+        if label_bytes.is_empty() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(label_bytes).into_owned())
     }
 
     /// Serializes the record into framed binary wire bytes with `0xAA55` and CRC32.
@@ -448,5 +502,55 @@ mod tests {
         assert_eq!(decoded.sender_name.len(), 63);
         assert_eq!(decoded.sender_name.chars().count(), 21);
         assert!(!decoded.sender_name.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn test_bookmark_media_hash_roundtrip_and_legacy_compat() {
+        let hash_a = [0xABu8; 32];
+        let bm_scoped = ChatRecord::new_bookmark_for_media(
+            2000,
+            45_000,
+            [1u8; 16],
+            "Alice".into(),
+            Some("Opening Scene"),
+            hash_a,
+        );
+        assert_ne!(bm_scoped.flags & FLAG_HAS_MEDIA_HASH, 0);
+        assert_eq!(bm_scoped.bookmark_media_hash(), Some(hash_a));
+        assert_eq!(bm_scoped.bookmark_label().as_deref(), Some("Opening Scene"));
+
+        let wire = bm_scoped.serialize_record();
+        let decoded = ChatRecord::from_bytes(&wire).unwrap();
+        assert_eq!(decoded, bm_scoped);
+        assert_eq!(decoded.bookmark_media_hash(), Some(hash_a));
+        assert_eq!(decoded.bookmark_label().as_deref(), Some("Opening Scene"));
+
+        let bm_unlabeled = ChatRecord::new_bookmark_for_media(
+            2001,
+            50_000,
+            [1u8; 16],
+            "Alice".into(),
+            None,
+            hash_a,
+        );
+        assert_eq!(bm_unlabeled.bookmark_media_hash(), Some(hash_a));
+        assert_eq!(bm_unlabeled.bookmark_label(), None);
+
+        let bm_legacy =
+            ChatRecord::new_bookmark(1000, 12_000, [2u8; 16], "Bob".into(), Some("Legacy Pin"));
+        assert_eq!(bm_legacy.flags & FLAG_HAS_MEDIA_HASH, 0);
+        assert_eq!(bm_legacy.bookmark_media_hash(), None);
+        assert_eq!(bm_legacy.bookmark_label().as_deref(), Some("Legacy Pin"));
+
+        let wire_legacy = bm_legacy.serialize_record();
+        let decoded_legacy = ChatRecord::from_bytes(&wire_legacy).unwrap();
+        assert_eq!(decoded_legacy.bookmark_media_hash(), None);
+        assert_eq!(decoded_legacy.bookmark_label().as_deref(), Some("Legacy Pin"));
+
+        // Tombstoned scoped bookmark returns None for hash and label.
+        let mut tombstoned = bm_scoped.clone();
+        tombstoned.flags |= FLAG_TOMBSTONE;
+        assert_eq!(tombstoned.bookmark_media_hash(), None);
+        assert_eq!(tombstoned.bookmark_label(), None);
     }
 }

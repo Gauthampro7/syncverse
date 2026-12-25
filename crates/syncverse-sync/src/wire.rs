@@ -25,6 +25,12 @@ pub const FLAG_BARRIER_COMMIT: u8 = 0x01;
 /// Flag indicating that payload is encrypted with ChaCha20-Poly1305.
 pub const FLAG_ENCRYPTED: u8 = 0x02;
 
+/// Bit 0 of [`RoomStatePayload::paused`]: playback is paused.
+pub const ROOM_STATE_FLAG_PAUSED: u8 = 0x01;
+
+/// Bit 1 of [`RoomStatePayload::paused`]: DJ / host-only playback control lock is active.
+pub const ROOM_STATE_FLAG_HOST_LOCKED: u8 = 0x02;
+
 /// Binary wire packet types for network synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -47,6 +53,10 @@ pub enum PacketType {
     PeerStatus = 0x09,
     /// 0x0A: Floating Emoji Reaction (`client_id: u32`, `media_pts_ms: u64`, `emoji: String`, `username: String`)
     Reaction = 0x0A,
+    /// 0x0B: Authoritative Room Poll State (`poll_id: u32`, `question`, `options`, `votes`, `is_closed`)
+    PollState = 0x0B,
+    /// 0x0C: Voluntary Host Handoff notification (`target_client_id`, `target_addr`, timeline snapshot, `host_epoch`)
+    HostHandoff = 0x0C,
     /// 0x0D: Bidirectional Peer Playback Control / Sync Snapshot Request (17 bytes big-endian)
     PeerControl = 0x0D,
     /// 0x10: Join handshake request (`version`, `nonce`, `requested_client_id`, `username`)
@@ -79,6 +89,8 @@ impl TryFrom<u8> for PacketType {
             0x08 => Ok(Self::ChatMessage),
             0x09 => Ok(Self::PeerStatus),
             0x0A => Ok(Self::Reaction),
+            0x0B => Ok(Self::PollState),
+            0x0C => Ok(Self::HostHandoff),
             0x0D => Ok(Self::PeerControl),
             0x10 => Ok(Self::Hello),
             0x11 => Ok(Self::HelloAck),
@@ -286,8 +298,33 @@ pub struct RoomStatePayload {
     pub target_speed_q16: u32,
     /// Reference server wall-clock timestamp in milliseconds.
     pub ref_server_wall_ms: u64,
-    /// Whether playback is currently paused (0 = playing, 1 = paused).
+    /// Bit-packed room flags: bit 0 (`0x01`) = paused, bit 1 (`0x02`) = DJ / host-only lock.
     pub paused: u8,
+}
+
+impl RoomStatePayload {
+    /// Packs `paused` (bit 0) and `host_locked` (bit 1) into the wire `paused` flags byte.
+    #[inline]
+    pub const fn pack_flags(paused: bool, host_locked: bool) -> u8 {
+        (if paused { ROOM_STATE_FLAG_PAUSED } else { 0 })
+            | (if host_locked {
+                ROOM_STATE_FLAG_HOST_LOCKED
+            } else {
+                0
+            })
+    }
+
+    /// Returns `true` if playback is paused (bit 0 of [`Self::paused`]).
+    #[inline]
+    pub const fn is_paused(&self) -> bool {
+        (self.paused & ROOM_STATE_FLAG_PAUSED) != 0
+    }
+
+    /// Returns `true` if DJ / host-only playback control lock is active (bit 1 of [`Self::paused`]).
+    #[inline]
+    pub const fn host_locked(&self) -> bool {
+        (self.paused & ROOM_STATE_FLAG_HOST_LOCKED) != 0
+    }
 }
 
 /// Payload for `0x04` Barrier Prepare / Schedule (16 bytes).
@@ -501,6 +538,46 @@ impl ReactionPayload {
     }
 }
 
+/// Payload for `0x0B` Authoritative Room Poll State.
+///
+/// Wire layout (little-endian):
+/// `[poll_id:4][is_closed:1][question_len:2][question][option_count:2]([opt_len:2][opt][votes:4])*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollStatePayload {
+    /// Unique identifier for this poll within the room session.
+    pub poll_id: u32,
+    /// Poll question text.
+    pub question: String,
+    /// Choice option labels in display order.
+    pub options: Vec<String>,
+    /// Authoritative vote counts corresponding to `options`.
+    pub votes: Vec<u32>,
+    /// Whether voting is closed (final tally locked).
+    pub is_closed: bool,
+}
+
+/// Payload for `0x0C` Voluntary Host Handoff notification.
+///
+/// Wire layout (little-endian):
+/// `[target_client_id:4][addr_family:1][ip:4|16][port:2][ref_media_pts_ms:8][target_speed_q16:4][is_paused:1][room_sequence:8][host_epoch:4]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostHandoffPayload {
+    /// Client ID of the peer being promoted to host.
+    pub target_client_id: u32,
+    /// UDP socket address of the new host peer.
+    pub target_addr: SocketAddr,
+    /// Reference media presentation timestamp at handoff in milliseconds.
+    pub ref_media_pts_ms: u64,
+    /// Commanded playback speed in Q16 fixed-point format (`1.0 = 65536`).
+    pub target_speed_q16: u32,
+    /// Whether playback is currently paused at handoff.
+    pub is_paused: bool,
+    /// Last monotonic room state sequence number emitted by the outgoing host.
+    pub room_sequence: u64,
+    /// Outgoing host epoch identifier.
+    pub host_epoch: u32,
+}
+
 /// Typed representation of wire packet payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketPayload {
@@ -522,6 +599,10 @@ pub enum PacketPayload {
     PeerStatus(PeerStatusPayload),
     /// Floating Emoji Reaction
     Reaction(ReactionPayload),
+    /// Authoritative Room Poll State
+    PollState(PollStatePayload),
+    /// Voluntary Host Handoff notification
+    HostHandoff(HostHandoffPayload),
     /// Bidirectional Peer Control
     PeerControl(PeerControlPayload),
     /// Join handshake request
@@ -661,6 +742,48 @@ impl PacketPayload {
                 buf.extend_from_slice(&username_bytes[..username_len as usize]);
                 buf
             }
+            Self::PollState(p) => {
+                let q_bytes = p.question.as_bytes();
+                let q_len = q_bytes.len().min(u16::MAX as usize) as u16;
+                let opt_count = p.options.len().min(u16::MAX as usize) as u16;
+                let mut buf = Vec::with_capacity(9 + q_len as usize + opt_count as usize * 16);
+                buf.extend_from_slice(&p.poll_id.to_le_bytes());
+                buf.push(u8::from(p.is_closed));
+                buf.extend_from_slice(&q_len.to_le_bytes());
+                buf.extend_from_slice(&q_bytes[..q_len as usize]);
+                buf.extend_from_slice(&opt_count.to_le_bytes());
+                for idx in 0..opt_count as usize {
+                    let opt_bytes = p.options[idx].as_bytes();
+                    let opt_len = opt_bytes.len().min(u16::MAX as usize) as u16;
+                    let vote_count = p.votes.get(idx).copied().unwrap_or(0);
+                    buf.extend_from_slice(&opt_len.to_le_bytes());
+                    buf.extend_from_slice(&opt_bytes[..opt_len as usize]);
+                    buf.extend_from_slice(&vote_count.to_le_bytes());
+                }
+                buf
+            }
+            Self::HostHandoff(p) => {
+                let mut buf = Vec::with_capacity(48);
+                buf.extend_from_slice(&p.target_client_id.to_le_bytes());
+                match p.target_addr {
+                    SocketAddr::V4(v4) => {
+                        buf.push(4);
+                        buf.extend_from_slice(&v4.ip().octets());
+                        buf.extend_from_slice(&v4.port().to_le_bytes());
+                    }
+                    SocketAddr::V6(v6) => {
+                        buf.push(6);
+                        buf.extend_from_slice(&v6.ip().octets());
+                        buf.extend_from_slice(&v6.port().to_le_bytes());
+                    }
+                }
+                buf.extend_from_slice(&p.ref_media_pts_ms.to_le_bytes());
+                buf.extend_from_slice(&p.target_speed_q16.to_le_bytes());
+                buf.push(u8::from(p.is_paused));
+                buf.extend_from_slice(&p.room_sequence.to_le_bytes());
+                buf.extend_from_slice(&p.host_epoch.to_le_bytes());
+                buf
+            }
             Self::PeerControl(p) => {
                 let mut buf = Vec::with_capacity(17);
                 buf.extend_from_slice(&p.peer_id.to_be_bytes());
@@ -719,6 +842,8 @@ impl PacketPayload {
             Self::ChatMessage(_) => PacketType::ChatMessage,
             Self::PeerStatus(_) => PacketType::PeerStatus,
             Self::Reaction(_) => PacketType::Reaction,
+            Self::PollState(_) => PacketType::PollState,
+            Self::HostHandoff(_) => PacketType::HostHandoff,
             Self::PeerControl(_) => PacketType::PeerControl,
             Self::Hello(_) => PacketType::Hello,
             Self::HelloAck(_) => PacketType::HelloAck,
@@ -788,6 +913,26 @@ impl WirePacket {
         ref_server_wall_ms: u64,
         paused: bool,
     ) -> Self {
+        Self::room_state_with_lock(
+            sequence,
+            ref_media_pts_ms,
+            target_speed_q16,
+            ref_server_wall_ms,
+            paused,
+            false,
+        )
+    }
+
+    /// Constructs a Room State Broadcast packet (`0x03`) packing both `paused` (bit 0)
+    /// and `host_locked` (bit 1) into the existing 1-byte flags field (0 extra wire bytes).
+    pub fn room_state_with_lock(
+        sequence: u64,
+        ref_media_pts_ms: u64,
+        target_speed_q16: u32,
+        ref_server_wall_ms: u64,
+        paused: bool,
+        host_locked: bool,
+    ) -> Self {
         Self {
             packet_type: PacketType::RoomStateBroadcast,
             flags: FLAG_NONE,
@@ -796,9 +941,19 @@ impl WirePacket {
                 ref_media_pts_ms,
                 target_speed_q16,
                 ref_server_wall_ms,
-                paused: if paused { 1 } else { 0 },
+                paused: RoomStatePayload::pack_flags(paused, host_locked),
             }),
         }
+    }
+
+    /// Constructs an authoritative Room Poll State packet (`0x0B`).
+    pub fn poll_state(payload: PollStatePayload) -> Self {
+        Self::plain(PacketPayload::PollState(payload))
+    }
+
+    /// Constructs a voluntary Host Handoff packet (`0x0C`).
+    pub fn host_handoff(payload: HostHandoffPayload) -> Self {
+        Self::plain(PacketPayload::HostHandoff(payload))
     }
 
     /// Constructs a Barrier Prepare / Schedule packet (`0x04`).
@@ -1499,6 +1654,146 @@ impl PacketPayload {
                     username,
                 })
             }
+            PacketType::PollState => {
+                if payload_slice.len() < 9 {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PollState expected at least 9 bytes, got {}",
+                        payload_slice.len()
+                    )));
+                }
+                let poll_id = u32::from_le_bytes(payload_slice[0..4].try_into().unwrap());
+                let is_closed = payload_slice[4] != 0;
+                let q_len = u16::from_le_bytes(payload_slice[5..7].try_into().unwrap()) as usize;
+                let mut offset = 7;
+                if offset + q_len + 2 > payload_slice.len() {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PollState question length {} exceeds buffer boundary",
+                        q_len
+                    )));
+                }
+                let question = std::str::from_utf8(&payload_slice[offset..offset + q_len])
+                    .map_err(|e| SyncError::InvalidUtf8 {
+                        field: "PollState.question",
+                        valid_up_to: e.valid_up_to(),
+                    })?
+                    .to_string();
+                offset += q_len;
+
+                let opt_count = u16::from_le_bytes(
+                    payload_slice[offset..offset + 2].try_into().unwrap(),
+                ) as usize;
+                offset += 2;
+
+                let mut options = Vec::with_capacity(opt_count.min(256));
+                let mut votes = Vec::with_capacity(opt_count.min(256));
+                for _ in 0..opt_count {
+                    if offset + 2 > payload_slice.len() {
+                        return Err(SyncError::MalformedPayload(
+                            "PollState truncated before option length".into(),
+                        ));
+                    }
+                    let opt_len = u16::from_le_bytes(
+                        payload_slice[offset..offset + 2].try_into().unwrap(),
+                    ) as usize;
+                    offset += 2;
+                    if offset + opt_len + 4 > payload_slice.len() {
+                        return Err(SyncError::MalformedPayload(format!(
+                            "PollState option length {} exceeds buffer boundary",
+                            opt_len
+                        )));
+                    }
+                    let opt = std::str::from_utf8(&payload_slice[offset..offset + opt_len])
+                        .map_err(|e| SyncError::InvalidUtf8 {
+                            field: "PollState.option",
+                            valid_up_to: e.valid_up_to(),
+                        })?
+                        .to_string();
+                    offset += opt_len;
+                    let vote_count = u32::from_le_bytes(
+                        payload_slice[offset..offset + 4].try_into().unwrap(),
+                    );
+                    offset += 4;
+                    options.push(opt);
+                    votes.push(vote_count);
+                }
+                if offset != payload_slice.len() {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PollState trailing bytes: parsed {} of {}",
+                        offset,
+                        payload_slice.len()
+                    )));
+                }
+                PacketPayload::PollState(PollStatePayload {
+                    poll_id,
+                    question,
+                    options,
+                    votes,
+                    is_closed,
+                })
+            }
+            PacketType::HostHandoff => {
+                if payload_slice.len() < 36 {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "HostHandoff expected at least 36 bytes, got {}",
+                        payload_slice.len()
+                    )));
+                }
+                let target_client_id = u32::from_le_bytes(payload_slice[0..4].try_into().unwrap());
+                let (target_addr, offset) = match payload_slice[4] {
+                    4 => {
+                        if payload_slice.len() != 36 {
+                            return Err(SyncError::MalformedPayload(format!(
+                                "HostHandoff IPv4 expected 36 bytes, got {}",
+                                payload_slice.len()
+                            )));
+                        }
+                        let ip = Ipv4Addr::new(
+                            payload_slice[5],
+                            payload_slice[6],
+                            payload_slice[7],
+                            payload_slice[8],
+                        );
+                        let port = u16::from_le_bytes([payload_slice[9], payload_slice[10]]);
+                        (SocketAddr::new(IpAddr::V4(ip), port), 11)
+                    }
+                    6 => {
+                        if payload_slice.len() != 48 {
+                            return Err(SyncError::MalformedPayload(format!(
+                                "HostHandoff IPv6 expected 48 bytes, got {}",
+                                payload_slice.len()
+                            )));
+                        }
+                        let octets: [u8; 16] = payload_slice[5..21].try_into().unwrap();
+                        let ip = Ipv6Addr::from(octets);
+                        let port = u16::from_le_bytes([payload_slice[21], payload_slice[22]]);
+                        (SocketAddr::new(IpAddr::V6(ip), port), 23)
+                    }
+                    other => {
+                        return Err(SyncError::UnknownEnumValue {
+                            field: "HostHandoff.addr_family",
+                            value: other,
+                        });
+                    }
+                };
+                let ref_media_pts_ms =
+                    u64::from_le_bytes(payload_slice[offset..offset + 8].try_into().unwrap());
+                let target_speed_q16 =
+                    u32::from_le_bytes(payload_slice[offset + 8..offset + 12].try_into().unwrap());
+                let is_paused = payload_slice[offset + 12] != 0;
+                let room_sequence =
+                    u64::from_le_bytes(payload_slice[offset + 13..offset + 21].try_into().unwrap());
+                let host_epoch =
+                    u32::from_le_bytes(payload_slice[offset + 21..offset + 25].try_into().unwrap());
+                PacketPayload::HostHandoff(HostHandoffPayload {
+                    target_client_id,
+                    target_addr,
+                    ref_media_pts_ms,
+                    target_speed_q16,
+                    is_paused,
+                    room_sequence,
+                    host_epoch,
+                })
+            }
             PacketType::PeerControl => {
                 if payload_slice.len() != 17 {
                     return Err(SyncError::MalformedPayload(format!(
@@ -1985,5 +2280,93 @@ mod tests {
             }
             other => panic!("expected Hello, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_room_state_host_locked_bit_packing() {
+        for (paused, locked) in [(false, false), (true, false), (false, true), (true, true)] {
+            let pkt = WirePacket::room_state_with_lock(7, 12_345, 65_536, 999, paused, locked);
+            let bytes = pkt.to_bytes();
+            assert_eq!(bytes.len(), HEADER_LEN + 29, "zero extra wire bytes");
+            let decoded = WirePacket::from_bytes(&bytes).unwrap();
+            match decoded.payload {
+                PacketPayload::RoomStateBroadcast(rs) => {
+                    assert_eq!(rs.is_paused(), paused);
+                    assert_eq!(rs.host_locked(), locked);
+                    assert_eq!(rs.sequence, 7);
+                    assert_eq!(rs.ref_media_pts_ms, 12_345);
+                }
+                other => panic!("expected RoomStateBroadcast, got {other:?}"),
+            }
+        }
+        // Legacy constructor keeps host_locked = false and exact byte values 0 / 1.
+        let legacy_play = WirePacket::room_state(1, 0, 65_536, 1, false);
+        let legacy_pause = WirePacket::room_state(2, 0, 65_536, 2, true);
+        if let PacketPayload::RoomStateBroadcast(rs) = legacy_play.payload {
+            assert_eq!(rs.paused, 0);
+            assert!(!rs.host_locked());
+        }
+        if let PacketPayload::RoomStateBroadcast(rs) = legacy_pause.payload {
+            assert_eq!(rs.paused, 1);
+            assert!(!rs.host_locked());
+        }
+    }
+
+    #[test]
+    fn test_poll_state_roundtrip_and_encrypted() {
+        let poll = PollStatePayload {
+            poll_id: 42,
+            question: "Which cut? 🎬".to_string(),
+            options: vec!["Theatrical".to_string(), "Director's Cut".to_string()],
+            votes: vec![3, 7],
+            is_closed: true,
+        };
+        let pkt = WirePacket::poll_state(poll.clone());
+        let bytes = pkt.try_to_bytes().unwrap();
+        let decoded = WirePacket::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.packet_type, PacketType::PollState);
+        assert_eq!(decoded.payload, PacketPayload::PollState(poll.clone()));
+
+        let crypto = RoomCryptoSession::from_password("party-room", "party-pass").unwrap();
+        let enc = pkt.to_encrypted_bytes(&crypto).unwrap();
+        let dec = WirePacket::from_encrypted_bytes(&enc, Some(&crypto)).unwrap();
+        assert_eq!(dec.payload, PacketPayload::PollState(poll));
+
+        // Truncated PollState must fail cleanly.
+        assert!(PacketPayload::deserialize(PacketType::PollState, &[1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn test_host_handoff_roundtrip_ipv4_and_ipv6() {
+        let v4 = HostHandoffPayload {
+            target_client_id: 5,
+            target_addr: "203.0.113.42:18242".parse().unwrap(),
+            ref_media_pts_ms: 98_765,
+            target_speed_q16: 65_536,
+            is_paused: false,
+            room_sequence: 123,
+            host_epoch: 0xDEAD_BEEF,
+        };
+        let pkt_v4 = WirePacket::host_handoff(v4);
+        let bytes_v4 = pkt_v4.try_to_bytes().unwrap();
+        assert_eq!(bytes_v4.len(), HEADER_LEN + 36);
+        let dec_v4 = WirePacket::from_bytes(&bytes_v4).unwrap();
+        assert_eq!(dec_v4.packet_type, PacketType::HostHandoff);
+        assert_eq!(dec_v4.payload, PacketPayload::HostHandoff(v4));
+
+        let v6 = HostHandoffPayload {
+            target_client_id: 9,
+            target_addr: "[2001:db8::7]:19000".parse().unwrap(),
+            ref_media_pts_ms: 54_321,
+            target_speed_q16: 81_920,
+            is_paused: true,
+            room_sequence: 456,
+            host_epoch: 0xCAFE_BABE,
+        };
+        let pkt_v6 = WirePacket::host_handoff(v6);
+        let bytes_v6 = pkt_v6.try_to_bytes().unwrap();
+        assert_eq!(bytes_v6.len(), HEADER_LEN + 48);
+        let dec_v6 = WirePacket::from_bytes(&bytes_v6).unwrap();
+        assert_eq!(dec_v6.payload, PacketPayload::HostHandoff(v6));
     }
 }
