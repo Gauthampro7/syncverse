@@ -161,6 +161,7 @@ pub struct SyncverseApp {
     cached_clipboard: Option<String>,
     last_sent_window_title: Option<String>,
     was_minimized: bool,
+    muted_before_minimize: Option<bool>,
     ab_repeat: crate::gui::ab_loop::AbRepeatState,
     playlist_manager: crate::gui::playlist::PlaylistManager,
     playlist_dialog: crate::gui::playlist::PlaylistDialog,
@@ -268,6 +269,7 @@ impl Default for SyncverseApp {
             cached_clipboard: None,
             last_sent_window_title: None,
             was_minimized: bool::default(),
+            muted_before_minimize: None,
             ab_repeat: crate::gui::ab_loop::AbRepeatState::default(),
             playlist_manager: crate::gui::playlist::PlaylistManager::new(),
             playlist_dialog: crate::gui::playlist::PlaylistDialog::new(),
@@ -529,6 +531,7 @@ impl SyncverseApp {
             cached_clipboard: None,
             last_sent_window_title: None,
             was_minimized: bool::default(),
+            muted_before_minimize: None,
             ab_repeat: crate::gui::ab_loop::AbRepeatState::default(),
             playlist_manager: crate::gui::playlist::PlaylistManager::new(),
             playlist_dialog: crate::gui::playlist::PlaylistDialog::new(),
@@ -686,6 +689,7 @@ impl SyncverseApp {
             cached_clipboard: None,
             last_sent_window_title: None,
             was_minimized: bool::default(),
+            muted_before_minimize: None,
             ab_repeat: crate::gui::ab_loop::AbRepeatState::default(),
             playlist_manager: crate::gui::playlist::PlaylistManager::new(),
             playlist_dialog: crate::gui::playlist::PlaylistDialog::new(),
@@ -2011,6 +2015,9 @@ impl SyncverseApp {
         }
         self.ab_repeat = self.ab_repeat.cycle(current_pts_ms);
         self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
         self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
     }
 
@@ -2571,6 +2578,9 @@ impl SyncverseApp {
             self.sync_playlist_repeat_from_loop(effective_loop);
         }
         self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
 
         // Reconcile watch-party readiness & host force-play snapshot flags into sidebar state
         let snap_local_ready = snapshot.is_local_ready();
@@ -2615,11 +2625,27 @@ impl SyncverseApp {
             || content_rect.width() < 64.0
             || content_rect.height() < 64.0;
         if is_minimized || is_tiny_surface {
+            if !self.was_minimized && self.preferences_dialog.mute_on_minimize {
+                let prev_muted = self.controls_state.volume.is_muted;
+                self.muted_before_minimize = Some(prev_muted);
+                if !prev_muted {
+                    self.muted_toggle.set_optimistic_at(true, now);
+                    self.controls_state.volume.is_muted = true;
+                    let _ = self.command_tx.send(PlayerCommand::ToggleMute);
+                }
+            }
             self.was_minimized = true;
             ctx.request_repaint_after(Duration::from_millis(250));
             return;
         } else if self.was_minimized {
             self.was_minimized = false;
+            if let Some(prev_muted) = self.muted_before_minimize.take() {
+                if self.controls_state.volume.is_muted != prev_muted {
+                    self.muted_toggle.set_optimistic_at(prev_muted, now);
+                    self.controls_state.volume.is_muted = prev_muted;
+                    let _ = self.command_tx.send(PlayerCommand::ToggleMute);
+                }
+            }
             ctx.request_repaint();
         }
 
@@ -2759,8 +2785,30 @@ impl SyncverseApp {
                 self.controls_state.is_fullscreen = !self.controls_state.is_fullscreen;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.controls_state.is_fullscreen));
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Tab)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::B)) {
                 self.sidebar_state.toggle();
+            }
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+            }) {
+                let z = self.preferences_dialog.set_ui_zoom(self.preferences_dialog.ui_zoom + 0.10);
+                ctx.set_zoom_factor(z);
+                self.osd_overlay
+                    .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus)) {
+                let z = self.preferences_dialog.set_ui_zoom(self.preferences_dialog.ui_zoom - 0.10);
+                ctx.set_zoom_factor(z);
+                self.osd_overlay
+                    .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
+            }
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Num0)) {
+                let z = self.preferences_dialog.set_ui_zoom(1.0);
+                ctx.set_zoom_factor(z);
+                self.osd_overlay
+                    .show_notification("UI Zoom: 100%".to_string(), now);
             }
             if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
                 self.shortcuts_dialog.open();
@@ -3146,18 +3194,30 @@ impl SyncverseApp {
                 if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::OpenBracket)) {
                     self.ab_repeat.nudge_point_a(-100);
                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::CloseBracket)) {
                     self.ab_repeat.nudge_point_a(100);
                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if self.ab_repeat.is_active() && ctx.input(|i| i.modifiers.alt && i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::OpenBracket)) {
                     self.ab_repeat.nudge_point_b(-100, dur_ms);
                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if self.ab_repeat.is_active() && ctx.input(|i| i.modifiers.alt && i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::CloseBracket)) {
                     self.ab_repeat.nudge_point_b(100, dur_ms);
                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 }
             }
@@ -3976,11 +4036,17 @@ impl SyncverseApp {
                                 if ui.button("Nudge Point A (-100ms) (Alt+[)").clicked() {
                                     self.ab_repeat.nudge_point_a(-100);
                                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                                 }
                                 if ui.button("Nudge Point A (+100ms) (Alt+])").clicked() {
                                     self.ab_repeat.nudge_point_a(100);
                                     self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                                 }
                                 if self.ab_repeat.is_active() {
@@ -3988,11 +4054,17 @@ impl SyncverseApp {
                                     if ui.button("Nudge Point B (-100ms) (Alt+Shift+[)").clicked() {
                                         self.ab_repeat.nudge_point_b(-100, dur_ms);
                                         self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                                         self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                                     }
                                     if ui.button("Nudge Point B (+100ms) (Alt+Shift+])").clicked() {
                                         self.ab_repeat.nudge_point_b(100, dur_ms);
                                         self.controls_state.ab_repeat = self.ab_repeat;
+        self.controls_state.ab_loop_editable =
+            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                                         self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                                     }
                                 }
@@ -4595,6 +4667,22 @@ impl SyncverseApp {
                             self.ab_repeat.clear();
                             self.controls_state.ab_repeat.clear();
                             self.osd_overlay.show_notification("A-B Loop: Off (Cleared)".to_string(), now);
+                        }
+                        ControlsBarAction::SetAbPointA(ms) => {
+                            if crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                                != crate::gui::ab_loop::AbLoopPolicy::Disabled
+                            {
+                                self.ab_repeat.set_point_a(ms);
+                                self.controls_state.ab_repeat = self.ab_repeat;
+                            }
+                        }
+                        ControlsBarAction::SetAbPointB(ms) => {
+                            if crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                                != crate::gui::ab_loop::AbLoopPolicy::Disabled
+                            {
+                                self.ab_repeat.set_point_b(ms);
+                                self.controls_state.ab_repeat = self.ab_repeat;
+                            }
                         }
                         ControlsBarAction::TogglePlaylist => {
                             self.playlist_dialog.toggle();
@@ -5339,6 +5427,8 @@ impl SyncverseApp {
             }
         }
 
+        self.controls_state.subtitle_dialog.current_pts_ms =
+            (snapshot.media_position_pts / 1_000_000) as i64;
         let sub_actions = self.controls_state.subtitle_dialog.show(&ctx);
         for action in sub_actions {
             match action {
@@ -5407,6 +5497,10 @@ impl SyncverseApp {
                 crate::gui::EffectsAction::VideoAdjustmentsChanged(adj) => {
                     self.viewport.set_video_adjustments(&ctx, adj);
                 }
+                crate::gui::EffectsAction::SpeedPresetChanged(spd) => {
+                    self.controls_state.speed = spd;
+                    let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
+                }
             }
         }
 
@@ -5422,6 +5516,24 @@ impl SyncverseApp {
                     }
                     crate::gui::PreferencesAction::SetRememberSettings(on) => {
                         let _ = self.command_tx.send(PlayerCommand::SetRememberSettings(on));
+                    }
+                    crate::gui::PreferencesAction::SetUiZoom(zoom) => {
+                        ctx.set_zoom_factor(zoom);
+                    }
+                    crate::gui::PreferencesAction::SetMuteOnMinimize(_on) => {}
+                    crate::gui::PreferencesAction::SetThemeMode(mode) => {
+                        crate::gui::theme::apply_syncverse_theme_with(
+                            &ctx,
+                            mode,
+                            self.preferences_dialog.accent_color,
+                        );
+                    }
+                    crate::gui::PreferencesAction::SetAccentColor(accent) => {
+                        crate::gui::theme::apply_syncverse_theme_with(
+                            &ctx,
+                            self.preferences_dialog.theme_mode,
+                            accent,
+                        );
                     }
                 }
             }

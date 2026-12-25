@@ -3,7 +3,7 @@
 //! Spawns file selection dialogs in detached threads to prevent stalling
 //! the egui frame presentation loop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
 /// Purpose for which a native file dialog was requested.
@@ -32,6 +32,7 @@ pub struct FileDialogResult {
 pub struct FileDialogManager {
     receiver: Option<Receiver<FileDialogResult>>,
     is_dialog_active: bool,
+    last_dir: Option<PathBuf>,
 }
 
 impl Default for FileDialogManager {
@@ -46,6 +47,26 @@ impl FileDialogManager {
         Self {
             receiver: None,
             is_dialog_active: false,
+            last_dir: None,
+        }
+    }
+
+    /// Returns the most recently used directory, if any.
+    pub fn last_dir(&self) -> Option<&Path> {
+        self.last_dir.as_deref()
+    }
+
+    /// Explicitly sets the initial directory used for subsequent file dialogs.
+    pub fn set_last_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.last_dir = Some(dir.into());
+    }
+
+    /// Updates `last_dir` from the parent directory of the supplied file path.
+    pub fn record_path_dir(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.last_dir = Some(parent.to_path_buf());
+            }
         }
     }
 
@@ -58,15 +79,16 @@ impl FileDialogManager {
         let (tx, rx) = channel();
         self.receiver = Some(rx);
         self.is_dialog_active = true;
+        let initial_dir = self.last_dir.clone();
 
         std::thread::spawn(move || {
-            let file = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new()
                 .set_title("Open Media File — Syncverse")
                 .add_filter(
                     "All Supported Media",
                     &[
                         "mkv", "webm", "mp4", "mov", "avi", "ts", "flv", "ogg", "ogv",
-                        "mp3", "flac", "wav", "aac", "opus",
+                        "mp3", "flac", "wav", "aac", "opus", "mka", "m4a",
                     ],
                 )
                 .add_filter(
@@ -74,13 +96,16 @@ impl FileDialogManager {
                     &["mkv", "webm", "mp4", "mov", "avi", "ts", "flv"],
                 )
                 .add_filter(
-                    "Audio Files (*.mp3, *.flac, *.wav, *.aac, *.opus, *.ogg)",
-                    &["mp3", "flac", "wav", "aac", "opus", "ogg"],
+                    "Audio Files (*.mp3, *.flac, *.wav, *.aac, *.opus, *.ogg, *.mka, *.m4a)",
+                    &["mp3", "flac", "wav", "aac", "opus", "ogg", "mka", "m4a"],
                 )
-                .add_filter("All Files (*)", &["*"])
-                .pick_file();
+                .add_filter("All Files (*)", &["*"]);
 
-            if let Some(path) = file {
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+
+            if let Some(path) = dialog.pick_file() {
                 let _ = tx.send(FileDialogResult {
                     purpose: FileDialogPurpose::OpenMedia,
                     paths: vec![path],
@@ -98,21 +123,25 @@ impl FileDialogManager {
         let (tx, rx) = channel();
         self.receiver = Some(rx);
         self.is_dialog_active = true;
+        let initial_dir = self.last_dir.clone();
 
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new()
                 .set_title("Add Media to Playlist — Syncverse")
                 .add_filter(
                     "All Supported Media",
                     &[
                         "mkv", "webm", "mp4", "mov", "avi", "ts", "flv", "ogg", "ogv",
-                        "mp3", "flac", "wav", "aac", "opus",
+                        "mp3", "flac", "wav", "aac", "opus", "mka", "m4a",
                     ],
                 )
-                .add_filter("All Files (*)", &["*"])
-                .pick_files();
+                .add_filter("All Files (*)", &["*"]);
 
-            if let Some(paths) = files {
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+
+            if let Some(paths) = dialog.pick_files() {
                 if !paths.is_empty() {
                     let _ = tx.send(FileDialogResult {
                         purpose: FileDialogPurpose::AddToPlaylist,
@@ -132,15 +161,19 @@ impl FileDialogManager {
         let (tx, rx) = channel();
         self.receiver = Some(rx);
         self.is_dialog_active = true;
+        let initial_dir = self.last_dir.clone();
 
         std::thread::spawn(move || {
-            let file = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new()
                 .set_title("Load Playlist File — Syncverse")
                 .add_filter("Playlist Files (*.m3u, *.m3u8)", &["m3u", "m3u8"])
-                .add_filter("All Files (*)", &["*"])
-                .pick_file();
+                .add_filter("All Files (*)", &["*"]);
 
-            if let Some(path) = file {
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+
+            if let Some(path) = dialog.pick_file() {
                 let _ = tx.send(FileDialogResult {
                     purpose: FileDialogPurpose::LoadM3u,
                     paths: vec![path],
@@ -158,16 +191,20 @@ impl FileDialogManager {
         let (tx, rx) = channel();
         self.receiver = Some(rx);
         self.is_dialog_active = true;
+        let initial_dir = self.last_dir.clone();
 
         std::thread::spawn(move || {
-            let file = rfd::FileDialog::new()
+            let mut dialog = rfd::FileDialog::new()
                 .set_title("Save Playlist As — Syncverse")
                 .set_file_name("playlist.m3u")
                 .add_filter("M3U Playlist (*.m3u)", &["m3u"])
-                .add_filter("All Files (*)", &["*"])
-                .save_file();
+                .add_filter("All Files (*)", &["*"]);
 
-            if let Some(path) = file {
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+
+            if let Some(path) = dialog.save_file() {
                 let _ = tx.send(FileDialogResult {
                     purpose: FileDialogPurpose::SaveM3u,
                     paths: vec![path],
@@ -185,6 +222,9 @@ impl FileDialogManager {
             Ok(res) => {
                 self.receiver = None;
                 self.is_dialog_active = false;
+                if let Some(first) = res.paths.first() {
+                    self.record_path_dir(first);
+                }
                 Some(res)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,

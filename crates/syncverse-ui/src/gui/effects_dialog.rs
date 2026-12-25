@@ -18,6 +18,49 @@ pub enum EffectsTab {
     Video,
 }
 
+/// One-click combined audio/video/speed viewing presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewingPreset {
+    /// Warm movie balance with subtle contrast boost and normal speed.
+    Cinema,
+    /// Crisp bright colors and vocal clarity tailored for animation.
+    Anime,
+    /// Night Mode dialogue boost + dynamic range compression for quiet viewing.
+    LateNight,
+    /// Speech-focused EQ + gentle 1.25x speed for podcasts and talks.
+    Podcast,
+}
+
+impl ViewingPreset {
+    /// Ordered list of all built-in viewing presets.
+    pub const ALL: [Self; 4] = [
+        Self::Cinema,
+        Self::Anime,
+        Self::LateNight,
+        Self::Podcast,
+    ];
+
+    /// Human-readable display label.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Cinema => "🎬 Cinema",
+            Self::Anime => "✨ Anime",
+            Self::LateNight => "🌙 Late Night",
+            Self::Podcast => "🎙 Podcast",
+        }
+    }
+
+    /// Short description shown in tooltips.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::Cinema => "Warm movie EQ, subtle contrast & saturation boost, 1.0x speed",
+            Self::Anime => "Vivid color punch, crisp treble EQ, 1.0x speed",
+            Self::LateNight => "Dialogue boost, 4:1 Night Mode DRC & gentle compression, 1.0x speed",
+            Self::Podcast => "Vocal clarity EQ, mild compression, 1.25x playback speed",
+        }
+    }
+}
+
 /// Action emitted when a user modifies settings in the Effects & Filters dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectsAction {
@@ -40,6 +83,8 @@ pub enum EffectsAction {
     NightModeChanged(bool),
     /// Video picture color adjustments updated.
     VideoAdjustmentsChanged(VideoColorAdjustments),
+    /// Playback speed requested by a viewing preset.
+    SpeedPresetChanged(f64),
 }
 
 /// Modal dialog for Audio Equalizer and Video Picture Adjustments.
@@ -141,6 +186,82 @@ impl EffectsDialog {
         }
     }
 
+    /// Applies one of the 4 combined viewing presets and returns all resulting [`EffectsAction`] items.
+    pub fn apply_viewing_preset(&mut self, preset: ViewingPreset) -> Vec<EffectsAction> {
+        let speed = match preset {
+            ViewingPreset::Cinema => {
+                self.selected_preset = EqualizerPreset::FullBassTreble;
+                self.equalizer_config = AudioEqualizerConfig::from_preset(EqualizerPreset::FullBassTreble);
+                self.equalizer_config.pre_amp_db = 0.0;
+                self.is_custom_preset = false;
+                self.night_mode_enabled = false;
+                self.compressor_enabled = false;
+                self.video_adjustments = VideoColorAdjustments {
+                    enabled: true,
+                    brightness: 0.0,
+                    contrast: 1.08,
+                    saturation: 1.06,
+                    gamma: 1.02,
+                };
+                1.0
+            }
+            ViewingPreset::Anime => {
+                self.selected_preset = EqualizerPreset::FullTreble;
+                self.equalizer_config = AudioEqualizerConfig::from_preset(EqualizerPreset::FullTreble);
+                self.equalizer_config.pre_amp_db = 0.0;
+                self.is_custom_preset = false;
+                self.night_mode_enabled = false;
+                self.compressor_enabled = false;
+                self.video_adjustments = VideoColorAdjustments {
+                    enabled: true,
+                    brightness: 0.02,
+                    contrast: 1.06,
+                    saturation: 1.18,
+                    gamma: 1.0,
+                };
+                1.0
+            }
+            ViewingPreset::LateNight => {
+                self.selected_preset = EqualizerPreset::Flat;
+                self.equalizer_config = AudioEqualizerConfig::flat();
+                self.is_custom_preset = false;
+                self.night_mode_enabled = true;
+                self.compressor_enabled = true;
+                self.compressor_threshold_db = -20.0;
+                self.compressor_ratio = 4.0;
+                self.compressor_makeup_gain_db = 3.0;
+                self.video_adjustments.reset();
+                1.0
+            }
+            ViewingPreset::Podcast => {
+                self.selected_preset = EqualizerPreset::Headphone;
+                self.equalizer_config = AudioEqualizerConfig::from_preset(EqualizerPreset::Headphone);
+                self.equalizer_config.pre_amp_db = 0.0;
+                self.is_custom_preset = false;
+                self.night_mode_enabled = true;
+                self.compressor_enabled = true;
+                self.compressor_threshold_db = -18.0;
+                self.compressor_ratio = 3.0;
+                self.compressor_makeup_gain_db = 2.0;
+                self.video_adjustments.reset();
+                1.25
+            }
+        };
+
+        vec![
+            EffectsAction::AudioEqualizerChanged(self.equalizer_config),
+            EffectsAction::NightModeChanged(self.night_mode_enabled),
+            EffectsAction::AudioCompressorChanged {
+                enabled: self.compressor_enabled,
+                threshold_db: self.compressor_threshold_db,
+                ratio: self.compressor_ratio,
+                makeup_gain_db: self.compressor_makeup_gain_db,
+            },
+            EffectsAction::VideoAdjustmentsChanged(self.video_adjustments),
+            EffectsAction::SpeedPresetChanged(speed),
+        ]
+    }
+
     /// Renders the Effects & Filters window dialog and collects emitted actions.
     pub fn show(&mut self, ctx: &Context) -> Vec<EffectsAction> {
         if !self.is_open {
@@ -183,6 +304,16 @@ impl EffectsDialog {
                     }
                     if ui.selectable_label(self.active_tab == EffectsTab::Video, "🎬 Video Adjustments").clicked() {
                         self.active_tab = EffectsTab::Video;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Viewing Presets:").small().strong().color(Color32::from_rgb(156, 163, 175)));
+                    for preset in ViewingPreset::ALL {
+                        if ui.button(preset.name()).on_hover_text(preset.description()).clicked() {
+                            actions.extend(self.apply_viewing_preset(preset));
+                        }
                     }
                 });
 
