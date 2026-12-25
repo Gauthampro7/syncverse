@@ -19,7 +19,7 @@
 //! on loopback, so behaviour on specific router models is unverified.
 
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -39,6 +39,21 @@ pub const DEFAULT_RENEW_AFTER: Duration = Duration::from_secs(1800);
 
 /// UDP port of a NAT-PMP gateway (RFC 6886).
 pub const NATPMP_PORT: u16 = 5351;
+
+/// UDP port of a PCP server (RFC 6887).
+pub const PCP_PORT: u16 = 5351;
+
+/// PCP protocol version (RFC 6887).
+pub const PCP_VERSION: u8 = 2;
+
+/// PCP `MAP` opcode (RFC 6887 section 11).
+pub const PCP_OPCODE_MAP: u8 = 1;
+
+/// IANA protocol number for UDP used in PCP `MAP` requests.
+pub const PCP_PROTO_UDP: u8 = 17;
+
+/// Fixed length in bytes of a PCP v2 `MAP` request or response without options.
+pub const PCP_PACKET_LEN: usize = 60;
 
 /// Errors of the UPnP IGD client.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -189,6 +204,9 @@ pub enum PortMapError {
     /// NAT-PMP renewal failed (only reported through [`UpnpMappingGuard::last_error`]).
     #[error("NAT-PMP renewal failed: {0}")]
     NatPmpRenewal(NatPmpError),
+    /// PCP renewal failed (only reported through [`UpnpMappingGuard::last_error`]).
+    #[error("PCP renewal failed: {0}")]
+    PcpRenewal(PcpError),
 }
 
 /// Which protocol created a mapping.
@@ -196,6 +214,8 @@ pub enum PortMapError {
 pub enum PortMapProtocol {
     /// UPnP Internet Gateway Device.
     Upnp,
+    /// Port Control Protocol (RFC 6887, IPv4/IPv6).
+    Pcp,
     /// NAT-PMP (RFC 6886).
     NatPmp,
 }
@@ -205,6 +225,7 @@ impl PortMapProtocol {
     pub fn name(self) -> &'static str {
         match self {
             PortMapProtocol::Upnp => "UPnP",
+            PortMapProtocol::Pcp => "PCP",
             PortMapProtocol::NatPmp => "NAT-PMP",
         }
     }
@@ -286,6 +307,12 @@ enum Backend {
         service: IgdService,
         local_ip: String,
     },
+    Pcp {
+        gateway: SocketAddr,
+        client_ip: IpAddr,
+        nonce: [u8; 12],
+        initial_timeout: Duration,
+    },
     NatPmp {
         client: NatPmpClient,
     },
@@ -325,6 +352,7 @@ impl UpnpMappingGuard {
     pub fn protocol(&self) -> PortMapProtocol {
         match self.backend {
             Backend::Igd { .. } => PortMapProtocol::Upnp,
+            Backend::Pcp { .. } => PortMapProtocol::Pcp,
             Backend::NatPmp { .. } => PortMapProtocol::NatPmp,
         }
     }
@@ -397,7 +425,7 @@ impl UpnpMappingGuard {
         }
     }
 
-    /// Typed variant: UPnP first, NAT-PMP second.
+    /// Typed variant: UPnP first, PCP (RFC 6887) second, NAT-PMP (RFC 6886) third.
     pub fn try_map_port(port: u16, cfg: &PortMapConfig) -> Result<Self, PortMapError> {
         let upnp_err = match Self::map_upnp(port, cfg) {
             Ok(g) => return Ok(g),
@@ -405,6 +433,9 @@ impl UpnpMappingGuard {
         };
         if !cfg.try_natpmp {
             return Err(PortMapError::Upnp(upnp_err));
+        }
+        if let Ok(g) = Self::map_pcp(port, cfg) {
+            return Ok(g);
         }
         match Self::map_natpmp(port, cfg) {
             Ok(g) => Ok(g),
@@ -476,6 +507,67 @@ impl UpnpMappingGuard {
         })
     }
 
+    fn map_pcp(port: u16, cfg: &PortMapConfig) -> Result<Self, PcpError> {
+        let gateway = match cfg.natpmp_gateway {
+            Some(g) => g,
+            None => SocketAddr::from((
+                IpAddr::V4(default_gateway().map_err(|e| match e {
+                    NatPmpError::Unsupported => PcpError::Unsupported,
+                    NatPmpError::NoGateway => PcpError::NoGateway,
+                    NatPmpError::Io(k) => PcpError::Io(k),
+                    _ => PcpError::NoGateway,
+                })?),
+                PCP_PORT,
+            )),
+        };
+        let client_ip = match &cfg.local_ip {
+            Some(ip_str) => ip_str
+                .parse::<IpAddr>()
+                .map_err(|_| PcpError::BadResponse("invalid configured local IP"))?,
+            None => get_local_ip_addr(gateway).ok_or(PcpError::NoGateway)?,
+        };
+        let nonce = random_pcp_nonce()?;
+        let initial_timeout = cfg.natpmp_initial_timeout.min(Duration::from_millis(120));
+        let attempts = cfg.natpmp_attempts.clamp(1, 2);
+        let granted = pcp_map_port_with_addr(
+            gateway,
+            port,
+            port,
+            cfg.lease_secs,
+            client_ip,
+            nonce,
+            initial_timeout,
+            attempts,
+        )?;
+        let external_ip = if granted.external_ip.is_unspecified() {
+            None
+        } else {
+            Some(granted.external_ip.to_string())
+        };
+        let shared = Self::new_shared(granted.external_port, granted.lifetime_secs);
+        let backend = Backend::Pcp {
+            gateway,
+            client_ip,
+            nonce: granted.nonce,
+            initial_timeout,
+        };
+        let renew_thread = spawn_renewer(
+            backend.clone(),
+            port,
+            Arc::clone(&shared),
+            cfg,
+            granted.lifetime_secs,
+        );
+        Ok(Self {
+            backend,
+            internal_port: port,
+            external_ip,
+            verified: true,
+            shared,
+            renew_thread,
+        })
+    }
+
     fn map_natpmp(port: u16, cfg: &PortMapConfig) -> Result<Self, NatPmpError> {
         let gateway = match cfg.natpmp_gateway {
             Some(g) => g,
@@ -531,6 +623,23 @@ impl Drop for UpnpMappingGuard {
         match &self.backend {
             Backend::Igd { service, .. } => {
                 let _ = delete_port_mapping(service, ext, Duration::from_millis(1500));
+            }
+            Backend::Pcp {
+                gateway,
+                client_ip,
+                nonce,
+                initial_timeout,
+            } => {
+                let _ = pcp_map_port_with_addr(
+                    *gateway,
+                    self.internal_port,
+                    0,
+                    0,
+                    *client_ip,
+                    *nonce,
+                    *initial_timeout,
+                    2,
+                );
             }
             Backend::NatPmp { client } => {
                 let _ = client.unmap_udp(self.internal_port);
@@ -589,6 +698,27 @@ fn spawn_renewer(
                     .and_then(|()| verify_mapping(service, ext, local_ip, http_timeout))
                     .map(|_| ())
                     .map_err(PortMapError::UpnpRenewal),
+                    Backend::Pcp {
+                        gateway,
+                        client_ip,
+                        nonce,
+                        initial_timeout,
+                    } => pcp_map_port_with_addr(
+                        *gateway,
+                        internal_port,
+                        ext,
+                        requested_lease,
+                        *client_ip,
+                        *nonce,
+                        *initial_timeout,
+                        2,
+                    )
+                    .map(|g| {
+                        shared
+                            .external_port
+                            .store(g.external_port, Ordering::Relaxed);
+                    })
+                    .map_err(PortMapError::PcpRenewal),
                     Backend::NatPmp { client } => client
                         .map_udp(internal_port, ext, requested_lease)
                         .map(|g| {
@@ -1084,6 +1214,300 @@ fn get_local_ip(target_host: &str) -> Option<String> {
         SocketAddr::V4(v4) => Some(v4.ip().to_string()),
         SocketAddr::V6(_) => None,
     }
+}
+
+/// Discovers the local machine's IP address (IPv4 or IPv6) facing `gateway`.
+fn get_local_ip_addr(gateway: SocketAddr) -> Option<IpAddr> {
+    let bind_addr = if gateway.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr).ok()?;
+    socket.connect(gateway).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+// ---------------------------------------------------------------------------------------------
+// PCP (RFC 6887) IPv4 + IPv6 Port/Pinhole Client
+// ---------------------------------------------------------------------------------------------
+
+/// Errors returned by the RFC 6887 PCP version 2 client.
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum PcpError {
+    /// PCP gateway discovery is not supported on this operating system.
+    #[error("PCP gateway discovery is not supported on this operating system")]
+    Unsupported,
+    /// No default gateway could be determined.
+    #[error("no default gateway found for PCP")]
+    NoGateway,
+    /// PCP server did not respond in time.
+    #[error("PCP server did not answer")]
+    Timeout,
+    /// PCP server returned a malformed or unexpected packet.
+    #[error("PCP server sent an invalid response: {0}")]
+    BadResponse(&'static str),
+    /// Response mapping nonce did not match the request nonce.
+    #[error("PCP response nonce did not match request nonce")]
+    NonceMismatch,
+    /// PCP server rejected the request with a non-zero RFC 6887 result code.
+    #[error("PCP server refused the request with result code {0}")]
+    ResultCode(u8),
+    /// Assigned external IP address is non-routable (RFC 6598 CGNAT, RFC 1918, ULA, or link-local).
+    #[error("CGNAT or double-NAT detected: PCP server reported non-routable external IP {ip} ({range}); incoming WAN connections cannot reach this port")]
+    NonRoutableExternalIp {
+        /// Non-routable external IP address reported by the PCP server.
+        ip: String,
+        /// Human-readable classification of the non-routable range.
+        range: &'static str,
+    },
+    /// Network I/O error.
+    #[error("PCP network error ({0:?})")]
+    Io(io::ErrorKind),
+}
+
+/// A UDP port mapping or IPv6 pinhole granted by a PCP v2 server (RFC 6887).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcpMapping {
+    /// Assigned external IP address (IPv4 or native IPv6).
+    pub external_ip: IpAddr,
+    /// Assigned external UDP port.
+    pub external_port: u16,
+    /// Internal UDP port that was mapped.
+    pub internal_port: u16,
+    /// Granted lifetime in seconds (`0` for deleted mapping).
+    pub lifetime_secs: u32,
+    /// Server epoch time in seconds.
+    pub epoch_secs: u32,
+    /// 12-byte mapping nonce echoed by the server (reuse for renewal and deletion).
+    pub nonce: [u8; 12],
+}
+
+/// Encodes an [`IpAddr`] into a 16-byte RFC 6887 address field (`::ffff:a.b.c.d` for IPv4).
+#[inline]
+fn ip_to_pcp_bytes(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+/// Decodes a 16-byte RFC 6887 address field back to [`IpAddr`] (unmapping `::ffff:a.b.c.d` to IPv4).
+#[inline]
+fn pcp_bytes_to_ip(bytes: [u8; 16]) -> IpAddr {
+    let v6 = Ipv6Addr::from(bytes);
+    match v6.to_ipv4_mapped() {
+        Some(v4) => IpAddr::V4(v4),
+        None => IpAddr::V6(v6),
+    }
+}
+
+/// Validates that an external IPv4 or IPv6 address is publicly routable.
+pub fn validate_public_external_ip(ip: IpAddr) -> Result<IpAddr, UpnpError> {
+    match ip {
+        IpAddr::V4(v4) => validate_public_external_ipv4(v4).map(IpAddr::V4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return validate_public_external_ipv4(v4).map(IpAddr::V4);
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xFE00) == 0xFC00;
+            let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
+            if is_ula {
+                return Err(UpnpError::NonRoutableExternalIp {
+                    ip: v6.to_string(),
+                    range: "RFC 4193 IPv6 ULA fc00::/7",
+                });
+            }
+            if is_link_local {
+                return Err(UpnpError::NonRoutableExternalIp {
+                    ip: v6.to_string(),
+                    range: "IPv6 link-local fe80::/10",
+                });
+            }
+            if v6.is_unspecified() || v6.is_loopback() {
+                return Err(UpnpError::NonRoutableExternalIp {
+                    ip: v6.to_string(),
+                    range: "non-routable IPv6 address",
+                });
+            }
+            Ok(IpAddr::V6(v6))
+        }
+    }
+}
+
+fn random_pcp_nonce() -> Result<[u8; 12], PcpError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0u8; 12];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| PcpError::BadResponse("failed to generate PCP nonce"))?;
+    Ok(nonce)
+}
+
+/// Encodes a 60-byte RFC 6887 PCP version 2 UDP `MAP` request packet.
+pub fn encode_pcp_map_request(
+    client_ip: IpAddr,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+    nonce: [u8; 12],
+) -> [u8; PCP_PACKET_LEN] {
+    let mut buf = [0u8; PCP_PACKET_LEN];
+    buf[0] = PCP_VERSION;
+    buf[1] = PCP_OPCODE_MAP; // R = 0 (request), opcode = 1 (MAP)
+    // bytes 2..4 reserved = 0
+    buf[4..8].copy_from_slice(&lifetime_secs.to_be_bytes());
+    buf[8..24].copy_from_slice(&ip_to_pcp_bytes(client_ip));
+    buf[24..36].copy_from_slice(&nonce);
+    buf[36] = PCP_PROTO_UDP;
+    // bytes 37..40 reserved = 0
+    buf[40..42].copy_from_slice(&internal_port.to_be_bytes());
+    buf[42..44].copy_from_slice(&external_port.to_be_bytes());
+    let suggested_ip = match client_ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    buf[44..60].copy_from_slice(&ip_to_pcp_bytes(suggested_ip));
+    buf
+}
+
+/// Decodes and validates an RFC 6887 PCP version 2 UDP `MAP` response packet.
+///
+/// Validates packet length, version (`2`), response bit + `MAP` opcode (`0x81`), result code,
+/// 12-byte mapping nonce, protocol (`17` = UDP), internal port, and (when `validate_external_ip`
+/// is `true` and `lifetime_secs > 0`) that the assigned external IP is not RFC 6598 CGNAT,
+/// RFC 1918 private, ULA, link-local, loopback, or unspecified.
+pub fn decode_pcp_map_response(
+    buf: &[u8],
+    expected_nonce: &[u8; 12],
+    expected_internal_port: u16,
+    validate_external_ip: bool,
+) -> Result<PcpMapping, PcpError> {
+    if buf.len() < 4 {
+        return Err(PcpError::BadResponse("response shorter than 4 bytes"));
+    }
+    if buf[0] != PCP_VERSION {
+        return Err(PcpError::BadResponse("unexpected PCP version"));
+    }
+    if buf[1] != (0x80 | PCP_OPCODE_MAP) {
+        return Err(PcpError::BadResponse("unexpected PCP response opcode"));
+    }
+    let result_code = buf[3];
+    if result_code != 0 {
+        return Err(PcpError::ResultCode(result_code));
+    }
+    if buf.len() < PCP_PACKET_LEN {
+        return Err(PcpError::BadResponse("MAP response shorter than 60 bytes"));
+    }
+    let lifetime_secs = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let epoch_secs = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&buf[24..36]);
+    if &nonce != expected_nonce {
+        return Err(PcpError::NonceMismatch);
+    }
+    if buf[36] != PCP_PROTO_UDP {
+        return Err(PcpError::BadResponse("unexpected protocol in MAP response"));
+    }
+    let internal_port = u16::from_be_bytes([buf[40], buf[41]]);
+    if internal_port != expected_internal_port {
+        return Err(PcpError::BadResponse("internal port mismatch"));
+    }
+    let external_port = u16::from_be_bytes([buf[42], buf[43]]);
+    let mut ext_ip_bytes = [0u8; 16];
+    ext_ip_bytes.copy_from_slice(&buf[44..60]);
+    let external_ip = pcp_bytes_to_ip(ext_ip_bytes);
+    if validate_external_ip && lifetime_secs > 0 {
+        if let Err(UpnpError::NonRoutableExternalIp { ip, range }) =
+            validate_public_external_ip(external_ip)
+        {
+            return Err(PcpError::NonRoutableExternalIp { ip, range });
+        }
+    }
+    Ok(PcpMapping {
+        external_ip,
+        external_port,
+        internal_port,
+        lifetime_secs,
+        epoch_secs,
+        nonce,
+    })
+}
+
+/// Sends an RFC 6887 PCP version 2 UDP `MAP` request to `gateway` on port `5351`.
+///
+/// Supports both IPv4 (encoded as IPv4-mapped `::ffff:a.b.c.d`) and native IPv6 pinholes.
+/// Validates the response nonce, result code, and checks that the assigned external IP is
+/// publicly routable (rejecting RFC 6598 CGNAT and RFC 1918 private addresses).
+pub fn pcp_map_port(
+    gateway: IpAddr,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+    client_ip: IpAddr,
+) -> Result<PcpMapping, PcpError> {
+    let nonce = random_pcp_nonce()?;
+    pcp_map_port_with_addr(
+        SocketAddr::new(gateway, PCP_PORT),
+        internal_port,
+        external_port,
+        lifetime_secs,
+        client_ip,
+        nonce,
+        Duration::from_millis(250),
+        4,
+    )
+}
+
+/// Variant of [`pcp_map_port`] accepting an explicit gateway `SocketAddr`, mapping `nonce`,
+/// initial retransmission timeout, and attempt count.
+#[allow(clippy::too_many_arguments)]
+pub fn pcp_map_port_with_addr(
+    gateway: SocketAddr,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+    client_ip: IpAddr,
+    nonce: [u8; 12],
+    initial_timeout: Duration,
+    attempts: u32,
+) -> Result<PcpMapping, PcpError> {
+    let req = encode_pcp_map_request(client_ip, internal_port, external_port, lifetime_secs, nonce);
+    let bind_addr = if gateway.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let socket = UdpSocket::bind(bind_addr).map_err(|e| PcpError::Io(e.kind()))?;
+    socket
+        .connect(gateway)
+        .map_err(|e| PcpError::Io(e.kind()))?;
+
+    let mut timeout = initial_timeout;
+    let mut buf = [0u8; 128];
+    let max_attempts = attempts.max(1);
+    for _ in 0..max_attempts {
+        socket.send(&req).map_err(|e| PcpError::Io(e.kind()))?;
+        socket
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| PcpError::Io(e.kind()))?;
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                return decode_pcp_map_response(&buf[..n], &nonce, internal_port, lifetime_secs > 0);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(e) => return Err(PcpError::Io(e.kind())),
+        }
+        timeout *= 2;
+    }
+    Err(PcpError::Timeout)
 }
 
 /// Helper to extract header value from HTTP/SSDP headers case-insensitively.

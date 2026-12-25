@@ -59,6 +59,8 @@ pub enum PacketType {
     HostHandoff = 0x0C,
     /// 0x0D: Bidirectional Peer Playback Control / Sync Snapshot Request (17 bytes big-endian)
     PeerControl = 0x0D,
+    /// 0x0F: Synchronized Shared Playlist Queue (`version`, `active_index`, bounded item list)
+    PlaylistState = 0x0F,
     /// 0x10: Join handshake request (`version`, `nonce`, `requested_client_id`, `username`)
     Hello = 0x10,
     /// 0x11: Join handshake reply (`version`, `nonce`, `status`, `client_id`, `host_epoch`)
@@ -92,6 +94,7 @@ impl TryFrom<u8> for PacketType {
             0x0B => Ok(Self::PollState),
             0x0C => Ok(Self::HostHandoff),
             0x0D => Ok(Self::PeerControl),
+            0x0F => Ok(Self::PlaylistState),
             0x10 => Ok(Self::Hello),
             0x11 => Ok(Self::HelloAck),
             0x12 => Ok(Self::Bye),
@@ -578,6 +581,47 @@ pub struct HostHandoffPayload {
     pub host_epoch: u32,
 }
 
+/// Maximum number of entries permitted in a [`PlaylistStatePayload`].
+pub const MAX_PLAYLIST_ITEMS: usize = 256;
+
+/// Maximum UTF-8 byte length permitted for a [`SharedPlaylistItem::title`] on the wire.
+pub const MAX_PLAYLIST_TITLE_BYTES: usize = 256;
+
+/// Truncates `s` on a valid UTF-8 character boundary to at most `max_bytes` bytes.
+#[inline]
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut len = s.len().min(max_bytes);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    &s[..len]
+}
+
+/// Single media entry inside a synchronized shared playlist queue (`0x0F`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPlaylistItem {
+    /// Display title of the queued media item (UTF-8, truncated safely to `<= 256` bytes on wire).
+    pub title: String,
+    /// Media container duration in milliseconds.
+    pub duration_ms: u64,
+    /// SHA-256 fingerprint hash of the media item (`[0; 32]` if unknown).
+    pub media_hash: [u8; 32],
+}
+
+/// Payload for `0x0F` Synchronized Shared Playlist Queue.
+///
+/// Wire layout (little-endian):
+/// `[version:8][active_index:4][item_count:2]([title_len:2][title][duration_ms:8][media_hash:32])*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistStatePayload {
+    /// Monotonic playlist revision number for out-of-order rejection.
+    pub version: u64,
+    /// Index of the currently active item in `items` (`u32::MAX` if no item is active).
+    pub active_index: u32,
+    /// Ordered list of queued media items (capped at [`MAX_PLAYLIST_ITEMS`]).
+    pub items: Vec<SharedPlaylistItem>,
+}
+
 /// Typed representation of wire packet payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PacketPayload {
@@ -605,6 +649,8 @@ pub enum PacketPayload {
     HostHandoff(HostHandoffPayload),
     /// Bidirectional Peer Control
     PeerControl(PeerControlPayload),
+    /// Synchronized Shared Playlist Queue
+    PlaylistState(PlaylistStatePayload),
     /// Join handshake request
     Hello(HelloPayload),
     /// Join handshake reply
@@ -792,6 +838,22 @@ impl PacketPayload {
                 buf.extend_from_slice(&p.rate_q16.to_be_bytes());
                 buf
             }
+            Self::PlaylistState(p) => {
+                let item_count = p.items.len().min(MAX_PLAYLIST_ITEMS);
+                let mut buf = Vec::with_capacity(14 + item_count * 48);
+                buf.extend_from_slice(&p.version.to_le_bytes());
+                buf.extend_from_slice(&p.active_index.to_le_bytes());
+                buf.extend_from_slice(&(item_count as u16).to_le_bytes());
+                for item in p.items.iter().take(item_count) {
+                    let title = truncate_utf8_bytes(&item.title, MAX_PLAYLIST_TITLE_BYTES);
+                    let title_bytes = title.as_bytes();
+                    buf.extend_from_slice(&(title_bytes.len() as u16).to_le_bytes());
+                    buf.extend_from_slice(title_bytes);
+                    buf.extend_from_slice(&item.duration_ms.to_le_bytes());
+                    buf.extend_from_slice(&item.media_hash);
+                }
+                buf
+            }
             Self::Hello(p) => {
                 let mut name_len = p.username.len().min(256);
                 while name_len > 0 && !p.username.is_char_boundary(name_len) {
@@ -845,6 +907,7 @@ impl PacketPayload {
             Self::PollState(_) => PacketType::PollState,
             Self::HostHandoff(_) => PacketType::HostHandoff,
             Self::PeerControl(_) => PacketType::PeerControl,
+            Self::PlaylistState(_) => PacketType::PlaylistState,
             Self::Hello(_) => PacketType::Hello,
             Self::HelloAck(_) => PacketType::HelloAck,
             Self::Bye(_) => PacketType::Bye,
@@ -954,6 +1017,11 @@ impl WirePacket {
     /// Constructs a voluntary Host Handoff packet (`0x0C`).
     pub fn host_handoff(payload: HostHandoffPayload) -> Self {
         Self::plain(PacketPayload::HostHandoff(payload))
+    }
+
+    /// Constructs a Synchronized Shared Playlist State packet (`0x0F`).
+    pub fn playlist_state(payload: PlaylistStatePayload) -> Self {
+        Self::plain(PacketPayload::PlaylistState(payload))
     }
 
     /// Constructs a Barrier Prepare / Schedule packet (`0x04`).
@@ -1810,6 +1878,85 @@ impl PacketPayload {
                     action,
                     media_pts_ms,
                     rate_q16,
+                })
+            }
+            PacketType::PlaylistState => {
+                if payload_slice.len() < 14 {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PlaylistState expected at least 14 bytes, got {}",
+                        payload_slice.len()
+                    )));
+                }
+                let version = u64::from_le_bytes(payload_slice[0..8].try_into().unwrap());
+                let active_index = u32::from_le_bytes(payload_slice[8..12].try_into().unwrap());
+                let item_count = u16::from_le_bytes(payload_slice[12..14].try_into().unwrap()) as usize;
+                if item_count > MAX_PLAYLIST_ITEMS {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PlaylistState item_count {} exceeds max {}",
+                        item_count, MAX_PLAYLIST_ITEMS
+                    )));
+                }
+                let mut offset = 14usize;
+                let mut items = Vec::with_capacity(item_count);
+                for _ in 0..item_count {
+                    if offset + 2 > payload_slice.len() {
+                        return Err(SyncError::MalformedPayload(
+                            "PlaylistState truncated before item title length".into(),
+                        ));
+                    }
+                    let title_len =
+                        u16::from_le_bytes(payload_slice[offset..offset + 2].try_into().unwrap())
+                            as usize;
+                    offset += 2;
+                    if title_len > MAX_PLAYLIST_TITLE_BYTES {
+                        return Err(SyncError::MalformedPayload(format!(
+                            "PlaylistState title length {} exceeds max {}",
+                            title_len, MAX_PLAYLIST_TITLE_BYTES
+                        )));
+                    }
+                    let item_end = offset
+                        .checked_add(title_len)
+                        .and_then(|n| n.checked_add(8 + 32))
+                        .ok_or_else(|| {
+                            SyncError::MalformedPayload("PlaylistState offset overflow".into())
+                        })?;
+                    if item_end > payload_slice.len() {
+                        return Err(SyncError::MalformedPayload(format!(
+                            "PlaylistState item length exceeds buffer boundary (need {}, have {})",
+                            item_end,
+                            payload_slice.len()
+                        )));
+                    }
+                    let title = std::str::from_utf8(&payload_slice[offset..offset + title_len])
+                        .map_err(|e| SyncError::InvalidUtf8 {
+                            field: "PlaylistState.item.title",
+                            valid_up_to: e.valid_up_to(),
+                        })?
+                        .to_string();
+                    offset += title_len;
+                    let duration_ms =
+                        u64::from_le_bytes(payload_slice[offset..offset + 8].try_into().unwrap());
+                    offset += 8;
+                    let mut media_hash = [0u8; 32];
+                    media_hash.copy_from_slice(&payload_slice[offset..offset + 32]);
+                    offset += 32;
+                    items.push(SharedPlaylistItem {
+                        title,
+                        duration_ms,
+                        media_hash,
+                    });
+                }
+                if offset != payload_slice.len() {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "PlaylistState trailing bytes: parsed {} of {}",
+                        offset,
+                        payload_slice.len()
+                    )));
+                }
+                PacketPayload::PlaylistState(PlaylistStatePayload {
+                    version,
+                    active_index,
+                    items,
                 })
             }
             PacketType::Hello => {
