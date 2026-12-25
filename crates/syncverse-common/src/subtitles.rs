@@ -1,8 +1,28 @@
 //! Subtitle data models, cue definitions, and track representations for synchronized media playback.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::time::MediaTime;
+
+/// Minimum allowed relative font size scale factor for inline `\fs` overrides.
+pub const MIN_FONT_SIZE_SCALE: f32 = 0.25;
+
+/// Maximum allowed relative font size scale factor for inline `\fs` overrides.
+pub const MAX_FONT_SIZE_SCALE: f32 = 4.0;
+
+/// Returns canonical IEEE-754 bit patterns for `f32` so structs containing normalized
+/// floating-point coordinates satisfy `Eq` and `Hash` invariants (`-0.0 == +0.0`, NaN canonical).
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
 
 /// Origin source of a subtitle track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -57,8 +77,186 @@ pub struct SubtitleTextSpan {
     pub color_rgba: Option<[u8; 4]>,
 }
 
+/// Linear screen-space motion animation (`\move(x1,y1,x2,y2[,t1,t2])`) in normalized
+/// `[0.0, 1.0]` PlayRes coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleMove {
+    /// Starting normalized horizontal coordinate (`0.0` = left, `1.0` = right).
+    pub x1: f32,
+    /// Starting normalized vertical coordinate (`0.0` = top, `1.0` = bottom).
+    pub y1: f32,
+    /// Ending normalized horizontal coordinate (`0.0` = left, `1.0` = right).
+    pub x2: f32,
+    /// Ending normalized vertical coordinate (`0.0` = top, `1.0` = bottom).
+    pub y2: f32,
+    /// Optional animation start offset relative to cue start, in milliseconds (defaults to `0`).
+    pub t1_ms: Option<u32>,
+    /// Optional animation end offset relative to cue start, in milliseconds (defaults to cue duration).
+    pub t2_ms: Option<u32>,
+}
+
+impl SubtitleMove {
+    /// Evaluates the interpolated `(x, y)` coordinate at `elapsed_ms` within a cue of total
+    /// `duration_ms`.
+    ///
+    /// Clamps smoothly before `t1` and after `t2`, defaulting `t1 = 0` and `t2 = duration_ms`
+    /// when omitted. Zero-length or inverted time windows (`t2 <= t1`) and non-finite inputs
+    /// are handled safely without `NaN` or division by zero.
+    pub fn position_at(&self, elapsed_ms: u64, duration_ms: u64) -> (f32, f32) {
+        let x1 = if self.x1.is_finite() { self.x1 } else { 0.0 };
+        let y1 = if self.y1.is_finite() { self.y1 } else { 0.0 };
+        let x2 = if self.x2.is_finite() { self.x2 } else { 0.0 };
+        let y2 = if self.y2.is_finite() { self.y2 } else { 0.0 };
+
+        let t1 = u64::from(self.t1_ms.unwrap_or(0));
+        let t2 = self.t2_ms.map(u64::from).unwrap_or(duration_ms);
+
+        if elapsed_ms <= t1 {
+            return (x1, y1);
+        }
+        if t2 <= t1 || elapsed_ms >= t2 {
+            return (x2, y2);
+        }
+
+        let frac = ((elapsed_ms - t1) as f64 / (t2 - t1) as f64).clamp(0.0, 1.0) as f32;
+        (x1 + (x2 - x1) * frac, y1 + (y2 - y1) * frac)
+    }
+}
+
+impl PartialEq for SubtitleMove {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_f32_bits(self.x1) == canonical_f32_bits(other.x1)
+            && canonical_f32_bits(self.y1) == canonical_f32_bits(other.y1)
+            && canonical_f32_bits(self.x2) == canonical_f32_bits(other.x2)
+            && canonical_f32_bits(self.y2) == canonical_f32_bits(other.y2)
+            && self.t1_ms == other.t1_ms
+            && self.t2_ms == other.t2_ms
+    }
+}
+
+impl Eq for SubtitleMove {}
+
+impl Hash for SubtitleMove {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        canonical_f32_bits(self.x1).hash(state);
+        canonical_f32_bits(self.y1).hash(state);
+        canonical_f32_bits(self.x2).hash(state);
+        canonical_f32_bits(self.y2).hash(state);
+        self.t1_ms.hash(state);
+        self.t2_ms.hash(state);
+    }
+}
+
+/// A contiguous run of subtitle text sharing uniform inline formatting, typography,
+/// transparency, and karaoke timing attributes.
+#[derive(Debug, Clone, Default)]
+pub struct SubtitleStyleSpan {
+    /// Display text payload for this styled run.
+    pub text: String,
+    /// Whether bold emphasis is active (`{\b1}` or `<b>`).
+    pub bold: bool,
+    /// Whether italic emphasis is active (`{\i1}` or `<i>`).
+    pub italic: bool,
+    /// Whether underline decoration is active (`{\u1}` or `<u>`).
+    pub underline: bool,
+    /// Optional foreground RGBA color (`[r, g, b, a]`), where `a = 255` is fully opaque.
+    pub color_rgba: Option<[u8; 4]>,
+    /// Optional relative font size multiplier vs the style base font size (clamped to `[0.25, 4.0]`).
+    pub font_size_scale: Option<f32>,
+    /// Optional per-span primary opacity (`0` = fully transparent, `255` = fully opaque).
+    pub alpha: Option<u8>,
+    /// Optional cumulative karaoke syllable start offset from cue start, in milliseconds.
+    pub karaoke_start_ms: Option<u32>,
+    /// Optional karaoke syllable sweep duration, in milliseconds.
+    pub karaoke_duration_ms: Option<u32>,
+    /// Whether karaoke progression uses smooth fill (`true` for `\kf`/`\K`) or step highlight
+    /// (`false` for `\k`/`\ko`).
+    pub karaoke_fill: bool,
+}
+
+impl SubtitleStyleSpan {
+    /// Evaluates karaoke highlight progress in `0.0..=1.0` at `elapsed_ms` after the cue's
+    /// start timestamp.
+    ///
+    /// Returns `None` if this span does not carry karaoke timing (`karaoke_start_ms` or
+    /// `karaoke_duration_ms` is `None`). For step karaoke (`\k` / `\ko`, `karaoke_fill == false`),
+    /// returns `Some(0.0)` before `karaoke_start_ms` and `Some(1.0)` at or after `karaoke_start_ms`.
+    /// For smooth fill karaoke (`\kf` / `\K`, `karaoke_fill == true`), linearly interpolates from
+    /// `0.0` to `1.0` over `[start, start + duration]` with zero-duration protection.
+    pub fn karaoke_progress_at(&self, elapsed_ms: u64) -> Option<f32> {
+        let start_ms = u64::from(self.karaoke_start_ms?);
+        let duration_ms = u64::from(self.karaoke_duration_ms?);
+
+        if elapsed_ms < start_ms {
+            return Some(0.0);
+        }
+        if !self.karaoke_fill || duration_ms == 0 {
+            return Some(1.0);
+        }
+        let end_ms = start_ms.saturating_add(duration_ms);
+        if elapsed_ms >= end_ms {
+            return Some(1.0);
+        }
+        Some(((elapsed_ms - start_ms) as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    /// Converts this extended style span into a backwards-compatible [`SubtitleTextSpan`].
+    pub fn to_text_span(&self) -> SubtitleTextSpan {
+        let color_rgba = match (self.color_rgba, self.alpha) {
+            (Some([r, g, b, _]), Some(a)) => Some([r, g, b, a]),
+            (color, _) => color,
+        };
+        SubtitleTextSpan {
+            text: self.text.clone(),
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            color_rgba,
+        }
+    }
+}
+
+impl From<&SubtitleStyleSpan> for SubtitleTextSpan {
+    fn from(span: &SubtitleStyleSpan) -> Self {
+        span.to_text_span()
+    }
+}
+
+impl PartialEq for SubtitleStyleSpan {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.color_rgba == other.color_rgba
+            && self.font_size_scale.map(canonical_f32_bits)
+                == other.font_size_scale.map(canonical_f32_bits)
+            && self.alpha == other.alpha
+            && self.karaoke_start_ms == other.karaoke_start_ms
+            && self.karaoke_duration_ms == other.karaoke_duration_ms
+            && self.karaoke_fill == other.karaoke_fill
+    }
+}
+
+impl Eq for SubtitleStyleSpan {}
+
+impl Hash for SubtitleStyleSpan {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        self.bold.hash(state);
+        self.italic.hash(state);
+        self.underline.hash(state);
+        self.color_rgba.hash(state);
+        self.font_size_scale.map(canonical_f32_bits).hash(state);
+        self.alpha.hash(state);
+        self.karaoke_start_ms.hash(state);
+        self.karaoke_duration_ms.hash(state);
+        self.karaoke_fill.hash(state);
+    }
+}
+
 /// A timed subtitle cue with presentation start/end bounds and text or bitmap content.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SubtitleCue {
     /// Media presentation timestamp at which this cue becomes active.
     pub start: MediaTime,
@@ -72,6 +270,57 @@ pub struct SubtitleCue {
     pub style_spans: Vec<SubtitleTextSpan>,
     /// Optional ASS numpad screen alignment (`1..=9` for `\an1`..`\an9`).
     pub alignment: Option<u8>,
+    /// Optional explicit normalized `[0.0, 1.0]` screen position (`\pos(x, y)`).
+    pub position: Option<(f32, f32)>,
+    /// Optional linear motion animation (`\move(x1,y1,x2,y2[,t1,t2])`) in normalized
+    /// `[0.0, 1.0]` PlayRes coordinates.
+    pub move_anim: Option<SubtitleMove>,
+    /// Optional rectangular clipping region `[x1, y1, x2, y2]` (`\clip(x1,y1,x2,y2)`)
+    /// in normalized `[0.0, 1.0]` PlayRes coordinates.
+    pub clip_rect: Option<[f32; 4]>,
+    /// Extended inline style spans carrying v1.3.0 ASS typesetting attributes (`font_size_scale`,
+    /// `alpha`, and karaoke sweep timings).
+    pub rich_spans: Vec<SubtitleStyleSpan>,
+}
+
+impl PartialEq for SubtitleCue {
+    fn eq(&self, other: &Self) -> bool {
+        self.start == other.start
+            && self.end == other.end
+            && self.text == other.text
+            && self.bitmap == other.bitmap
+            && self.style_spans == other.style_spans
+            && self.alignment == other.alignment
+            && self.position.map(|(x, y)| (canonical_f32_bits(x), canonical_f32_bits(y)))
+                == other
+                    .position
+                    .map(|(x, y)| (canonical_f32_bits(x), canonical_f32_bits(y)))
+            && self.move_anim == other.move_anim
+            && self.clip_rect.map(|r| r.map(canonical_f32_bits))
+                == other.clip_rect.map(|r| r.map(canonical_f32_bits))
+            && self.rich_spans == other.rich_spans
+    }
+}
+
+impl Eq for SubtitleCue {}
+
+impl Hash for SubtitleCue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.start.hash(state);
+        self.end.hash(state);
+        self.text.hash(state);
+        self.bitmap.hash(state);
+        self.style_spans.hash(state);
+        self.alignment.hash(state);
+        self.position
+            .map(|(x, y)| (canonical_f32_bits(x), canonical_f32_bits(y)))
+            .hash(state);
+        self.move_anim.hash(state);
+        self.clip_rect
+            .map(|r| r.map(canonical_f32_bits))
+            .hash(state);
+        self.rich_spans.hash(state);
+    }
 }
 
 impl SubtitleCue {
@@ -84,6 +333,10 @@ impl SubtitleCue {
             bitmap: None,
             style_spans: Vec::new(),
             alignment: None,
+            position: None,
+            move_anim: None,
+            clip_rect: None,
+            rich_spans: Vec::new(),
         }
     }
 
@@ -102,6 +355,10 @@ impl SubtitleCue {
             bitmap: None,
             style_spans,
             alignment,
+            position: None,
+            move_anim: None,
+            clip_rect: None,
+            rich_spans: Vec::new(),
         }
     }
 
@@ -114,6 +371,10 @@ impl SubtitleCue {
             bitmap: Some(bitmap),
             style_spans: Vec::new(),
             alignment: None,
+            position: None,
+            move_anim: None,
+            clip_rect: None,
+            rich_spans: Vec::new(),
         }
     }
 
@@ -127,6 +388,44 @@ impl SubtitleCue {
     pub fn with_alignment(mut self, alignment: Option<u8>) -> Self {
         self.alignment = alignment;
         self
+    }
+
+    /// Builder method attaching an optional normalized `[0.0, 1.0]` screen position (`\pos`).
+    pub fn with_position(mut self, position: Option<(f32, f32)>) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Builder method attaching an optional linear motion animation (`\move`).
+    pub fn with_move_anim(mut self, move_anim: Option<SubtitleMove>) -> Self {
+        self.move_anim = move_anim;
+        self
+    }
+
+    /// Builder method attaching an optional normalized rectangular clip region (`\clip`).
+    pub fn with_clip_rect(mut self, clip_rect: Option<[f32; 4]>) -> Self {
+        self.clip_rect = clip_rect;
+        self
+    }
+
+    /// Builder method attaching extended [`SubtitleStyleSpan`]s to this cue.
+    pub fn with_rich_spans(mut self, rich_spans: Vec<SubtitleStyleSpan>) -> Self {
+        self.rich_spans = rich_spans;
+        self
+    }
+
+    /// Evaluates the effective normalized `[0.0, 1.0]` screen position at `elapsed_ms` after
+    /// this cue's start timestamp.
+    ///
+    /// If `move_anim` is present, smoothly interpolates `(x1, y1) -> (x2, y2)` over `[t1, t2]`
+    /// (defaulting `t1 = 0`, `t2 = self.duration_ms()` when omitted, clamping cleanly with zero
+    /// `NaN` or division-by-zero). Otherwise returns `self.position`.
+    pub fn effective_position_at(&self, elapsed_ms: u64) -> Option<(f32, f32)> {
+        if let Some(move_anim) = self.move_anim {
+            Some(move_anim.position_at(elapsed_ms, self.duration_ms()))
+        } else {
+            self.position
+        }
     }
 
     /// Returns `true` if the cue is active at the given media presentation time.
