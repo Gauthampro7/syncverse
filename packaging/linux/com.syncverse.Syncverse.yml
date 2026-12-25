@@ -1,0 +1,46 @@
+app-id: com.syncverse.Syncverse
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm19
+command: syncverse
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --own-name=org.mpris.MediaPlayer2.syncverse
+
+add-extensions:
+  org.freedesktop.Platform.ffmpeg-full:
+    directory: lib/ffmpeg
+    version: '24.08'
+    add-ld-path: .
+    no-autodownload: false
+    autodelete: false
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm19/bin
+  env:
+    CARGO_HOME: /run/build/syncverse/cargo
+
+modules:
+  - name: syncverse
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/lib/ffmpeg
+      - cargo build --release --workspace --offline
+      - install -Dpm 0755 target/release/syncverse /app/bin/syncverse
+      - install -Dpm 0644 assets/syncverse.desktop /app/share/applications/com.syncverse.Syncverse.desktop
+      - install -Dpm 0644 assets/syncverse.svg /app/share/icons/hicolor/scalable/apps/com.syncverse.Syncverse.svg
+      - install -Dpm 0644 packaging/linux/com.syncverse.Syncverse.metainfo.xml /app/share/metainfo/com.syncverse.Syncverse.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
