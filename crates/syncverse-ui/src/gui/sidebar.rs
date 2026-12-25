@@ -301,6 +301,10 @@ pub struct SidebarState {
     pub media_mismatch_warning: Option<String>,
     /// Zero-based option index voted by the local user on the current active poll.
     pub voted_poll_option: Option<usize>,
+    /// True when Host DJ Mode is active (playback controls locked to the room host).
+    pub host_locked: bool,
+    /// Shared room playlist queue items: `(title, duration_ms, found_locally)`.
+    pub shared_queue_items: Vec<(String, u64, bool)>,
 }
 
 impl Default for SidebarState {
@@ -338,6 +342,8 @@ impl Default for SidebarState {
             buffering_peers: Vec::new(),
             media_mismatch_warning: None,
             voted_poll_option: None,
+            host_locked: false,
+            shared_queue_items: Vec::new(),
         }
     }
 }
@@ -648,6 +654,54 @@ impl SidebarState {
                                 )];
                             }
                         });
+
+                        // DJ Mode indicator pill & Host Lock/Unlock Controls toggle
+                        if self.host_locked || is_host {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if self.host_locked {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 38))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("🔒 DJ Mode")
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                            );
+                                        });
+                                }
+                                if is_host {
+                                    let (btn_label, slash_cmd, tip) = if self.host_locked {
+                                        (
+                                            "🔓 Unlock Controls",
+                                            "/dj off",
+                                            "Allow all room members to control playback",
+                                        )
+                                    } else {
+                                        (
+                                            "🔒 Lock Controls",
+                                            "/dj on",
+                                            "Enable DJ Mode (restrict playback controls to host)",
+                                        )
+                                    };
+                                    if ui
+                                        .small_button(btn_label)
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        let _ = command_tx.send(
+                                            PlayerCommand::ExecuteSlashCommand(
+                                                slash_cmd.to_string(),
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+                        }
                     }
 
                     ui.separator();
@@ -662,6 +716,54 @@ impl SidebarState {
 
                     // --- 3. ROOM MEMBERS LIST ---
                     self.render_members_list(ui, command_tx);
+
+                    // --- 3b. SHARED ROOM QUEUE (IF NON-EMPTY) ---
+                    if !self.shared_queue_items.is_empty() {
+                        ui.separator();
+                        let queue_header =
+                            format!("🌐 Room Queue ({})", self.shared_queue_items.len());
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(queue_header).strong(),
+                        )
+                        .id_salt("watch_party_shared_room_queue")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for (idx, (title, duration_ms, found_locally)) in
+                                self.shared_queue_items.iter().enumerate()
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    let dur_suffix = if *duration_ms > 0 {
+                                        format!(" [{}]", format_duration_hms(*duration_ms))
+                                    } else {
+                                        String::new()
+                                    };
+                                    let text_color = if *found_locally {
+                                        Color32::from_rgb(226, 232, 240)
+                                    } else {
+                                        Color32::from_rgb(251, 191, 36)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}. {}{}",
+                                            idx + 1,
+                                            title,
+                                            dur_suffix
+                                        ))
+                                        .small()
+                                        .color(text_color),
+                                    );
+                                    if !*found_locally {
+                                        ui.label(
+                                            egui::RichText::new("⚠ Missing locally")
+                                                .small()
+                                                .strong()
+                                                .color(Color32::from_rgb(245, 158, 11)),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    }
 
                     // --- 4. ACTIVE POLL CARD (IF RUNNING) ---
                     if let Some(poll) = self.active_poll.clone() {

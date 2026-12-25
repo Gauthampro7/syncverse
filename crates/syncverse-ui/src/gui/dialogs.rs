@@ -70,6 +70,8 @@ pub struct HostPartyDialog {
     pub is_hosting_pending: bool,
     /// Inline status badge for the latest hole-punch attempt (`(message, is_ok)`).
     pub punch_status: Option<(String, bool)>,
+    /// Optional UDP relay server address (`host:port`) for Symmetric NAT / CGNAT traversal.
+    pub relay_addr: String,
     /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
     copy_feedback: CopyFeedback,
 }
@@ -95,6 +97,7 @@ impl Default for HostPartyDialog {
             is_upnp_mapping: false,
             is_hosting_pending: false,
             punch_status: None,
+            relay_addr: String::new(),
             copy_feedback: CopyFeedback::new(),
         }
     }
@@ -407,6 +410,19 @@ impl HostPartyDialog {
                         };
                         ui.label(RichText::new(status).small().color(color));
                     }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Relay Server (optional, for CGNAT):");
+                        let relay_w = (max_size.x - 60.0).clamp(80.0, 220.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.relay_addr)
+                                .hint_text("relay.example.com:18243")
+                                .desired_width(relay_w),
+                        )
+                        .on_hover_text(
+                            "Optional UDP relay server for Symmetric NAT or carrier-grade NAT (CGNAT)",
+                        );
+                    });
                 });
 
                 if let Some(ref msg) = self.status_message {
@@ -500,6 +516,8 @@ pub struct ConnectPartyDialog {
     pub invite_error: Option<String>,
     /// True while a room connection handshake is in flight.
     pub is_connecting_pending: bool,
+    /// Optional UDP relay server address (`host:port`) for Symmetric NAT / CGNAT traversal.
+    pub relay_addr: String,
     /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
     copy_feedback: CopyFeedback,
 }
@@ -522,6 +540,7 @@ impl Default for ConnectPartyDialog {
             invite_parsed: false,
             invite_error: None,
             is_connecting_pending: false,
+            relay_addr: String::new(),
             copy_feedback: CopyFeedback::new(),
         }
     }
@@ -784,6 +803,19 @@ impl ConnectPartyDialog {
                     .on_disabled_hover_text(
                         "UDP hole punching is unavailable behind Symmetric NAT",
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Relay Server (optional, for CGNAT):");
+                        let relay_w = (max_size.x - 60.0).clamp(80.0, 220.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.relay_addr)
+                                .hint_text("relay.example.com:18243")
+                                .desired_width(relay_w),
+                        )
+                        .on_hover_text(
+                            "Optional UDP relay server for Symmetric NAT or carrier-grade NAT (CGNAT)",
+                        );
+                    });
                 });
 
                 if let Some(ref err) = self.error_msg {
@@ -819,6 +851,204 @@ impl ConnectPartyDialog {
             });
 
         self.is_open = is_open && !close_clicked;
+    }
+}
+
+/// Validates a network media stream URL (`http://`, `https://`, `rtsp://`, including HLS `.m3u8` and DASH `.mpd`).
+///
+/// Trims surrounding whitespace and matching quotes, rejects empty strings or whitespace-containing URLs,
+/// and verifies a supported scheme followed by a non-empty host authority.
+pub fn validate_stream_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return Err("Please enter a stream URL.");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Stream URL cannot contain whitespace.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("rtsp://") {
+        r
+    } else {
+        return Err("Unsupported scheme. Use http://, https://, or rtsp:// (HLS .m3u8 / DASH .mpd supported).");
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() {
+        return Err("Stream URL must include a valid host name.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Modal dialog for opening a network media stream URL (`http://`, `https://`, `.m3u8`, `.mpd`, `rtsp://`).
+#[derive(Debug, Default, Clone)]
+pub struct OpenUrlDialog {
+    /// Whether the Open Network URL modal window is open.
+    pub is_open: bool,
+    /// User-entered network stream URL buffer.
+    pub url_input: String,
+    /// Inline validation error message, if any.
+    pub error_msg: Option<String>,
+    /// Requests initial focus on the URL input field when freshly opened.
+    request_focus: bool,
+}
+
+impl OpenUrlDialog {
+    /// Opens the dialog and focuses the URL input field.
+    pub fn open(&mut self) {
+        self.is_open = true;
+        self.error_msg = None;
+        self.request_focus = true;
+    }
+
+    /// Closes the dialog.
+    pub fn close(&mut self) {
+        self.is_open = false;
+    }
+
+    /// Validates `self.url_input` and, if valid, emits `PlayerCommand::OpenFile(PathBuf::from(url))`
+    /// and closes the dialog.
+    pub fn try_submit(&mut self, command_tx: &Sender<PlayerCommand>) -> Result<String, &'static str> {
+        match validate_stream_url(&self.url_input) {
+            Ok(url) => {
+                self.error_msg = None;
+                self.is_open = false;
+                let _ = command_tx.send(PlayerCommand::OpenFile(PathBuf::from(&url)));
+                Ok(url)
+            }
+            Err(err) => {
+                self.error_msg = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Renders the Open Network Stream URL modal dialog if open.
+    ///
+    /// Returns `Some(url)` on the frame a valid URL was submitted.
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        cached_clipboard: Option<&str>,
+        command_tx: &Sender<PlayerCommand>,
+    ) -> Option<String> {
+        if !self.is_open {
+            return None;
+        }
+
+        let mut is_open = self.is_open;
+        let mut close_clicked = false;
+        let mut submitted_url: Option<String> = None;
+        let screen = ctx.content_rect();
+        let max_size = modal_max_size(ctx);
+        let input_w = (max_size.x - 110.0).clamp(100.0, 360.0);
+
+        egui::Window::new("🌐 Open Network Stream URL")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .vscroll(true)
+            .default_width(480.0f32.min(max_size.x))
+            .max_size(max_size)
+            .constrain_to(screen)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Enter a direct HTTP/HTTPS media URL, HLS (.m3u8), DASH (.mpd), or RTSP stream.",
+                    )
+                    .italics()
+                    .color(Color32::from_rgb(156, 163, 175)),
+                );
+                ui.separator();
+
+                ui.horizontal_wrapped(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.url_input)
+                            .hint_text("https://example.com/stream.m3u8")
+                            .desired_width(input_w),
+                    );
+                    if self.request_focus {
+                        resp.request_focus();
+                        self.request_focus = false;
+                    }
+                    if resp.changed() {
+                        self.error_msg = None;
+                    }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Ok(url) = self.try_submit(command_tx) {
+                            submitted_url = Some(url);
+                            close_clicked = true;
+                        }
+                    }
+
+                    if ui
+                        .button("📋 Paste")
+                        .on_hover_text("Paste stream URL from clipboard")
+                        .clicked()
+                    {
+                        let pasted = ctx
+                            .input(|i| {
+                                for ev in &i.raw.events {
+                                    if let egui::Event::Paste(text) = ev {
+                                        return Some(text.clone());
+                                    }
+                                }
+                                None
+                            })
+                            .or_else(|| cached_clipboard.map(str::to_string));
+                        if let Some(text) = pasted {
+                            self.url_input = text.trim().to_string();
+                            self.error_msg = None;
+                        }
+                    }
+                });
+
+                if let Some(ref err) = self.error_msg {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!("⚠ {}", err))
+                            .small()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_open = !self.url_input.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_open,
+                                egui::Button::new(
+                                    RichText::new("▶ Open Stream")
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            if let Ok(url) = self.try_submit(command_tx) {
+                                submitted_url = Some(url);
+                                close_clicked = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+        self.is_open = is_open && !close_clicked;
+        submitted_url
     }
 }
 
@@ -879,6 +1109,10 @@ impl ShortcutsDialog {
 
                             ui.label(RichText::new("Ctrl + O").monospace().strong());
                             ui.label("Open Media File (Native File Picker)");
+                            ui.end_row();
+
+                            ui.label(RichText::new("Ctrl + U").monospace().strong());
+                            ui.label("Open Network Stream URL (HTTP / HLS / DASH / RTSP)");
                             ui.end_row();
 
                             ui.label(RichText::new("Ctrl + Q").monospace().strong());
