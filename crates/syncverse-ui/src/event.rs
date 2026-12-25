@@ -256,6 +256,9 @@ pub enum UiEvent {
     ChaptersDiscovered(Vec<syncverse_demux::MediaChapter>),
     /// Embedded album cover art bytes discovered for the loaded audio file.
     CoverArtDiscovered(Option<Arc<[u8]>>),
+    /// Embedded container font attachments (e.g., MKV ASS TrueType/OpenType fonts)
+    /// as `(filename, raw_font_bytes)` pairs for one-shot registration in `egui::FontDefinitions`.
+    EmbeddedFontsDiscovered(Vec<(String, Arc<[u8]>)>),
     /// Persistent timeline bookmarks synchronized from [`syncverse_chat::ChatStore::bookmarks`].
     BookmarksUpdated(Vec<syncverse_chat::BookmarkEntry>),
     /// Live watch-party barrier unpause countdown and peer buffering telemetry.

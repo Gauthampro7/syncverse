@@ -199,6 +199,7 @@ pub struct SyncverseApp {
     cached_audio_spec_label: String,
     pending_cover_art: Option<Arc<[u8]>>,
     cover_art_texture: Option<egui::TextureHandle>,
+    loaded_embedded_font_names: Vec<String>,
     cached_recent_progress: Vec<Option<(u64, u64)>>,
     is_mini_player: bool,
     pre_mini_window_size: Option<egui::Vec2>,
@@ -307,6 +308,7 @@ impl Default for SyncverseApp {
             cached_audio_spec_label: String::new(),
             pending_cover_art: None,
             cover_art_texture: None,
+            loaded_embedded_font_names: Vec::new(),
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
@@ -569,6 +571,7 @@ impl SyncverseApp {
             cached_audio_spec_label: String::new(),
             pending_cover_art: None,
             cover_art_texture: None,
+            loaded_embedded_font_names: Vec::new(),
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
@@ -727,6 +730,7 @@ impl SyncverseApp {
             cached_audio_spec_label: String::new(),
             pending_cover_art: None,
             cover_art_texture: None,
+            loaded_embedded_font_names: Vec::new(),
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
@@ -853,6 +857,70 @@ impl SyncverseApp {
                 ));
             }
         }
+    }
+
+    /// Registers discovered MKV embedded font attachments into `egui::FontDefinitions` as
+    /// `FontFamily::Proportional` fallbacks once per file load (zero per-frame cost).
+    ///
+    /// When a newly opened file has no embedded fonts, restores default font definitions only
+    /// if a previously loaded file had registered embedded fonts.
+    fn register_embedded_fonts(&mut self, ctx: &Context, fonts: Vec<(String, Arc<[u8]>)>) {
+        let non_empty: Vec<(String, Arc<[u8]>)> = fonts
+            .into_iter()
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .collect();
+
+        if non_empty.is_empty() {
+            if !self.loaded_embedded_font_names.is_empty() {
+                self.loaded_embedded_font_names.clear();
+                ctx.set_fonts(egui::FontDefinitions::default());
+            }
+            return;
+        }
+
+        let mut defs = egui::FontDefinitions::default();
+        self.loaded_embedded_font_names.clear();
+        let proportional = defs
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default();
+
+        for (idx, (raw_name, bytes)) in non_empty.into_iter().enumerate() {
+            let base = if raw_name.trim().is_empty() {
+                format!("mkv_embedded_{idx}")
+            } else {
+                format!("mkv_embedded:{raw_name}")
+            };
+            let key = if defs.font_data.contains_key(&base) {
+                format!("{base}#{idx}")
+            } else {
+                base
+            };
+            defs.font_data.insert(
+                key.clone(),
+                Arc::new(egui::FontData::from_owned(bytes.to_vec())),
+            );
+            proportional.push(key.clone());
+            self.loaded_embedded_font_names.push(key);
+        }
+
+        ctx.set_fonts(defs);
+    }
+
+    /// Returns the list of currently registered MKV embedded font keys in `egui::FontDefinitions`.
+    pub fn loaded_embedded_font_names(&self) -> &[String] {
+        &self.loaded_embedded_font_names
+    }
+
+    /// Returns `true` when playback is solo (neither hosting nor connected to a watch party).
+    fn is_solo_playback(&self) -> bool {
+        self.sidebar_state.party_connection_state.is_none()
+            && self.sidebar_state.members.len() <= 1
+            && !self
+                .sidebar_state
+                .members
+                .iter()
+                .any(|m| m.is_local && m.is_host)
     }
 
     /// Returns a reference to the active OSD HUD overlay.
@@ -1403,6 +1471,11 @@ impl SyncverseApp {
         self.current_file = path;
     }
 
+    /// Returns the currently displayed media file path, if any.
+    pub fn current_file(&self) -> Option<&std::path::Path> {
+        self.current_file.as_deref()
+    }
+
     /// Resolves the container audio stream ID for a 0-based menu index.
     fn resolve_audio_stream_id(&self, menu_idx: usize) -> u64 {
         self.controls_state
@@ -1505,6 +1578,8 @@ impl SyncverseApp {
         self.viewport.clear_pending();
         self.controls_state.pending_seek_ms = Some((target_ms, now));
         let _ = self.command_tx.send(PlayerCommand::Seek(target_ms));
+        self.mpris_manager
+            .emit_seeked((target_ms as i64).saturating_mul(1000));
         if let Some(msg) = osd_label {
             self.osd_overlay.show_notification(msg, now);
         }
@@ -1870,6 +1945,7 @@ impl SyncverseApp {
         self.resume_banner = None;
         self.pending_cover_art = None;
         self.cover_art_texture = None;
+        self.mpris_manager.set_cover_art_bytes(None);
         self.recent_files.add_file(&path);
         self.refresh_recent_resume_progress();
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
@@ -2379,15 +2455,21 @@ impl SyncverseApp {
                 UiEvent::ChaptersDiscovered(chapters) => {
                     self.controls_state.chapters = chapters;
                 }
-                UiEvent::CoverArtDiscovered(bytes) => match bytes {
-                    Some(data) => {
-                        self.pending_cover_art = Some(data);
+                UiEvent::CoverArtDiscovered(bytes) => {
+                    self.mpris_manager.set_cover_art_bytes(bytes.as_deref());
+                    match bytes {
+                        Some(data) => {
+                            self.pending_cover_art = Some(data);
+                        }
+                        None => {
+                            self.pending_cover_art = None;
+                            self.cover_art_texture = None;
+                        }
                     }
-                    None => {
-                        self.pending_cover_art = None;
-                        self.cover_art_texture = None;
-                    }
-                },
+                }
+                UiEvent::EmbeddedFontsDiscovered(fonts) => {
+                    self.register_embedded_fonts(&ctx, fonts);
+                }
                 UiEvent::BookmarksUpdated(bookmarks) => {
                     self.bookmarks = bookmarks;
                 }
@@ -2408,8 +2490,35 @@ impl SyncverseApp {
                     } else if self.playlist_manager.repeat_mode == crate::gui::playlist::PlaylistRepeatMode::Track {
                         self.seek_to(0, now, Some("Repeating Track".to_string()));
                         let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                    } else if let Some(next) = self.playlist_manager.next_track() {
+                        let fname = next
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Media")
+                            .to_string();
+                        self.load_file(next);
+                        self.osd_overlay.show_notification(format!("Next: {fname}"), now);
+                    } else if self.is_solo_playback() {
+                        if let Some(next_ep) = self
+                            .current_file
+                            .as_deref()
+                            .and_then(syncverse_common::find_next_episode)
+                        {
+                            let fname = next_ep
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("Next Episode")
+                                .to_string();
+                            self.load_file(next_ep);
+                            self.osd_overlay
+                                .show_notification(format!("Up Next: {fname}"), now);
+                        } else {
+                            self.osd_overlay
+                                .show_notification("End of Playlist".to_string(), now);
+                        }
                     } else {
-                        self.play_next_file(now);
+                        self.osd_overlay
+                            .show_notification("End of Playlist".to_string(), now);
                     }
                 }
                 UiEvent::ResumeAvailable {

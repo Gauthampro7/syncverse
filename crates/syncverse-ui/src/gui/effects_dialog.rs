@@ -202,6 +202,7 @@ impl EffectsDialog {
                     contrast: 1.08,
                     saturation: 1.06,
                     gamma: 1.02,
+                    ..Default::default()
                 };
                 1.0
             }
@@ -218,6 +219,7 @@ impl EffectsDialog {
                     contrast: 1.06,
                     saturation: 1.18,
                     gamma: 1.0,
+                    ..Default::default()
                 };
                 1.0
             }
@@ -705,6 +707,107 @@ impl EffectsDialog {
                                         .step_by(0.01)
                                         .text_color(Color32::WHITE),
                                 );
+                                if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
+                                    vid_changed = true;
+                                }
+                            });
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("GPU Post-Processing (CAS & Deband)")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(156, 163, 175)),
+                            );
+
+                            // CAS Sharpness slider (0–100%)
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("CAS Sharpness:").strong().color(Color32::WHITE));
+                                let resp = ui
+                                    .add(
+                                        Slider::new(&mut self.video_adjustments.sharpness, 0.0..=1.0)
+                                            .step_by(0.01)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .custom_parser(|s| {
+                                                s.trim()
+                                                    .trim_end_matches('%')
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                                            })
+                                            .text_color(Color32::WHITE),
+                                    )
+                                    .on_hover_text(
+                                        "FidelityFX Contrast Adaptive Sharpening (0–100%) applied on the GPU shader.",
+                                    );
+                                if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
+                                    vid_changed = true;
+                                }
+                            });
+
+                            // Deband Threshold slider (0–100%)
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Deband Threshold:").strong().color(Color32::WHITE));
+                                let resp = ui
+                                    .add(
+                                        Slider::new(&mut self.video_adjustments.deband_threshold, 0.0..=1.0)
+                                            .step_by(0.01)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .custom_parser(|s| {
+                                                s.trim()
+                                                    .trim_end_matches('%')
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                                            })
+                                            .text_color(Color32::WHITE),
+                                    )
+                                    .on_hover_text(
+                                        "Stochastic debanding threshold (0–100%) to smooth 8-bit color banding.",
+                                    );
+                                if resp.changed() {
+                                    if !self.video_adjustments.enabled {
+                                        self.video_adjustments.enabled = true;
+                                        self.video_auto_enabled_until =
+                                            Some(now + AUTO_ENABLE_HINT_DURATION);
+                                    }
+                                    vid_changed = true;
+                                }
+                            });
+
+                            // Deband Grain slider (0–100%)
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Deband Grain:").strong().color(Color32::WHITE));
+                                let resp = ui
+                                    .add(
+                                        Slider::new(&mut self.video_adjustments.deband_grain, 0.0..=1.0)
+                                            .step_by(0.01)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .custom_parser(|s| {
+                                                s.trim()
+                                                    .trim_end_matches('%')
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                                            })
+                                            .text_color(Color32::WHITE),
+                                    )
+                                    .on_hover_text(
+                                        "Triangular dither grain strength (0–100%) paired with GPU debanding.",
+                                    );
                                 if resp.changed() {
                                     if !self.video_adjustments.enabled {
                                         self.video_adjustments.enabled = true;

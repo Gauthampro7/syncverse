@@ -2232,6 +2232,7 @@ mod tests {
             transfer: VideoTransferFunction::Sdr,
             primaries: VideoColorPrimaries::Bt601Ntsc,
             bit_depth: 8,
+            ..Default::default()
         };
         let mut i420 = VideoFramePlanar::new(8, 8, 100, 1, PlanarPixelFormat::Yuv420p8, bt601);
         for y in 0..8 {
@@ -2274,6 +2275,7 @@ mod tests {
             transfer: VideoTransferFunction::Pq,
             primaries: VideoColorPrimaries::Bt2020,
             bit_depth: 10,
+            ..Default::default()
         };
         let p010 = Arc::new(VideoFramePlanar::new(
             16,
@@ -2296,6 +2298,7 @@ mod tests {
             contrast: 1.1,
             saturation: 1.2,
             gamma: 1.1,
+            ..Default::default()
         };
         vp.set_video_adjustments(&ctx, adj);
         assert!(

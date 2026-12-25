@@ -406,8 +406,16 @@ fn test_f7_opcode_0x0a_accepted() {
 }
 
 #[test]
-fn test_f7_opcode_0x0b_rejected() {
-    assert!(matches!(PacketType::try_from(0x0B), Err(SyncError::UnknownPacketType(0x0B))));
+fn test_f7_opcode_0x0b_and_0x0c_accepted_0x0e_rejected() {
+    assert_eq!(
+        PacketType::try_from(0x0B).expect("0x0B must be accepted as PollState"),
+        PacketType::PollState
+    );
+    assert_eq!(
+        PacketType::try_from(0x0C).expect("0x0C must be accepted as HostHandoff"),
+        PacketType::HostHandoff
+    );
+    assert!(matches!(PacketType::try_from(0x0E), Err(SyncError::UnknownPacketType(0x0E))));
 }
 
 #[test]

@@ -15,7 +15,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
-    commands::{parse_export_command, parse_vote_command},
+    commands::{
+        parse_dj_command, parse_export_command, parse_poll_close_command,
+        parse_transfer_host_command, parse_vote_command, DjCommand,
+    },
     format_help, format_sync_status_report, format_timecode, ActivePoll, BookmarkEntry,
     ChatDeduplicator, ChatError, ChatLogStorage, ChatRecord, ChatStore, ClearReport,
     DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement, SearchResult,
@@ -49,8 +52,8 @@ use syncverse_sync::migration::{
 use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::{
     probe_failure, spawn_upnp_mapping, ClientNode, HostServer, MediaFingerprint, NatMapping,
-    NatMux, PacketPayload, PeerControlAction, PeerStatusPayload, ProbeFailure, PunchConfig,
-    PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, StunConfig, SyncError,
+    NatMux, PacketPayload, PeerControlAction, PeerStatusPayload, PollStatePayload, ProbeFailure,
+    PunchConfig, PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, StunConfig, SyncError,
     DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
@@ -371,6 +374,11 @@ impl AsyncChatStore {
         self.inner.bookmarks()
     }
 
+    /// Returns live timeline bookmarks scoped to the specified 32-byte SHA-256 `media_hash`.
+    pub fn bookmarks_for_media(&self, media_hash: [u8; 32]) -> Vec<BookmarkEntry> {
+        self.inner.bookmarks_for_media(media_hash)
+    }
+
     /// Executes a synchronous full-text search against the in-memory inverted index.
     pub fn search(&self, query: &str) -> Vec<SearchResult> {
         self.inner.search(query)
@@ -379,6 +387,11 @@ impl AsyncChatStore {
     /// Exports chat history to `path` in `format`.
     pub fn export_to_path(&self, path: &Path, format: ExportFormat) -> Result<usize, ChatError> {
         self.inner.export_to_path(path, format)
+    }
+
+    /// Read-only access to the slash-command dispatcher.
+    pub fn dispatcher(&self) -> &SlashCommandDispatcher {
+        self.inner.dispatcher()
     }
 
     /// Mutable access to the slash-command dispatcher.
@@ -805,19 +818,39 @@ fn derive_sender_id(username: &str) -> [u8; 16] {
     id
 }
 
-/// Formats an [`ActivePoll`] live vote tally for chat display.
-fn format_poll_tally(poll: &ActivePoll) -> String {
+/// Converts an [`ActivePoll`] and closed flag into a wire [`PollStatePayload`] (`0x0B`).
+fn active_poll_to_payload(poll: &ActivePoll, is_closed: bool) -> PollStatePayload {
+    PollStatePayload {
+        poll_id: poll.poll_id,
+        question: poll.question.clone(),
+        options: poll.options.clone(),
+        votes: poll.votes.clone(),
+        is_closed,
+    }
+}
+
+/// Formats an authoritative wire [`PollStatePayload`] tally for chat display.
+fn format_poll_state_tally(poll: &PollStatePayload) -> String {
     let total: u32 = poll.votes.iter().sum();
     let mut parts = Vec::with_capacity(poll.options.len());
     for (idx, (opt, &count)) in poll.options.iter().zip(poll.votes.iter()).enumerate() {
         parts.push(format!("{}. {} ({})", idx + 1, opt, count));
     }
-    format!(
-        "📊 Poll: {} [{} total] — {}",
-        poll.question,
-        total,
-        parts.join(" | ")
-    )
+    if poll.is_closed {
+        format!(
+            "🔒 Poll Closed: {} [{} total] — {}",
+            poll.question,
+            total,
+            parts.join(" | ")
+        )
+    } else {
+        format!(
+            "📊 Poll: {} [{} total] — {}",
+            poll.question,
+            total,
+            parts.join(" | ")
+        )
+    }
 }
 
 /// Formats full-text search hits from [`ChatStore`] (`InvertedIndexFts`) for chat display.
@@ -1757,7 +1790,7 @@ struct PlaybackSession {
 /// Outcome of an interruptible [`PlaybackSession::seek_preroll`] operation.
 enum SeekPrerollOutcome {
     /// Preroll finished at `(landed_pts_ms, first_video_frame)`.
-    Completed(u64, Option<DecodedVideoFrame>),
+    Completed(u64, Option<Box<DecodedVideoFrame>>),
     /// A newer [`PlayerCommand::Seek`] superseded this seek mid-GOP.
     SupersededBySeek(u64),
     /// Aborted mid-GOP because `OpenFile`, `Stop`, or worker shutdown arrived.
@@ -2788,7 +2821,7 @@ impl PlaybackSession {
             composite_active_bitmap_subtitle(frame, active_sub, pts_ms, subtitle_delay_ms);
         }
 
-        SeekPrerollOutcome::Completed(actual_landed_pts, first_video_frame)
+        SeekPrerollOutcome::Completed(actual_landed_pts, first_video_frame.map(Box::new))
     }
 
     /// Performs non-disruptive audio track catch-up preroll without flushing video or resetting clock.
@@ -3032,6 +3065,7 @@ fn perform_session_seek(
                 return active_target;
             }
             SeekPrerollOutcome::Completed(landed_pts, first_frame) => {
+                let first_frame = first_frame.map(|boxed| *boxed);
                 let resume_now = Instant::now();
                 clock.seek_to(landed_pts as f64, resume_now);
                 let current_gen = clock.seek_generation();
@@ -3282,11 +3316,13 @@ fn run_playback_worker_core(
         for rec in existing.into_iter().skip(start) {
             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
         }
-        let initial_bookmarks = chat_store.bookmarks();
+        let initial_bookmarks = chat_store.bookmarks_for_media([0u8; 32]);
         if !initial_bookmarks.is_empty() {
             let _ = event_tx.send(UiEvent::BookmarksUpdated(initial_bookmarks));
         }
     }
+
+    let mut last_announced_poll_state: Option<PollStatePayload> = None;
 
     let mut session: Option<PlaybackSession> = None;
     let mut current_file_path: Option<PathBuf> = None;
@@ -3479,6 +3515,22 @@ fn run_playback_worker_core(
                                 .attached_pic()
                                 .map(Arc::<[u8]>::from);
                             let _ = event_tx.send(UiEvent::CoverArtDiscovered(cover_art));
+                            let embedded_fonts: Vec<(String, Arc<[u8]>)> = new_session
+                                .demuxer
+                                .font_attachments()
+                                .iter()
+                                .filter_map(|fa| {
+                                    fa.data
+                                        .as_ref()
+                                        .filter(|bytes| !bytes.is_empty())
+                                        .map(|bytes| (fa.filename.clone(), Arc::clone(bytes)))
+                                })
+                                .collect();
+                            let _ =
+                                event_tx.send(UiEvent::EmbeddedFontsDiscovered(embedded_fonts));
+                            let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                                chat_store.bookmarks_for_media(current_media_hash),
+                            ));
                             let active_audio_track = new_session
                                 .audio_track_id
                                 .and_then(|id| {
@@ -4071,6 +4123,10 @@ fn run_playback_worker_core(
                     let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
                     let _ = audio_tx.send(AudioWorkerCommand::Pause);
                     let _ = event_tx.send(UiEvent::CoverArtDiscovered(None));
+                    let _ = event_tx.send(UiEvent::EmbeddedFontsDiscovered(Vec::new()));
+                    let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                        chat_store.bookmarks_for_media(current_media_hash),
+                    ));
                     let mut snap = last_published_snapshot;
                     snap.monotonic_timestamp = worker_start.elapsed().as_nanos() as u64;
                     snap.media_position_pts = 0;
@@ -4569,16 +4625,203 @@ fn run_playback_worker_core(
                         continue;
                     }
 
-                    // Active poll voting via syncverse_chat::commands::parse_vote_command
-                    if parse_vote_command(trimmed_cmd).is_some() {
+                    // DJ / Host-only playback control lock via `/dj [on|off|allow <user>|deny <user>]`
+                    if let Some(dj_res) = parse_dj_command(trimmed_cmd) {
+                        match dj_res {
+                            Ok(dj_cmd) => match dj_cmd {
+                                DjCommand::Status => {
+                                    let msg = match &party_role {
+                                        WatchPartyRole::Host { server, .. } => {
+                                            if server.is_host_locked() {
+                                                let mut allowed: Vec<&str> = server
+                                                    .dj_allowlist()
+                                                    .iter()
+                                                    .map(String::as_str)
+                                                    .collect();
+                                                allowed.sort_unstable();
+                                                if allowed.is_empty() {
+                                                    "🔒 DJ Lock: ON (host-only playback control)"
+                                                        .to_string()
+                                                } else {
+                                                    format!(
+                                                        "🔒 DJ Lock: ON (allowed DJs: {})",
+                                                        allowed.join(", ")
+                                                    )
+                                                }
+                                            } else {
+                                                "🔓 DJ Lock: OFF (all peers may control playback)"
+                                                    .to_string()
+                                            }
+                                        }
+                                        WatchPartyRole::Client { client, .. } => {
+                                            if client.is_host_locked() {
+                                                "🔒 DJ Lock: ON (host-only playback control)"
+                                                    .to_string()
+                                            } else {
+                                                "🔓 DJ Lock: OFF (all peers may control playback)"
+                                                    .to_string()
+                                            }
+                                        }
+                                        WatchPartyRole::None => {
+                                            "ℹ️ /dj is only available in a watch party.".to_string()
+                                        }
+                                    };
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.clone(),
+                                        timestamp: now,
+                                    });
+                                    let rec =
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, &msg);
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                                DjCommand::Enable => {
+                                    if let WatchPartyRole::Host {
+                                        server,
+                                        room_sequence,
+                                        ..
+                                    } = &mut party_role
+                                    {
+                                        server.set_host_locked(true);
+                                        broadcast_host_room_state(server, room_sequence);
+                                        let msg = "🔒 DJ Lock enabled: host-only playback control";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg =
+                                            "❌ Only the room host can modify DJ lock settings.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                                DjCommand::Disable => {
+                                    if let WatchPartyRole::Host {
+                                        server,
+                                        room_sequence,
+                                        ..
+                                    } = &mut party_role
+                                    {
+                                        server.set_host_locked(false);
+                                        broadcast_host_room_state(server, room_sequence);
+                                        let msg =
+                                            "🔓 DJ Lock disabled: all peers may control playback";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg =
+                                            "❌ Only the room host can modify DJ lock settings.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                                DjCommand::Allow(user) => {
+                                    if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                        server.allow_dj(&user);
+                                        let msg = format!("🎧 Granted DJ playback control to {user}");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg =
+                                            "❌ Only the room host can modify DJ lock settings.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                                DjCommand::Deny(user) => {
+                                    if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                        server.deny_dj(&user);
+                                        let msg =
+                                            format!("🚫 Revoked DJ playback control from {user}");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg =
+                                            "❌ Only the room host can modify DJ lock settings.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                            },
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {err}");
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: err_msg.clone(),
+                                    timestamp: now,
+                                });
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Close active room poll via `/poll close`
+                    if parse_poll_close_command(trimmed_cmd) {
                         let sender_name = get_sender_name(&party_role);
                         let sender_id = derive_sender_id(&sender_name);
-                        match chat_store.dispatcher_mut().dispatch_for_sender(
-                            trimmed_cmd,
-                            Some(media_ms),
-                            sender_id,
-                        ) {
-                            Ok(DispatchAction::Poll(updated_poll)) => {
+                        match chat_store.dispatcher_mut().close_poll() {
+                            Ok(closed_poll) => {
+                                let payload = active_poll_to_payload(&closed_poll, true);
                                 let rec = ChatRecord::new_text(
                                     wall_ms,
                                     media_ms,
@@ -4591,6 +4834,7 @@ fn run_playback_worker_core(
                                 chat_dedup.accept(&rec);
                                 match &mut party_role {
                                     WatchPartyRole::Host { server, .. } => {
+                                        let _ = server.broadcast_poll_state(payload.clone());
                                         let _ = server.broadcast_chat_message(&wire_bytes);
                                     }
                                     WatchPartyRole::Client { client, .. } => {
@@ -4599,8 +4843,232 @@ fn run_playback_worker_core(
                                     }
                                     WatchPartyRole::None => {}
                                 }
+                                last_announced_poll_state = Some(payload.clone());
                                 let _ = event_tx.send(UiEvent::NewChatRecord(rec));
-                                let tally = format_poll_tally(&updated_poll);
+                                let tally = format_poll_state_tally(&payload);
+                                let tally_rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &tally);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: "🔒 Poll closed".to_string(),
+                                    timestamp: now,
+                                });
+                            }
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {err}");
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Voluntary watch-party host handoff via `/transfer-host <user>`
+                    if let Some(transfer_res) = parse_transfer_host_command(trimmed_cmd) {
+                        match transfer_res {
+                            Ok(target_user) => {
+                                let needle = target_user.trim().to_lowercase();
+                                let handoff_target = match &mut party_role {
+                                    WatchPartyRole::Host {
+                                        server,
+                                        client_names,
+                                        _room,
+                                        local_username,
+                                        _crypto,
+                                        ..
+                                    } => {
+                                        let found = server.clients().iter().find_map(|(&addr, sess)| {
+                                            let resolved = if !sess.username.is_empty() {
+                                                sess.username.clone()
+                                            } else {
+                                                client_names
+                                                    .get(&addr)
+                                                    .cloned()
+                                                    .unwrap_or_else(|| format!("Peer-{}", sess.client_id))
+                                            };
+                                            if resolved.trim().to_lowercase() == needle {
+                                                Some((addr, sess.client_id, resolved))
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some((target_addr, target_client_id, resolved_name)) =
+                                            found
+                                        {
+                                            server.set_media_state(
+                                                media_ms,
+                                                speed,
+                                                !clock.is_playing(),
+                                            );
+                                            let _ = server.broadcast_host_handoff(
+                                                target_client_id,
+                                                target_addr,
+                                            );
+                                            Some(Ok((
+                                                target_addr,
+                                                resolved_name,
+                                                _room.clone(),
+                                                local_username.clone(),
+                                                _crypto.clone(),
+                                            )))
+                                        } else {
+                                            Some(Err(format!(
+                                                "❌ Peer '{target_user}' not found in room."
+                                            )))
+                                        }
+                                    }
+                                    _ => Some(Err(
+                                        "❌ Only the room host can transfer host authority."
+                                            .to_string(),
+                                    )),
+                                };
+
+                                match handoff_target {
+                                    Some(Ok((
+                                        target_addr,
+                                        resolved_name,
+                                        room_name,
+                                        local_user,
+                                        crypto,
+                                    ))) => {
+                                        let msg = format!(
+                                            "👑 Transferring host authority to {resolved_name} ({target_addr})..."
+                                        );
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+
+                                        // Release outgoing HostServer and reconnect as a client to the new host.
+                                        nat_keepalive = None;
+                                        nat_mux = None;
+                                        party_role = WatchPartyRole::None;
+                                        host_peers_awaiting_new_file_ready.clear();
+
+                                        let client_id = ((wall_ms as u32) & 0x7FFF_FFFF).max(1);
+                                        match ClientNode::bind_for_target(target_addr, client_id) {
+                                            Ok(mut client) => {
+                                                client.set_crypto(crypto.clone());
+                                                if let Ok(mux) =
+                                                    NatMux::from_socket(client.socket())
+                                                {
+                                                    client.set_datagram_interceptor(Some(
+                                                        Box::new(mux.interceptor()),
+                                                    ));
+                                                    nat_keepalive = Some(mux.start_keepalive(
+                                                        target_addr,
+                                                        KEEPALIVE_INTERVAL,
+                                                    ));
+                                                    nat_mux = Some(mux);
+                                                }
+                                                client.begin_join(&local_user);
+                                                let _ =
+                                                    event_tx.send(UiEvent::PartyConnectionState {
+                                                        state: PartyConnectionState::Connecting,
+                                                    });
+                                                party_role = WatchPartyRole::Client {
+                                                    client,
+                                                    _room: room_name,
+                                                    local_username: local_user,
+                                                    host_username: resolved_name,
+                                                    last_probe_sent: now,
+                                                    last_member_update: now,
+                                                    last_peer_count: 0,
+                                                    _crypto: crypto,
+                                                    initial_sync_locked: false,
+                                                    last_pll_update: now,
+                                                };
+                                                client_initial_connected_announced = false;
+                                                client_connect_addr = target_addr.to_string();
+                                            }
+                                            Err(err) => {
+                                                let err_msg = format!(
+                                                    "❌ Host transferred, but client reconnect failed: {err}"
+                                                );
+                                                let _ = event_tx.send(UiEvent::HudNotification {
+                                                    text: err_msg.clone(),
+                                                    timestamp: now,
+                                                });
+                                                let err_rec = RoomAnnouncement::create_record(
+                                                    wall_ms, media_ms, &err_msg,
+                                                );
+                                                let _ =
+                                                    event_tx.send(UiEvent::NewChatRecord(err_rec));
+                                                let _ =
+                                                    event_tx.send(UiEvent::PartyConnectionState {
+                                                        state: PartyConnectionState::Closed,
+                                                    });
+                                            }
+                                        }
+                                    }
+                                    Some(Err(err_msg)) => {
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: err_msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &err_msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                    None => {}
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {err}");
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: err_msg.clone(),
+                                    timestamp: now,
+                                });
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Active poll voting via syncverse_chat::commands::parse_vote_command
+                    if parse_vote_command(trimmed_cmd).is_some() {
+                        let sender_name = get_sender_name(&party_role);
+                        let sender_id = derive_sender_id(&sender_name);
+                        match chat_store.dispatcher_mut().dispatch_for_sender(
+                            trimmed_cmd,
+                            Some(media_ms),
+                            sender_id,
+                        ) {
+                            Ok(DispatchAction::Poll(updated_poll)) => {
+                                let is_closed = chat_store.dispatcher().is_active_poll_closed();
+                                let poll_payload = active_poll_to_payload(&updated_poll, is_closed);
+                                let rec = ChatRecord::new_text(
+                                    wall_ms,
+                                    media_ms,
+                                    sender_id,
+                                    sender_name,
+                                    trimmed_cmd,
+                                );
+                                let wire_bytes = rec.to_network_bytes();
+                                let _ = chat_store.append(&rec);
+                                chat_dedup.accept(&rec);
+                                match &mut party_role {
+                                    WatchPartyRole::Host { server, .. } => {
+                                        let _ = server.broadcast_poll_state(poll_payload.clone());
+                                        let _ = server.broadcast_chat_message(&wire_bytes);
+                                    }
+                                    WatchPartyRole::Client { client, .. } => {
+                                        let _ = client
+                                            .send_chat_message_with_pts(&wire_bytes, media_ms);
+                                    }
+                                    WatchPartyRole::None => {}
+                                }
+                                last_announced_poll_state = Some(poll_payload.clone());
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                let tally = format_poll_state_tally(&poll_payload);
                                 let tally_rec =
                                     RoomAnnouncement::create_record(wall_ms, media_ms, &tally);
                                 let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
@@ -4796,7 +5264,7 @@ fn run_playback_worker_core(
                             match chat_store.apply_clear_command(trimmed_cmd) {
                                 Ok(report) => {
                                     let _ = event_tx.send(UiEvent::BookmarksUpdated(
-                                        chat_store.bookmarks(),
+                                        chat_store.bookmarks_for_media(current_media_hash),
                                     ));
                                     let msg = if report.retained_records > 0 {
                                         format!(
@@ -4897,12 +5365,13 @@ fn run_playback_worker_core(
                             if let ParsedSlashCommand::Bookmark { label, pts_ms } = parsed {
                                 let sender_name = get_sender_name(&party_role);
                                 let sender_id = derive_sender_id(&sender_name);
-                                let rec = ChatRecord::new_bookmark(
+                                let rec = ChatRecord::new_bookmark_for_media(
                                     wall_ms,
                                     pts_ms,
                                     sender_id,
                                     sender_name,
                                     label.as_deref(),
+                                    current_media_hash,
                                 );
                                 let wire_bytes = rec.to_network_bytes();
                                 let _ = chat_store.append(&rec);
@@ -4918,8 +5387,9 @@ fn run_playback_worker_core(
                                     WatchPartyRole::None => {}
                                 }
                                 let _ = event_tx.send(UiEvent::NewChatRecord(rec));
-                                let _ =
-                                    event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                                let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                                    chat_store.bookmarks_for_media(current_media_hash),
+                                ));
                                 let osd_text = match label {
                                     Some(ref lbl) if !lbl.is_empty() => format!(
                                         "🔖 Bookmark @ {}: {}",
@@ -5083,6 +5553,13 @@ fn run_playback_worker_core(
                             chat_dedup.accept(&rec);
                             match &mut party_role {
                                 WatchPartyRole::Host { server, .. } => {
+                                    if let Some(DispatchAction::Poll(ref poll)) = dispatched {
+                                        let is_closed =
+                                            chat_store.dispatcher().is_active_poll_closed();
+                                        let _ = server.broadcast_poll_state(
+                                            active_poll_to_payload(poll, is_closed),
+                                        );
+                                    }
                                     let _ = server.broadcast_chat_message(&wire_bytes);
                                 }
                                 WatchPartyRole::Client { client, .. } => {
@@ -5092,7 +5569,10 @@ fn run_playback_worker_core(
                             }
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                             if let Some(DispatchAction::Poll(poll)) = dispatched {
-                                let tally = format_poll_tally(&poll);
+                                let is_closed = chat_store.dispatcher().is_active_poll_closed();
+                                let poll_payload = active_poll_to_payload(&poll, is_closed);
+                                last_announced_poll_state = Some(poll_payload.clone());
+                                let tally = format_poll_state_tally(&poll_payload);
                                 let tally_rec =
                                     RoomAnnouncement::create_record(wall_ms, media_ms, &tally);
                                 let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
@@ -6116,9 +6596,12 @@ fn run_playback_worker_core(
                     }
                 }
 
-                // Drain bidirectional PeerControl commands sent by clients
+                // Drain bidirectional PeerControl commands sent by clients (gated by DJ / host lock)
                 let peer_controls = server.poll_peer_controls();
-                for (_addr, ctrl) in peer_controls {
+                for (addr, ctrl) in peer_controls {
+                    if !server.can_peer_control(addr) {
+                        continue;
+                    }
                     did_work = true;
                     let ctrl_now = Instant::now();
                     match ctrl.action {
@@ -6265,7 +6748,7 @@ fn run_playback_worker_core(
                     let is_bookmark = rec.is_bookmark();
                     let body = String::from_utf8_lossy(&rec.payload);
                     let trimmed = body.trim();
-                    let poll_tally = if trimmed.starts_with("/poll")
+                    let poll_payload = if trimmed.starts_with("/poll")
                         || parse_vote_command(trimmed).is_some()
                     {
                         let sender_id = if rec.sender_id == [0u8; 16] {
@@ -6278,7 +6761,13 @@ fn run_playback_worker_core(
                             .dispatch_for_sender(trimmed, Some(rec.media_timestamp_ms), sender_id)
                             .ok()
                             .and_then(|action| match action {
-                                DispatchAction::Poll(poll) => Some(format_poll_tally(&poll)),
+                                DispatchAction::Poll(poll) => {
+                                    let is_closed =
+                                        chat_store.dispatcher().is_active_poll_closed();
+                                    let payload = active_poll_to_payload(&poll, is_closed);
+                                    let _ = server.broadcast_poll_state(payload.clone());
+                                    Some(payload)
+                                }
                                 _ => None,
                             })
                     } else {
@@ -6295,9 +6784,13 @@ fn run_playback_worker_core(
                     let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                     if is_bookmark {
-                        let _ = event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                        let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                            chat_store.bookmarks_for_media(current_media_hash),
+                        ));
                     }
-                    if let Some(tally) = poll_tally {
+                    if let Some(payload) = poll_payload {
+                        last_announced_poll_state = Some(payload.clone());
+                        let tally = format_poll_state_tally(&payload);
                         let tally_rec =
                             RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
                         let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
@@ -6783,6 +7276,69 @@ fn run_playback_worker_core(
                         ConnectionEvent::StateChanged(ClientConnectionState::Idle) => {}
                     }
                 }
+                // Check for voluntary HostHandoff (`0x0C`) broadcast by outgoing host
+                if pending_host_promotion.is_none() && !reset_party_to_none {
+                    if let Some(handoff) = client.poll_host_handoff() {
+                        did_work = true;
+                        let handoff_speed = (handoff.target_speed_q16 as f64 / 65536.0).clamp(0.2, 4.0);
+                        let timeline = MigrationTimelineSnapshot {
+                            ref_media_pts_ms: handoff.ref_media_pts_ms,
+                            target_speed: handoff_speed,
+                            is_paused: handoff.is_paused,
+                            last_room_sequence: handoff.room_sequence,
+                        };
+                        if handoff.target_client_id == client.client_id() {
+                            pending_host_promotion = Some(PendingHostPromotion {
+                                client_local_port: client.local_addr().ok().map(|a| a.port()),
+                                fallback_host_port: handoff.target_addr.port(),
+                                room_name: room_name.clone(),
+                                local_username: local_username.clone(),
+                                crypto: crypto.clone(),
+                                timeline,
+                                now_conn,
+                                current_pts: handoff.ref_media_pts_ms,
+                            });
+                        } else {
+                            let new_host_name = client
+                                .peer_statuses()
+                                .get(&handoff.target_client_id)
+                                .map(|s| s.username.clone())
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| format!("Peer #{}", handoff.target_client_id));
+                            client.migrate_host(handoff.target_addr);
+                            *host_username = new_host_name.clone();
+                            client_connect_addr = handoff.target_addr.to_string();
+                            client_initial_connected_announced = false;
+                            *initial_sync_locked = false;
+                            nat_keepalive = nat_mux.as_ref().map(|mux| {
+                                mux.start_keepalive(handoff.target_addr, KEEPALIVE_INTERVAL)
+                            });
+                            let msg = format!(
+                                "👑 Host transferred to {new_host_name} ({}) — reconnecting...",
+                                handoff.target_addr
+                            );
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.clone(),
+                                timestamp: now_conn,
+                            });
+                            let wall_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let rec = ChatRecord::new_text(
+                                wall_ms,
+                                handoff.ref_media_pts_ms,
+                                [0u8; 16],
+                                "System".to_string(),
+                                &msg,
+                            );
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Connecting,
+                            });
+                        }
+                    }
+                }
                 if let Some(promo) = pending_host_promotion {
                     // Drop the departing client socket, keepalive, and NAT mux FIRST so the
                     // client's local UDP port is immediately reusable by `HostServer::bind`.
@@ -7015,7 +7571,7 @@ fn run_playback_worker_core(
                     let is_bookmark = rec.is_bookmark();
                     let body = String::from_utf8_lossy(&rec.payload);
                     let trimmed = body.trim();
-                    let poll_tally = if trimmed.starts_with("/poll")
+                    let poll_payload = if trimmed.starts_with("/poll")
                         || parse_vote_command(trimmed).is_some()
                     {
                         let sender_id = if rec.sender_id == [0u8; 16] {
@@ -7028,7 +7584,11 @@ fn run_playback_worker_core(
                             .dispatch_for_sender(trimmed, Some(rec.media_timestamp_ms), sender_id)
                             .ok()
                             .and_then(|action| match action {
-                                DispatchAction::Poll(poll) => Some(format_poll_tally(&poll)),
+                                DispatchAction::Poll(poll) => {
+                                    let is_closed =
+                                        chat_store.dispatcher().is_active_poll_closed();
+                                    Some(active_poll_to_payload(&poll, is_closed))
+                                }
                                 _ => None,
                             })
                     } else {
@@ -7041,12 +7601,62 @@ fn run_playback_worker_core(
                     let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                     if is_bookmark {
-                        let _ = event_tx.send(UiEvent::BookmarksUpdated(chat_store.bookmarks()));
+                        let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                            chat_store.bookmarks_for_media(current_media_hash),
+                        ));
                     }
-                    if let Some(tally) = poll_tally {
+                    if let Some(payload) = poll_payload {
+                        if last_announced_poll_state.as_ref() != Some(&payload) {
+                            last_announced_poll_state = Some(payload.clone());
+                            let tally = format_poll_state_tally(&payload);
+                            let tally_rec =
+                                RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
+                            let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                        }
+                    }
+                }
+
+                // Process authoritative PollState (`0x0B`) updates from Host (including late-joiner replay & `/poll close`)
+                for poll_state in client.poll_poll_states() {
+                    did_work = true;
+                    let poll_now = Instant::now();
+                    let poll_wall_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let poll_media_ms = clock.current_pts(poll_now).max(0.0) as u64;
+
+                    let needs_seed = match chat_store.dispatcher().active_poll() {
+                        Some(active) => {
+                            active.question != poll_state.question
+                                || active.options != poll_state.options
+                        }
+                        None => true,
+                    };
+                    if needs_seed && !poll_state.options.is_empty() {
+                        let _ = chat_store.dispatcher_mut().dispatch_parsed(
+                            &ParsedSlashCommand::Poll {
+                                question: poll_state.question.clone(),
+                                options: poll_state.options.clone(),
+                            },
+                            Some(poll_media_ms),
+                        );
+                    }
+                    if poll_state.is_closed && !chat_store.dispatcher().is_active_poll_closed() {
+                        let _ = chat_store.dispatcher_mut().close_poll();
+                    }
+                    if last_announced_poll_state.as_ref() != Some(&poll_state) {
+                        last_announced_poll_state = Some(poll_state.clone());
+                        let tally = format_poll_state_tally(&poll_state);
                         let tally_rec =
-                            RoomAnnouncement::create_record(tally_wall, tally_media, &tally);
+                            RoomAnnouncement::create_record(poll_wall_ms, poll_media_ms, &tally);
                         let _ = event_tx.send(UiEvent::NewChatRecord(tally_rec));
+                        if poll_state.is_closed {
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: "🔒 Poll closed".to_string(),
+                                timestamp: poll_now,
+                            });
+                        }
                     }
                 }
 
