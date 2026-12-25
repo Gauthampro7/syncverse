@@ -1067,6 +1067,7 @@ impl Demuxer for IsoBmffDemuxer {
             font_attachments: Vec::new(),
             has_video_stream,
             has_attached_pic: false,
+            is_live_stream: false,
         };
 
         // Seek reader to lowest initial sample offset if available
