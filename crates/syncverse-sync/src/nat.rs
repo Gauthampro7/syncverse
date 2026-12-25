@@ -2,15 +2,15 @@
 //!
 //! # What this does
 //!
-//! * [`NatMux`] sits on the room's UDP socket. It recognises STUN responses and `SVPUNCH1`
-//!   datagrams, consumes them, and routes them to whoever is waiting. Everything else is left
-//!   to the normal room packet parser. It is plugged in through the transport's datagram
-//!   interceptor ([`NatMux::interceptor`]); for a socket nobody else reads, call
+//! * [`NatMux`] sits on the room's UDP socket. It recognises STUN responses, `SVPUNCH1`
+//!   datagrams, and `SVREL1` opaque relay datagrams, routing them appropriately while passing
+//!   direct room packets through with zero overhead. It is plugged in through the transport's
+//!   datagram interceptor ([`NatMux::interceptor`]); for a socket nobody else reads, call
 //!   [`NatMux::spawn_reader`].
 //! * [`NatMux::detect`] asks two STUN servers from the same socket and classifies the mapping:
 //!   the same public port from both servers is [`NatMapping::EndpointIndependent`] (hole
 //!   punching can work), different ports is [`NatMapping::Symmetric`] (it cannot; use UPnP,
-//!   NAT-PMP or manual port-forwarding).
+//!   NAT-PMP, manual port-forwarding, or the [`crate::relay`] UDP relay fallback).
 //! * [`NatMux::punch`] is the hole puncher. Both peers call it with the other side's public
 //!   endpoint at about the same time. Each sends `SVPUNCH1` probes every 50 ms for at most
 //!   5 s and answers probes from the peer; it returns [`PunchOutcome::Established`] once an
@@ -19,8 +19,9 @@
 //!
 //! # Limits
 //!
-//! Punching needs both sides behind endpoint-independent mappings. If both sides are behind
-//! symmetric NAT or CGNAT it fails and a relay would be needed; Syncverse ships none.
+//! Direct hole punching needs both sides behind endpoint-independent mappings. If both sides are
+//! behind symmetric NAT or CGNAT, direct punching fails and peers can fall back to an opaque
+//! `SVREL1` UDP relay ([`crate::relay::RelayServer`]) via [`NatMux::set_relay`].
 //! Behaviour on real routers is not verified by the in-tree tests, which use loopback
 //! simulators of port-restricted NAT.
 //!
@@ -36,13 +37,14 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
+use crate::relay::{looks_like_relay, RelayClient, RelayError, RelayFrame, RelayFrameKind};
 use crate::stun::{
     decode_binding_response, encode_binding_request, looks_like_stun, map_target_for_local,
     normalize_mapped_addr, peek_transaction_id, resolve_server_candidates, StunConfig, StunError,
@@ -217,12 +219,26 @@ struct StunWait {
     tx: Sender<Result<SocketAddr, StunError>>,
 }
 
+/// Application payload delivered through [`NatMux`]'s app channel (either direct or
+/// unwrapped from an inbound `SVREL1` relay frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDatagram {
+    /// Raw application payload bytes (unwrapped when `via_relay` is `true`).
+    pub payload: Vec<u8>,
+    /// Source UDP address (`relay_addr` when `via_relay` is `true`, otherwise direct peer address).
+    pub from: SocketAddr,
+    /// `true` when this datagram arrived encapsulated in a `SVREL1` relay frame.
+    pub via_relay: bool,
+}
+
 #[derive(Default)]
 struct MuxState {
     stun: HashMap<TransactionId, StunWait>,
     punch: HashMap<SocketAddr, PunchWait>,
     allowed: HashSet<SocketAddr>,
     last_punch_diagnostics: Option<PunchDiagnostics>,
+    relay: Option<(SocketAddr, [u8; 16])>,
+    app_tx: Option<Sender<AppDatagram>>,
 }
 
 struct MuxInner {
@@ -299,8 +315,9 @@ impl NatMux {
         move |data, from| mux.handle_datagram(data, from)
     }
 
-    /// Offers one received datagram to the mux. Returns true if it was a STUN or punch
-    /// datagram (consumed, whether or not anybody was waiting for it).
+    /// Offers one received datagram to the mux. Returns `true` if it was a STUN, punch, or
+    /// `SVREL1` relay datagram (consumed by the mux), or `false` for direct room packets
+    /// with zero lock or allocation overhead.
     pub fn handle_datagram(&self, data: &[u8], from: SocketAddr) -> bool {
         if looks_like_punch(data) {
             self.inner.consumed.fetch_add(1, Ordering::Relaxed);
@@ -312,7 +329,149 @@ impl NatMux {
             self.handle_stun(data, from);
             return true;
         }
+        if looks_like_relay(data) {
+            self.inner.consumed.fetch_add(1, Ordering::Relaxed);
+            self.handle_relay(data, from);
+            return true;
+        }
         false
+    }
+
+    /// Zero-copy inline demultiplexer for a received UDP datagram.
+    ///
+    /// - STUN and `SVPUNCH1` control datagrams are handled internally and return `None`.
+    /// - `SVREL1` relay `Data` datagrams matching the configured `(relay_addr, room_token)`
+    ///   return `Some((unwrapped_payload, relay_addr, true))`.
+    /// - Malformed, non-data, or unexpected-source `SVREL1` datagrams return `None`.
+    /// - Direct application datagrams (e.g. `SPNT`) pass through untouched as
+    ///   `Some((data, from, false))` with zero locks and zero allocations.
+    pub fn demux_datagram<'a>(
+        &self,
+        data: &'a [u8],
+        from: SocketAddr,
+    ) -> Option<(&'a [u8], SocketAddr, bool)> {
+        if looks_like_punch(data) {
+            self.inner.consumed.fetch_add(1, Ordering::Relaxed);
+            self.handle_punch(data, from);
+            return None;
+        }
+        if looks_like_stun(data) {
+            self.inner.consumed.fetch_add(1, Ordering::Relaxed);
+            self.handle_stun(data, from);
+            return None;
+        }
+        if looks_like_relay(data) {
+            self.inner.consumed.fetch_add(1, Ordering::Relaxed);
+            let (kind, room_token, payload) = RelayFrame::decode_slice(data).ok()?;
+            if kind != RelayFrameKind::Data {
+                return None;
+            }
+            let norm_from = normalize_mapped_addr(from);
+            let (relay_addr, expected_token) = self.inner.state().relay?;
+            if room_token == expected_token && normalize_mapped_addr(relay_addr) == norm_from {
+                return Some((payload, relay_addr, true));
+            }
+            return None;
+        }
+        Some((data, from, false))
+    }
+
+    /// Configures or clears the fallback `SVREL1` UDP relay endpoint and 16-byte room token.
+    pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
+        self.inner.state().relay = relay;
+    }
+
+    /// Returns the currently configured `(relay_addr, room_token)`, if any.
+    pub fn relay(&self) -> Option<(SocketAddr, [u8; 16])> {
+        self.inner.state().relay
+    }
+
+    /// Installs and returns a receiver channel for inbound application datagrams delivered
+    /// by [`NatMux::spawn_reader`] (both direct datagrams and unwrapped `SVREL1` payloads)
+    /// or unwrapped `SVREL1` payloads seen by [`NatMux::handle_datagram`].
+    pub fn subscribe_app_channel(&self) -> Receiver<AppDatagram> {
+        let (tx, rx) = mpsc::channel();
+        self.inner.state().app_tx = Some(tx);
+        rx
+    }
+
+    /// Sends a `SVREL1` registration / keep-alive datagram to the configured relay server.
+    pub fn send_relay_register(&self) -> Result<usize, RelayError> {
+        let (relay_addr, room_token) = self
+            .inner
+            .state()
+            .relay
+            .ok_or(RelayError::NotConfigured)?;
+        let target = self.map_relay_target(relay_addr);
+        let client = RelayClient::new(target, room_token);
+        client.send_register(&self.inner.socket)
+    }
+
+    /// Encapsulates `payload` inside a `SVREL1` `Data` frame and transmits it to the
+    /// configured relay server over this mux's UDP socket.
+    pub fn send_via_relay(&self, payload: &[u8]) -> Result<usize, RelayError> {
+        let (relay_addr, room_token) = self
+            .inner
+            .state()
+            .relay
+            .ok_or(RelayError::NotConfigured)?;
+        let target = self.map_relay_target(relay_addr);
+        let client = RelayClient::new(target, room_token);
+        client.send_data(&self.inner.socket, payload)
+    }
+
+    fn map_relay_target(&self, relay_addr: SocketAddr) -> SocketAddr {
+        self.inner
+            .socket
+            .local_addr()
+            .ok()
+            .and_then(|local| map_target_for_local(relay_addr, &local))
+            .unwrap_or(relay_addr)
+    }
+
+    fn handle_relay(&self, data: &[u8], from: SocketAddr) {
+        let Ok((kind, room_token, payload)) = RelayFrame::decode_slice(data) else {
+            return;
+        };
+        if kind != RelayFrameKind::Data {
+            return;
+        }
+        let norm_from = normalize_mapped_addr(from);
+        let mut state = self.inner.state();
+        let Some((relay_addr, expected_token)) = state.relay else {
+            return;
+        };
+        if room_token != expected_token || normalize_mapped_addr(relay_addr) != norm_from {
+            return;
+        }
+        if let Some(tx) = state.app_tx.as_ref() {
+            if tx
+                .send(AppDatagram {
+                    payload: payload.to_vec(),
+                    from: relay_addr,
+                    via_relay: true,
+                })
+                .is_err()
+            {
+                state.app_tx = None;
+            }
+        }
+    }
+
+    fn forward_direct_to_app(&self, data: &[u8], from: SocketAddr) {
+        let mut state = self.inner.state();
+        if let Some(tx) = state.app_tx.as_ref() {
+            if tx
+                .send(AppDatagram {
+                    payload: data.to_vec(),
+                    from: normalize_mapped_addr(from),
+                    via_relay: false,
+                })
+                .is_err()
+            {
+                state.app_tx = None;
+            }
+        }
     }
 
     fn handle_stun(&self, data: &[u8], from: SocketAddr) {
@@ -673,10 +832,13 @@ impl NatMux {
         let handle = std::thread::Builder::new()
             .name("syncverse-nat-reader".to_string())
             .spawn(move || {
-                let mut buf = [0u8; 1500];
+                let mut buf = [0u8; 2048];
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok((n, from)) = mux.inner.socket.recv_from(&mut buf) {
-                        mux.handle_datagram(&buf[..n], from);
+                        let data = &buf[..n];
+                        if !mux.handle_datagram(data, from) {
+                            mux.forward_direct_to_app(data, from);
+                        }
                     }
                 }
             })?;
