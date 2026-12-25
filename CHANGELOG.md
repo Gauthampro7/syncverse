@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-26
+
+### Added
+- **Single-Pass GPU Catmull-Rom Bicubic Upscaling**: Optional 5-tap bilinear-fetched Catmull-Rom bicubic luma upscaler integrated directly inside the single-pass `wgpu` fragment shader (`VideoScalingFilter::{Bilinear, BicubicCatmullRom}`) with overshoot clamping, zero extra render passes, and zero overhead when Bilinear is active.
+- **mpv-Style "Stats for Nerds" Telemetry HUD (`Shift+I`)**: Zero-allocation real-time pipeline overlay displaying video codec/resolution/pixel format/HWDec backend/HDR transfer/scaling filter, live 64-frame frame-time sparkline (FPS, avg/p95, jitter, dropped frames, HW transfer µs), audio format/LUFS/peak/A-V sync offset, and watch-party RTT/PLL/drift/transport telemetry.
+- **Windows Native Global Media Keys Bridge**: Zero-dependency Win32 `HWND_MESSAGE` background listener (`WM_HOTKEY` / `WM_APPCOMMAND`) bringing global hardware Play/Pause, Stop, Next, and Previous media-key control on Windows alongside Linux MPRIS2.
+- **Hardware Decode Capability Probe & Enhanced `syncverse --diagnose`**: Structured VA-API / Vulkan Video / CUDA / D3D11VA capability probing, Linux `/dev/dri/renderD*` discovery, zero-copy readiness diagnostics, and rolling HW→SW transfer telemetry (`HwTransferStats`).
+- **Pure-Rust Micro-Benchmarks & Adversarial Fuzz Hardening**: Zero-dependency `cargo bench` suites across `syncverse-codecs` (BT.709 color, 10-band EQ, Night Mode, Spatializer, LUFS) and `syncverse-sync` (wire/AEAD/SVREL1/NTP/PLL), plus 10,000+ iteration deterministic adversarial fuzzing of binary demuxers, subtitle parsers, and network wire decoders proving zero panics or overflows.
+
+### Changed
+- Updated `README.md` with `v1.4.0` feature highlights, `Shift+I` Stats for Nerds shortcut, and `cargo bench` / `--diagnose` developer commands.
+
 ## [1.3.0] - 2026-12-26
 
 ### Added

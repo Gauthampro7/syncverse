@@ -38,6 +38,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Frame-Accurate Clip Export & A–B Loop Export**: Exact `[start, end]` frame-accurate export alongside lossless keyframe mode, live progress & cancellation, `/clip --accurate`, and 1-click A–B loop export.
   - **Native Taskbar / Dock Progress**: Zero-dependency Win32 `ITaskbarList3` progress on Windows and D-Bus `Unity.LauncherEntry` dock progress on Linux.
   - **SHA-256 Verified Updater & Packaging**: Pure-Rust FIPS 180-4 SHA-256 `SHA256SUMS.txt` release verification, plus Flatpak, AppImage, and FreeDesktop AppStream metadata.
+- **v1.4.0 GPU Upscaling, Telemetry HUD, Win32 Media Keys & Benchmarks**:
+  - **Single-Pass GPU Catmull-Rom Bicubic Upscaling**: Optional 5-tap bilinear-fetched Catmull-Rom luma upscaler in the `wgpu` fragment shader (`VideoScalingFilter::{Bilinear, BicubicCatmullRom}`) with overshoot clamping and zero extra passes.
+  - **Stats for Nerds HUD (`Shift+I`)**: Zero-allocation real-time overlay with a 64-frame sparkline, codec/HWDec/HDR/scaling info, LUFS/A-V sync, and watch-party RTT/PLL/drift telemetry.
+  - **Windows Global Media Keys**: Zero-dependency Win32 `HWND_MESSAGE` listener (`WM_HOTKEY` / `WM_APPCOMMAND`) alongside Linux MPRIS2.
+  - **HW Decode Probe & Diagnostics**: Enhanced `syncverse --diagnose` with VA-API / Vulkan Video / CUDA / D3D11VA probing, `/dev/dri/renderD*` discovery, and rolling HW→SW transfer telemetry (`HwTransferStats`).
+  - **Micro-Benchmarks & Adversarial Fuzzing**: Zero-dependency `cargo bench` suites (`syncverse-codecs`, `syncverse-sync`) and 10,000+ iteration deterministic fuzzing of demuxers, subtitles, and wire decoders.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -117,6 +123,7 @@ syncverse play ~/Videos/movie.mkv --terminal
 | **Open path from clipboard** | `File -> Open Path from Clipboard` | <kbd>Ctrl</kbd> + <kbd>V</kbd> |
 | **Queue dialog** | — | <kbd>Ctrl</kbd> + <kbd>L</kbd> |
 | **Media info and codec statistics** | — | <kbd>Ctrl</kbd> + <kbd>I</kbd> or <kbd>Ctrl</kbd> + <kbd>J</kbd> |
+| **Stats for Nerds telemetry HUD** | — | <kbd>Shift</kbd> + <kbd>I</kbd> |
 | **Effects (equalizer, video adjustments)** | — | <kbd>Ctrl</kbd> + <kbd>E</kbd> |
 | **Screenshot** | — | <kbd>F8</kbd> or <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 | **Toggle Watch-Party Sidebar** | Chat icon or `View -> Sidebar` | <kbd>Tab</kbd> |
@@ -225,6 +232,12 @@ syncverse chat export --format md --output chat_history.md
 
 # Run the self-hostable dual-stack UDP relay for dual-CGNAT / mobile hotspot peers:
 syncverse relay --bind [::]:18243
+
+# Probe hardware decode backends (VA-API, Vulkan Video, CUDA, D3D11VA) and system readiness:
+syncverse --diagnose
+
+# Run pure-Rust micro-benchmarks (color conversion, DSP, LUFS, wire/AEAD/NTP/PLL):
+cargo bench -p syncverse-codecs -p syncverse-sync
 
 # Verify all architectural invariants and Intent Contracts:
 syncverse verify
