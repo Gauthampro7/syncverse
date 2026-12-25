@@ -1,10 +1,95 @@
 //! Pure-Rust Advanced SubStation Alpha (.ass / .ssa) subtitle parser.
 
+use std::collections::HashMap;
+
 use syncverse_common::subtitles::SubtitleCue;
 use syncverse_common::time::MediaTime;
 
-use crate::subtitles::style::parse_ass_styled_text;
+use crate::subtitles::style::{
+    parse_ass_color, parse_ass_styled_text, parse_ass_styled_text_with_defaults, AssStyleDefaults,
+    SubtitleAlignment,
+};
 use crate::subtitles::SubtitleParseError;
+
+/// Script-level resolution metadata parsed from the `[Script Info]` section of an ASS/SSA file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AssScriptInfo {
+    /// Virtual script canvas width (`PlayResX`), if declared and positive.
+    pub play_res_x: Option<u32>,
+    /// Virtual script canvas height (`PlayResY`), if declared and positive.
+    pub play_res_y: Option<u32>,
+}
+
+impl AssScriptInfo {
+    /// Normalizes a `\pos(x, y)` coordinate pair from script resolution space into `[0.0, 1.0]`
+    /// viewport coordinates when both `play_res_x` and `play_res_y` are positive.
+    pub fn normalize_position(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        let rx = self.play_res_x.filter(|&w| w > 0)? as f32;
+        let ry = self.play_res_y.filter(|&h| h > 0)? as f32;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        Some(((x / rx).clamp(0.0, 1.0), (y / ry).clamp(0.0, 1.0)))
+    }
+}
+
+/// Named style definition parsed from an ASS `[V4+ Styles]` (or legacy `[V4 Styles]`) section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssStyle {
+    /// Style identifier matched against the `[Events]` `Style` column.
+    pub name: String,
+    /// Primary foreground RGBA color (`PrimaryColour`), if specified.
+    pub primary_color: Option<[u8; 4]>,
+    /// Whether bold is enabled by default (`-1` or non-zero in ASS).
+    pub bold: bool,
+    /// Whether italic is enabled by default (`-1` or non-zero in ASS).
+    pub italic: bool,
+    /// Whether underline is enabled by default (`-1` or non-zero in ASS).
+    pub underline: bool,
+    /// Default screen alignment for this style (ASS numpad `1..=9`).
+    pub alignment: SubtitleAlignment,
+}
+
+impl AssStyle {
+    /// Converts this named style into [`AssStyleDefaults`] for inline dialogue parsing.
+    pub fn to_defaults(&self) -> AssStyleDefaults {
+        AssStyleDefaults {
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            primary_color: self.primary_color,
+            alignment: self.alignment,
+        }
+    }
+}
+
+/// Complete parsed ASS/SSA document including `[Script Info]`, `[V4+ Styles]`, and timed cues.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AssDocument {
+    /// Parsed `[Script Info]` canvas metadata (`PlayResX` / `PlayResY`).
+    pub script_info: AssScriptInfo,
+    /// Named styles parsed from `[V4+ Styles]` / `[V4 Styles]`, keyed by exact style name.
+    pub styles: HashMap<String, AssStyle>,
+    /// Chronologically sorted subtitle cues with style defaults merged with inline overrides.
+    pub cues: Vec<SubtitleCue>,
+}
+
+impl AssDocument {
+    /// Looks up a style by name (trying exact match, optional leading `*` stripped, and
+    /// ASCII case-insensitive fallback).
+    pub fn find_style(&self, name: &str) -> Option<&AssStyle> {
+        let trimmed = name.trim();
+        let stripped = trimmed.strip_prefix('*').unwrap_or(trimmed);
+        self.styles
+            .get(trimmed)
+            .or_else(|| self.styles.get(stripped))
+            .or_else(|| {
+                self.styles
+                    .values()
+                    .find(|s| s.name.eq_ignore_ascii_case(stripped))
+            })
+    }
+}
 
 /// Strips ASS style override tags (`{\...}`), suppresses vector drawing payloads (`\p1`..`\p0`/`\r`),
 /// and replaces ASS escape sequences (`\N`, `\n`, `\h`).
@@ -210,21 +295,185 @@ fn split_n_commas(s: &str, n: usize) -> Vec<&str> {
     result
 }
 
-/// Parses full Advanced SubStation Alpha (.ass / .ssa) text into a sequence of `SubtitleCue`s.
-///
-/// Features:
-/// - UTF-8 BOM stripping
-/// - Dynamic `Format:` column extraction in `[Events]` section
-/// - Strips ASS override blocks (`{\b1\pos(192,200)}`)
-/// - Replaces `\N` with newlines
-/// - Tolerant to comments and extra script headers
-pub fn parse_ass(content: &str) -> Result<Vec<SubtitleCue>, SubtitleParseError> {
+/// Column indices extracted from a `[V4+ Styles]` / `[V4 Styles]` `Format:` line.
+#[derive(Debug, Clone, Copy)]
+struct StyleFormatCols {
+    name: usize,
+    primary_colour: Option<usize>,
+    bold: Option<usize>,
+    italic: Option<usize>,
+    underline: Option<usize>,
+    alignment: Option<usize>,
+}
+
+impl StyleFormatCols {
+    /// Default ASS v4.00+ `[V4+ Styles]` column layout.
+    fn default_v4_plus() -> Self {
+        Self {
+            name: 0,
+            primary_colour: Some(3),
+            bold: Some(7),
+            italic: Some(8),
+            underline: Some(9),
+            alignment: Some(18),
+        }
+    }
+
+    fn from_format_line(format_str: &str) -> Self {
+        let mut cols = Self {
+            name: 0,
+            primary_colour: None,
+            bold: None,
+            italic: None,
+            underline: None,
+            alignment: None,
+        };
+        for (idx, raw_col) in format_str.split(',').enumerate() {
+            let col = raw_col.trim();
+            if col.eq_ignore_ascii_case("Name") {
+                cols.name = idx;
+            } else if col.eq_ignore_ascii_case("PrimaryColour")
+                || col.eq_ignore_ascii_case("PrimaryColor")
+            {
+                cols.primary_colour = Some(idx);
+            } else if col.eq_ignore_ascii_case("Bold") {
+                cols.bold = Some(idx);
+            } else if col.eq_ignore_ascii_case("Italic") {
+                cols.italic = Some(idx);
+            } else if col.eq_ignore_ascii_case("Underline") {
+                cols.underline = Some(idx);
+            } else if col.eq_ignore_ascii_case("Alignment") {
+                cols.alignment = Some(idx);
+            }
+        }
+        cols
+    }
+}
+
+/// Parses an ASS style boolean field (`-1` or non-zero = `true`, `0` = `false`).
+fn parse_ass_style_bool(s: &str) -> bool {
+    s.trim().parse::<i32>().is_ok_and(|n| n != 0)
+}
+
+/// Parses a single `Style:` line from `[V4+ Styles]` or `[V4 Styles]`.
+fn parse_ass_style_line(line: &str, cols: StyleFormatCols, is_v4_plus: bool) -> Option<AssStyle> {
+    let stripped = line.trim().strip_prefix("Style:")?;
+    let fields: Vec<&str> = stripped.trim().split(',').collect();
+    let name = fields.get(cols.name)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let primary_color = cols
+        .primary_colour
+        .and_then(|i| fields.get(i))
+        .and_then(|s| parse_ass_color(s));
+    let bold = cols
+        .bold
+        .and_then(|i| fields.get(i))
+        .is_some_and(|s| parse_ass_style_bool(s));
+    let italic = cols
+        .italic
+        .and_then(|i| fields.get(i))
+        .is_some_and(|s| parse_ass_style_bool(s));
+    let underline = cols
+        .underline
+        .and_then(|i| fields.get(i))
+        .is_some_and(|s| parse_ass_style_bool(s));
+    let alignment = cols
+        .alignment
+        .and_then(|i| fields.get(i))
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .and_then(|n| {
+            if is_v4_plus {
+                SubtitleAlignment::from_ass_an(n)
+            } else {
+                SubtitleAlignment::from_ssa_a(n)
+            }
+        })
+        .unwrap_or(SubtitleAlignment::BottomCenter);
+
+    Some(AssStyle {
+        name: name.to_string(),
+        primary_color,
+        bold,
+        italic,
+        underline,
+        alignment,
+    })
+}
+
+/// Parses a `Dialogue:` line applying matching `[V4+ Styles]` defaults when `style_col` is present.
+fn parse_ass_dialogue_line_with_styles(
+    line: &str,
+    start_col: usize,
+    end_col: usize,
+    style_col: Option<usize>,
+    text_col: usize,
+    num_cols: usize,
+    styles: &HashMap<String, AssStyle>,
+) -> Option<SubtitleCue> {
+    let trimmed = line.trim();
+    let stripped = trimmed.strip_prefix("Dialogue:")?;
+    let after_prefix = stripped.trim();
+
+    let fields = split_n_commas(after_prefix, num_cols);
+    if fields.len() <= text_col || fields.len() <= start_col || fields.len() <= end_col {
+        return None;
+    }
+
+    let start = parse_ass_timestamp(fields[start_col])?;
+    let end = parse_ass_timestamp(fields[end_col])?;
+
+    if end < start {
+        return None;
+    }
+
+    let defaults = style_col
+        .and_then(|idx| fields.get(idx))
+        .and_then(|raw_name| {
+            let trimmed_name = raw_name.trim();
+            let stripped_name = trimmed_name.strip_prefix('*').unwrap_or(trimmed_name);
+            styles
+                .get(trimmed_name)
+                .or_else(|| styles.get(stripped_name))
+                .or_else(|| {
+                    styles
+                        .values()
+                        .find(|s| s.name.eq_ignore_ascii_case(stripped_name))
+                })
+        })
+        .map(AssStyle::to_defaults)
+        .unwrap_or_default();
+
+    let styled = parse_ass_styled_text_with_defaults(fields[text_col], defaults);
+    styled.into_cue(start, end)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssSection {
+    None,
+    ScriptInfo,
+    V4PlusStyles,
+    V4Styles,
+    Events,
+}
+
+/// Parses a complete Advanced SubStation Alpha (`.ass` / `.ssa`) document, extracting
+/// `[Script Info]` (`PlayResX`/`PlayResY`), `[V4+ Styles]` (`Name`, `PrimaryColour`, `Bold`,
+/// `Italic`, `Underline`, `Alignment`), and chronologically sorted `[Events]` cues.
+pub fn parse_ass_document(content: &str) -> Result<AssDocument, SubtitleParseError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut script_info = AssScriptInfo::default();
+    let mut styles: HashMap<String, AssStyle> = HashMap::new();
     let mut cues = Vec::new();
 
-    let mut in_events = false;
+    let mut section = AssSection::None;
+    let mut style_cols = StyleFormatCols::default_v4_plus();
+
     let mut start_col = 1;
     let mut end_col = 2;
+    let mut style_col: Option<usize> = Some(3);
     let mut text_col = 9;
     let mut num_cols = 10;
 
@@ -235,41 +484,103 @@ pub fn parse_ass(content: &str) -> Result<Vec<SubtitleCue>, SubtitleParseError> 
         }
 
         if line.starts_with('[') && line.ends_with(']') {
-            in_events = line.eq_ignore_ascii_case("[Events]");
+            section = if line.eq_ignore_ascii_case("[Script Info]") {
+                AssSection::ScriptInfo
+            } else if line.eq_ignore_ascii_case("[V4+ Styles]") {
+                style_cols = StyleFormatCols::default_v4_plus();
+                AssSection::V4PlusStyles
+            } else if line.eq_ignore_ascii_case("[V4 Styles]") {
+                style_cols = StyleFormatCols::default_v4_plus();
+                AssSection::V4Styles
+            } else if line.eq_ignore_ascii_case("[Events]") {
+                AssSection::Events
+            } else {
+                AssSection::None
+            };
             continue;
         }
 
-        if !in_events {
-            continue;
-        }
-
-        if let Some(format_str) = line.strip_prefix("Format:") {
-            let cols: Vec<&str> = format_str.split(',').map(|c| c.trim()).collect();
-            num_cols = cols.len();
-            for (idx, col) in cols.iter().enumerate() {
-                if col.eq_ignore_ascii_case("Start") {
-                    start_col = idx;
-                } else if col.eq_ignore_ascii_case("End") {
-                    end_col = idx;
-                } else if col.eq_ignore_ascii_case("Text") {
-                    text_col = idx;
+        match section {
+            AssSection::ScriptInfo => {
+                if let Some((key, val)) = line.split_once(':') {
+                    let k = key.trim();
+                    let v = val.trim();
+                    if k.eq_ignore_ascii_case("PlayResX") {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n > 0 {
+                                script_info.play_res_x = Some(n);
+                            }
+                        }
+                    } else if k.eq_ignore_ascii_case("PlayResY") {
+                        if let Ok(n) = v.parse::<u32>() {
+                            if n > 0 {
+                                script_info.play_res_y = Some(n);
+                            }
+                        }
+                    }
                 }
             }
-            continue;
-        }
-
-        if line.starts_with("Dialogue:") {
-            if let Some(cue) =
-                parse_ass_dialogue_line(line, start_col, end_col, text_col, num_cols)
-            {
-                cues.push(cue);
+            AssSection::V4PlusStyles | AssSection::V4Styles => {
+                if let Some(format_str) = line.strip_prefix("Format:") {
+                    style_cols = StyleFormatCols::from_format_line(format_str);
+                } else if line.starts_with("Style:") {
+                    let is_v4_plus = section == AssSection::V4PlusStyles;
+                    if let Some(style) = parse_ass_style_line(line, style_cols, is_v4_plus) {
+                        styles.insert(style.name.clone(), style);
+                    }
+                }
             }
+            AssSection::Events => {
+                if let Some(format_str) = line.strip_prefix("Format:") {
+                    let cols: Vec<&str> = format_str.split(',').map(|c| c.trim()).collect();
+                    num_cols = cols.len();
+                    style_col = None;
+                    for (idx, col) in cols.iter().enumerate() {
+                        if col.eq_ignore_ascii_case("Start") {
+                            start_col = idx;
+                        } else if col.eq_ignore_ascii_case("End") {
+                            end_col = idx;
+                        } else if col.eq_ignore_ascii_case("Style") {
+                            style_col = Some(idx);
+                        } else if col.eq_ignore_ascii_case("Text") {
+                            text_col = idx;
+                        }
+                    }
+                    continue;
+                }
+
+                if line.starts_with("Dialogue:") {
+                    if let Some(cue) = parse_ass_dialogue_line_with_styles(
+                        line, start_col, end_col, style_col, text_col, num_cols, &styles,
+                    ) {
+                        cues.push(cue);
+                    }
+                }
+            }
+            AssSection::None => {}
         }
     }
 
     cues.sort_by_key(|c| c.start);
 
-    Ok(cues)
+    Ok(AssDocument {
+        script_info,
+        styles,
+        cues,
+    })
+}
+
+/// Parses full Advanced SubStation Alpha (.ass / .ssa) text into a sequence of `SubtitleCue`s.
+///
+/// Features:
+/// - UTF-8 BOM stripping
+/// - `[Script Info]` (`PlayResX`/`PlayResY`) and `[V4+ Styles]` inheritance
+/// - Dynamic `Format:` column extraction in `[Events]` section
+/// - Parses ASS override blocks (`{\b1\pos(192,200)\fad(200,200)}`)
+/// - Replaces `\N` with newlines
+/// - Tolerant to comments and extra script headers
+pub fn parse_ass(content: &str) -> Result<Vec<SubtitleCue>, SubtitleParseError> {
+    parse_ass_document(content).map(|doc| doc.cues)
 }
 
 #[cfg(test)]
@@ -354,5 +665,57 @@ Dialogue: 0,0:01:26.10,0:01:28.00,Default,,0,0,0,,Second dialogue with, embedded
         // Invalid ReadOrder (non-integer) returns None
         let invalid = "not_an_int,0,Default,,0,0,0,,Hello";
         assert_eq!(parse_matroska_ass_packet(invalid), None);
+    }
+
+    #[test]
+    fn test_parse_ass_script_info_playres_and_v4_plus_styles() {
+        let ass = r#"[Script Info]
+Title: Anime Typesetting Sample
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,54,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,30,1
+Style: TopSign,Noto Sans,64,&H0000FFFF,&H000000FF,&H00000000,&H00000000,-1,-1,-1,0,100,100,0,0,1,2,0,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:04.00,TopSign,,0,0,0,,{\pos(960,270)\fad(200,300)}Episode Title
+Dialogue: 0,0:00:05.00,0:00:07.00,*TopSign,,0,0,0,,{\b0\c&H0000FF&}Override{\r} Restored
+"#;
+        let doc = parse_ass_document(ass).expect("parse ass document");
+        assert_eq!(doc.script_info.play_res_x, Some(1920));
+        assert_eq!(doc.script_info.play_res_y, Some(1080));
+        let norm = doc.script_info.normalize_position(960.0, 270.0).unwrap();
+        assert!((norm.0 - 0.5).abs() < 1e-5);
+        assert!((norm.1 - 0.25).abs() < 1e-5);
+
+        let top = doc.find_style("TopSign").expect("TopSign style");
+        assert!(top.bold);
+        assert!(top.italic);
+        assert!(top.underline);
+        assert_eq!(top.primary_color, Some([255, 255, 0, 255]));
+        assert_eq!(top.alignment, SubtitleAlignment::TopCenter);
+        assert_eq!(doc.find_style("*topsign"), Some(top));
+
+        assert_eq!(doc.cues.len(), 2);
+        // Cue 0 inherits TopSign style (yellow, bold, italic, underline, top-center)
+        assert_eq!(doc.cues[0].text, "Episode Title");
+        assert_eq!(doc.cues[0].alignment, Some(8));
+        assert_eq!(doc.cues[0].style_spans.len(), 1);
+        assert!(doc.cues[0].style_spans[0].bold);
+        assert!(doc.cues[0].style_spans[0].italic);
+        assert!(doc.cues[0].style_spans[0].underline);
+        assert_eq!(doc.cues[0].style_spans[0].color_rgba, Some([255, 255, 0, 255]));
+
+        // Cue 1 overrides bold & color, then \r restores TopSign base style
+        assert_eq!(doc.cues[1].alignment, Some(8));
+        assert_eq!(doc.cues[1].style_spans.len(), 2);
+        assert!(!doc.cues[1].style_spans[0].bold);
+        assert_eq!(doc.cues[1].style_spans[0].color_rgba, Some([255, 0, 0, 255]));
+        assert!(doc.cues[1].style_spans[1].bold);
+        assert_eq!(doc.cues[1].style_spans[1].color_rgba, Some([255, 255, 0, 255]));
     }
 }

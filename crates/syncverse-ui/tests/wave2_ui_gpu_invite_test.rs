@@ -298,7 +298,8 @@ fn test_transport_glyphs_and_screenshot_shutter_flash() {
 fn test_viewport_planar_gpu_fallback_and_shader_uniforms() {
     assert!(GPU_VIDEO_WGSL.contains("fn vs_main("));
     assert!(GPU_VIDEO_WGSL.contains("fn fs_main("));
-    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 80);
+    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
+    assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
 
     let hdr_color = VideoColorimetry {
         color_space: VideoColorSpace::Bt2020Ncl,
@@ -306,6 +307,8 @@ fn test_viewport_planar_gpu_fallback_and_shader_uniforms() {
         transfer: VideoTransferFunction::Hlg,
         primaries: VideoColorPrimaries::Bt2020,
         bit_depth: 10,
+        max_cll_nits: None,
+        mastering_max_nits: None,
     };
     let mut planar = VideoFramePlanar::new(8, 8, 500, 3, PlanarPixelFormat::P010Le, hdr_color);
     let y_word: u16 = 600 << 6;
@@ -412,4 +415,72 @@ fn test_syncverse_room_invite_host_and_connect_dialogs() {
         connect.show(ui.ctx(), &mut sidebar, &cmd_tx);
     });
     out.textures_delta.clear();
+}
+
+#[test]
+fn test_v11_cas_deband_hdr10_bt2390_and_native_p010() {
+    use syncverse_ui::gui::gpu_video::{
+        cas_luma_5tap, pq_eotf_to_nits, pq_oetf_from_nits, tonemap_bt2390,
+        DEFAULT_SDR_WHITE_NITS, SHADER_PIXEL_FORMAT_P010LE, SHADER_PIXEL_FORMAT_P010LE_NATIVE16,
+    };
+
+    // 1. VideoColorAdjustments CAS/deband defaults preserve is_identity()
+    let mut adj = VideoColorAdjustments::default();
+    assert_eq!(adj.sharpness, 0.0);
+    assert_eq!(adj.deband_threshold, 0.0);
+    assert_eq!(adj.deband_grain, 0.0);
+    assert!(adj.is_identity());
+    adj.enabled = true;
+    assert!(adj.is_identity());
+    adj.sharpness = 0.6;
+    adj.deband_threshold = 0.35;
+    adj.deband_grain = 0.15;
+    assert!(!adj.is_identity());
+
+    // 2. Uniform alignment (96B = 6 * 16B), HDR10 peak propagation, CAS/deband packing, native P010LE
+    let hdr10 = VideoColorimetry {
+        color_space: VideoColorSpace::Bt2020Ncl,
+        color_range: VideoColorRange::Limited,
+        transfer: VideoTransferFunction::Pq,
+        primaries: VideoColorPrimaries::Bt2020,
+        bit_depth: 10,
+        max_cll_nits: Some(1800.0),
+        mastering_max_nits: Some(4000.0),
+    };
+    let frame = VideoFramePlanar::new(1920, 1080, 0, 1, PlanarPixelFormat::P010Le, hdr10);
+    let u_packed = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
+    assert_eq!(std::mem::size_of_val(&u_packed), 96);
+    assert_eq!(u_packed.color_params[0], SHADER_PIXEL_FORMAT_P010LE);
+    assert_eq!(u_packed.tonemap_params[0], ToneMapOperator::Bt2390.as_shader_f32());
+    assert!((u_packed.tonemap_params[2] - 1800.0).abs() < 1e-3);
+    assert!((u_packed.post_params[0] - 0.6).abs() < 1e-5);
+    assert!((u_packed.post_params[1] - 0.35).abs() < 1e-5);
+    assert!((u_packed.post_params[2] - 0.15).abs() < 1e-5);
+    let u_native = u_packed.with_native_p010(true);
+    assert_eq!(u_native.color_params[0], SHADER_PIXEL_FORMAT_P010LE_NATIVE16);
+
+    // 3. WGSL contains CAS, debanding, BT.2390, native P010LE, and balanced braces
+    assert!(GPU_VIDEO_WGSL.contains("tonemap_bt2390"));
+    assert!(GPU_VIDEO_WGSL.contains("post_params: vec4<f32>"));
+    assert!(GPU_VIDEO_WGSL.contains("fmt == 1u || fmt == 3u"));
+    assert_eq!(
+        GPU_VIDEO_WGSL.chars().filter(|&c| c == '{').count(),
+        GPU_VIDEO_WGSL.chars().filter(|&c| c == '}').count()
+    );
+
+    // 4. BT.2390 preserves hue ratios and rolls off monotonically
+    let pq_rt = pq_eotf_to_nits(pq_oetf_from_nits(4000.0));
+    assert!((pq_rt - 4000.0).abs() < 2.0);
+    let mapped = tonemap_bt2390([8.0, 4.0, 2.0], DEFAULT_SDR_WHITE_NITS, 4000.0);
+    assert!(mapped[0] > 0.5 && mapped[0] <= 1.0);
+    assert!(((mapped[0] / mapped[1]) - 2.0).abs() < 1e-5);
+    assert!(((mapped[1] / mapped[2]) - 2.0).abs() < 1e-5);
+
+    // 5. CAS 5-tap luma preserves flat fields and sharpens edges
+    assert!((cas_luma_5tap(0.5, 0.5, 0.5, 0.5, 0.5, 1.0) - 0.5).abs() < 1e-5);
+    assert!(cas_luma_5tap(0.65, 0.35, 0.35, 0.35, 0.35, 0.75) > 0.65);
+
+    // 6. Reset restores identity
+    adj.reset();
+    assert!(adj.is_identity());
 }

@@ -33,6 +33,31 @@ use std::sync::Arc;
 use ffmpeg_next as ffmpeg;
 use ffmpeg::software::scaling::{context::Context as ScalerContext, flag::Flags};
 
+/// C ABI layout of FFmpeg's `AVContentLightMetadata` (`libavutil/mastering_display_metadata.h`),
+/// carried in `AV_FRAME_DATA_CONTENT_LIGHT_LEVEL` side data.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct AvContentLightMetadata {
+    max_cll: std::os::raw::c_uint,
+    max_fall: std::os::raw::c_uint,
+}
+
+/// C ABI layout of FFmpeg's `AVMasteringDisplayMetadata` (`libavutil/mastering_display_metadata.h`),
+/// carried in `AV_FRAME_DATA_MASTERING_DISPLAY_METADATA` side data.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct AvMasteringDisplayMetadata {
+    display_primaries: [[ffmpeg::ffi::AVRational; 2]; 3],
+    white_point: [ffmpeg::ffi::AVRational; 2],
+    min_luminance: ffmpeg::ffi::AVRational,
+    max_luminance: ffmpeg::ffi::AVRational,
+    has_primaries: std::os::raw::c_int,
+    has_luminance: std::os::raw::c_int,
+}
+
+const _: () = assert!(std::mem::size_of::<AvContentLightMetadata>() == 8);
+const _: () = assert!(std::mem::size_of::<AvMasteringDisplayMetadata>() == 88);
+
 /// Maximum packets retained for replay while waiting for the first hardware frame.
 const MAX_PROBATION_PACKETS: usize = 128;
 
@@ -59,7 +84,7 @@ struct OpenedDecoder {
     start_time_us: i64,
 }
 
-/// Live hardware-decode state (present only while the VA-API path is active).
+/// Live hardware-decode state (present only while a hardware decode path is active).
 struct HwState {
     /// Owned device reference (the codec context holds its own).
     device: HwDeviceContext,
@@ -67,6 +92,8 @@ struct HwState {
     negotiation: Arc<HwNegotiation>,
     /// Remaining untried `/dev/dri/renderD*` nodes for hybrid-GPU multi-node VA-API fallback.
     remaining_nodes: VecDeque<PathBuf>,
+    /// Remaining fallback hardware backends to attempt before falling back to software.
+    remaining_backends: VecDeque<HwAccelBackend>,
     /// Packets submitted before the first hardware frame, replayed on negotiation failure.
     probation: Vec<ffmpeg::Packet>,
     /// Whether packets are still being retained.
@@ -340,6 +367,7 @@ impl UniversalVideoDecoder {
         codec: ffmpeg::Codec,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
         remaining_nodes: VecDeque<PathBuf>,
+        remaining_backends: VecDeque<HwAccelBackend>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
         let (mut ctx, tb, start) = Self::create_context(source)
             .map_err(|_| HwFallbackReason::ContextOpenFailed { code: 0 })?;
@@ -382,6 +410,7 @@ impl UniversalVideoDecoder {
                 device,
                 negotiation,
                 remaining_nodes,
+                remaining_backends,
                 probation: Vec::new(),
                 probation_active: true,
                 consecutive_errors: 0,
@@ -397,51 +426,79 @@ impl UniversalVideoDecoder {
         codec: ffmpeg::Codec,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
         remaining_nodes: VecDeque<PathBuf>,
+        remaining_backends: VecDeque<HwAccelBackend>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
         let device = HwDeviceContext::open_path(node)?;
-        Self::open_hardware_with_device(source, device, codec, stream_timing, remaining_nodes)
+        Self::open_hardware_with_device(
+            source,
+            device,
+            codec,
+            stream_timing,
+            remaining_nodes,
+            remaining_backends,
+        )
     }
 
-    /// Resolves which hardware backend to attempt for `policy` on the current platform.
+    /// Returns the ordered list of hardware decode backends to attempt for `policy` on the
+    /// current platform before falling back to CPU software decode.
     #[inline]
-    fn target_hw_backend(policy: HwdecPolicy) -> Option<HwAccelBackend> {
+    fn candidate_hw_backends(policy: HwdecPolicy) -> &'static [HwAccelBackend] {
         match policy {
-            HwdecPolicy::Off => None,
-            HwdecPolicy::Vaapi => Some(HwAccelBackend::VaApi),
-            HwdecPolicy::D3d11va => Some(HwAccelBackend::D3d11va),
+            HwdecPolicy::Off => &[],
+            HwdecPolicy::Vaapi => &[HwAccelBackend::VaApi],
+            HwdecPolicy::D3d11va => &[HwAccelBackend::D3d11va],
+            HwdecPolicy::Vulkan => {
+                if cfg!(target_os = "windows") {
+                    &[HwAccelBackend::Vulkan, HwAccelBackend::D3d11va]
+                } else if cfg!(target_os = "linux") {
+                    &[HwAccelBackend::Vulkan, HwAccelBackend::VaApi]
+                } else {
+                    &[HwAccelBackend::Vulkan]
+                }
+            }
+            HwdecPolicy::Cuda => {
+                if cfg!(target_os = "windows") {
+                    &[HwAccelBackend::Cuda, HwAccelBackend::D3d11va]
+                } else if cfg!(target_os = "linux") {
+                    &[HwAccelBackend::Cuda, HwAccelBackend::VaApi]
+                } else {
+                    &[HwAccelBackend::Cuda]
+                }
+            }
             HwdecPolicy::Auto => {
                 if cfg!(target_os = "windows") {
-                    Some(HwAccelBackend::D3d11va)
+                    &[
+                        HwAccelBackend::D3d11va,
+                        HwAccelBackend::Vulkan,
+                        HwAccelBackend::Cuda,
+                    ]
                 } else if cfg!(target_os = "linux") {
-                    Some(HwAccelBackend::VaApi)
+                    &[
+                        HwAccelBackend::VaApi,
+                        HwAccelBackend::Vulkan,
+                        HwAccelBackend::Cuda,
+                    ]
                 } else {
-                    None
+                    &[HwAccelBackend::Vulkan]
                 }
             }
         }
     }
 
-    /// Attempts to open a platform hardware decoder (VA-API on Linux, D3D11VA on Windows) for
-    /// `source`. On Linux hybrid-GPU systems, iterates across all candidate `/dev/dri/renderD*`
-    /// nodes when a node fails with `DeviceOpenFailed`, `ContextOpenFailed`, or `ProfileUnsupported`.
-    fn open_hardware(
+    /// Attempts to open a single hardware backend (`VaApi`, `D3d11va`, `Vulkan`, or `Cuda`).
+    fn open_hardware_backend(
         source: &DecoderSource,
-        config: &HwdecConfig,
+        backend: HwAccelBackend,
+        explicit_device: Option<&Path>,
         stream_timing: Option<(ffmpeg::Rational, i64)>,
+        remaining_backends: VecDeque<HwAccelBackend>,
     ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
-        let target_backend = Self::target_hw_backend(config.policy).ok_or_else(|| {
+        let dev_type = backend.ffmpeg_device_type().ok_or_else(|| {
             HwFallbackReason::DeviceOpenFailed {
                 device: PathBuf::from("auto"),
                 code: -38,
             }
         })?;
-        let dev_type = target_backend.ffmpeg_device_type().ok_or_else(|| {
-            HwFallbackReason::DeviceOpenFailed {
-                device: PathBuf::from("auto"),
-                code: -38,
-            }
-        })?;
-
         let id = match source {
             DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
             DecoderSource::CodecId { id, .. } => *id,
@@ -452,54 +509,124 @@ impl UniversalVideoDecoder {
             }
         })?;
 
-        if target_backend == HwAccelBackend::D3d11va {
-            let device = HwDeviceContext::open_d3d11va(config.device.as_deref())?;
-            return Self::open_hardware_with_device(
-                source,
-                device,
-                codec,
-                stream_timing,
-                VecDeque::new(),
-            );
-        }
+        match backend {
+            HwAccelBackend::D3d11va => {
+                let device = HwDeviceContext::open_d3d11va(explicit_device)?;
+                Self::open_hardware_with_device(
+                    source,
+                    device,
+                    codec,
+                    stream_timing,
+                    VecDeque::new(),
+                    remaining_backends,
+                )
+            }
+            HwAccelBackend::Vulkan => {
+                let device = HwDeviceContext::open_vulkan(explicit_device)?;
+                Self::open_hardware_with_device(
+                    source,
+                    device,
+                    codec,
+                    stream_timing,
+                    VecDeque::new(),
+                    remaining_backends,
+                )
+            }
+            HwAccelBackend::Cuda => {
+                let device = HwDeviceContext::open_cuda(explicit_device)?;
+                Self::open_hardware_with_device(
+                    source,
+                    device,
+                    codec,
+                    stream_timing,
+                    VecDeque::new(),
+                    remaining_backends,
+                )
+            }
+            HwAccelBackend::VaApi => {
+                let mut candidates =
+                    VecDeque::from(hwaccel::candidate_drm_render_nodes(explicit_device));
+                if candidates.is_empty() {
+                    return Err(HwFallbackReason::DeviceOpenFailed {
+                        device: PathBuf::from("auto"),
+                        code: -19, // -ENODEV: no render node present
+                    });
+                }
 
-        let mut candidates = VecDeque::from(hwaccel::candidate_drm_render_nodes(
-            config.device.as_deref(),
-        ));
-        if candidates.is_empty() {
+                let mut last_err: Option<HwFallbackReason> = None;
+                while let Some(node) = candidates.pop_front() {
+                    match Self::open_hardware_on_node(
+                        source,
+                        &node,
+                        codec,
+                        stream_timing,
+                        candidates.clone(),
+                        remaining_backends.clone(),
+                    ) {
+                        Ok(opened) => return Ok(opened),
+                        Err(err) => {
+                            let retryable = matches!(
+                                err,
+                                HwFallbackReason::DeviceOpenFailed { .. }
+                                    | HwFallbackReason::ContextOpenFailed { .. }
+                                    | HwFallbackReason::ProfileUnsupported
+                                    | HwFallbackReason::NoHwPixelFormat
+                            );
+                            last_err = Some(err);
+                            if !retryable {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                Err(last_err.unwrap_or_else(|| HwFallbackReason::DeviceOpenFailed {
+                    device: PathBuf::from("auto"),
+                    code: -19,
+                }))
+            }
+            _ => Err(HwFallbackReason::DeviceOpenFailed {
+                device: PathBuf::from("auto"),
+                code: -38,
+            }),
+        }
+    }
+
+    /// Attempts to open a platform hardware decoder (VA-API / Vulkan / CUDA on Linux,
+    /// D3D11VA / Vulkan / CUDA on Windows) for `source` in preference order, falling back across
+    /// candidate backends and hybrid-GPU `/dev/dri/renderD*` nodes cleanly.
+    fn open_hardware(
+        source: &DecoderSource,
+        config: &HwdecConfig,
+        stream_timing: Option<(ffmpeg::Rational, i64)>,
+    ) -> Result<(OpenedDecoder, Box<HwState>), HwFallbackReason> {
+        let mut backends = VecDeque::from(Self::candidate_hw_backends(config.policy).to_vec());
+        if backends.is_empty() {
             return Err(HwFallbackReason::DeviceOpenFailed {
                 device: PathBuf::from("auto"),
-                code: -19, // -ENODEV: no render node present
+                code: -38,
             });
         }
 
-        let mut last_err: Option<HwFallbackReason> = None;
-        while let Some(node) = candidates.pop_front() {
-            match Self::open_hardware_on_node(
+        let mut first_err: Option<HwFallbackReason> = None;
+        while let Some(backend) = backends.pop_front() {
+            match Self::open_hardware_backend(
                 source,
-                &node,
-                codec,
+                backend,
+                config.device.as_deref(),
                 stream_timing,
-                candidates.clone(),
+                backends.clone(),
             ) {
                 Ok(opened) => return Ok(opened),
                 Err(err) => {
-                    let retryable = matches!(
-                        err,
-                        HwFallbackReason::DeviceOpenFailed { .. }
-                            | HwFallbackReason::ContextOpenFailed { .. }
-                            | HwFallbackReason::ProfileUnsupported
-                            | HwFallbackReason::NoHwPixelFormat
-                    );
-                    last_err = Some(err);
-                    if !retryable {
-                        break;
+                    if first_err.is_none() {
+                        first_err = Some(err);
                     }
                 }
             }
         }
 
-        Err(last_err.unwrap_or_else(|| HwFallbackReason::DeviceOpenFailed {
+        Err(first_err.unwrap_or_else(|| HwFallbackReason::DeviceOpenFailed {
             device: PathBuf::from("auto"),
             code: -19,
         }))
@@ -677,35 +804,69 @@ impl UniversalVideoDecoder {
         format!("{} ({})", self.decoder.id().name(), self.backend.label())
     }
 
-    /// Attempts to switch VA-API decoding to the next remaining DRM render node before
-    /// falling back to CPU software decode (hybrid-GPU multi-node fallback).
-    fn try_next_vaapi_node(
+    /// Attempts to switch hardware decoding to the next remaining DRM render node or fallback
+    /// hardware backend before falling back to CPU software decode.
+    fn try_next_hw_candidate(
         &mut self,
-        mut remaining: VecDeque<PathBuf>,
+        mut remaining_nodes: VecDeque<PathBuf>,
+        mut remaining_backends: VecDeque<HwAccelBackend>,
         replay: &[ffmpeg::Packet],
     ) -> bool {
-        let id = match &self.source {
-            DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
-            DecoderSource::CodecId { id, .. } => *id,
-        };
-        let Some(codec) = Self::find_hw_decoder(
-            id,
-            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-        ) else {
-            return false;
-        };
         let timing = Some((self.stream_time_base, self.stream_start_time_us));
-        while let Some(node) = remaining.pop_front() {
-            if let Ok((mut opened, mut next_hw)) = Self::open_hardware_on_node(
+
+        // 1. Try remaining VA-API DRM render nodes (hybrid-GPU multi-node fallback).
+        if !remaining_nodes.is_empty() {
+            let id = match &self.source {
+                DecoderSource::Stream(p) | DecoderSource::Parameters(p) => p.id(),
+                DecoderSource::CodecId { id, .. } => *id,
+            };
+            if let Some(codec) =
+                Self::find_hw_decoder(id, ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
+            {
+                while let Some(node) = remaining_nodes.pop_front() {
+                    if let Ok((mut opened, mut next_hw)) = Self::open_hardware_on_node(
+                        &self.source,
+                        &node,
+                        codec,
+                        timing,
+                        remaining_nodes.clone(),
+                        remaining_backends.clone(),
+                    ) {
+                        opened
+                            .decoder
+                            .set_packet_time_base(self.active_pts_time_base);
+                        next_hw
+                            .probation
+                            .extend(replay.iter().take(MAX_PROBATION_PACKETS).cloned());
+                        self.decoder = opened.decoder;
+                        self.scaler = None;
+                        self.last_scaler_format = None;
+                        self.last_scaler_dst_format = None;
+                        self.last_scaler_width = 0;
+                        self.last_scaler_height = 0;
+                        self.rgba_scaler = None;
+                        self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                        self.backend = next_hw.device.to_decoder_backend();
+                        self.hw = Some(next_hw);
+                        self.fallback_reason = None;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. Try remaining candidate hardware backends (e.g. Vulkan/CUDA -> VA-API/D3D11VA).
+        while let Some(backend) = remaining_backends.pop_front() {
+            if let Ok((mut opened, mut next_hw)) = Self::open_hardware_backend(
                 &self.source,
-                &node,
-                codec,
+                backend,
+                self.hwdec_config.device.as_deref(),
                 timing,
-                remaining.clone(),
+                remaining_backends.clone(),
             ) {
-                opened.decoder.set_packet_time_base(self.active_pts_time_base);
-                // Retain leading probation packets on the new node so if it also rejects the
-                // stream profile, subsequent nodes or software fallback still replay cleanly.
+                opened
+                    .decoder
+                    .set_packet_time_base(self.active_pts_time_base);
                 next_hw
                     .probation
                     .extend(replay.iter().take(MAX_PROBATION_PACKETS).cloned());
@@ -717,14 +878,13 @@ impl UniversalVideoDecoder {
                 self.last_scaler_height = 0;
                 self.rgba_scaler = None;
                 self.intermediate_frame = ffmpeg::util::frame::Video::empty();
-                self.backend = DecoderBackend::Vaapi {
-                    device: next_hw.device.path().to_path_buf(),
-                };
+                self.backend = next_hw.device.to_decoder_backend();
                 self.hw = Some(next_hw);
                 self.fallback_reason = None;
                 return true;
             }
         }
+
         false
     }
 
@@ -819,19 +979,20 @@ impl UniversalVideoDecoder {
         }
         if let Some(reason) = fallback {
             let mut replay: Vec<ffmpeg::Packet> = std::mem::take(&mut hw.probation);
-            let remaining = std::mem::take(&mut hw.remaining_nodes);
+            let remaining_nodes = std::mem::take(&mut hw.remaining_nodes);
+            let remaining_backends = std::mem::take(&mut hw.remaining_backends);
             if !accepted || !in_probation {
                 replay.push(packet.clone());
             }
-            let can_try_other_node = matches!(
+            let can_try_other_hw = matches!(
                 reason,
                 HwFallbackReason::ProfileUnsupported
                     | HwFallbackReason::NoHwPixelFormat
                     | HwFallbackReason::ContextOpenFailed { .. }
             );
-            if can_try_other_node
-                && !remaining.is_empty()
-                && self.try_next_vaapi_node(remaining, &replay)
+            if can_try_other_hw
+                && (!remaining_nodes.is_empty() || !remaining_backends.is_empty())
+                && self.try_next_hw_candidate(remaining_nodes, remaining_backends, &replay)
             {
                 self.pending_replay.extend(replay);
                 self.pump_replay();
@@ -1738,9 +1899,11 @@ impl UniversalVideoDecoder {
             }
         };
 
-        // SAFETY: `frame.as_ptr()` returns a valid `AVFrame` owned by `frame`, and
-        // `av_pix_fmt_desc_get` returns a static descriptor pointer (or NULL) for the pixel format.
-        let (transfer, primaries, bit_depth) = unsafe {
+        // SAFETY: `frame.as_ptr()` returns a valid `AVFrame` owned by `frame`,
+        // `av_pix_fmt_desc_get` returns a static descriptor pointer (or NULL) for the pixel format,
+        // and `av_frame_get_side_data` returns either NULL or a valid `AVFrameSideData` whose byte
+        // slice (`data`, `size`) is bounds-checked before unaligned struct read.
+        let (transfer, primaries, bit_depth, max_cll_nits, mastering_max_nits) = unsafe {
             let raw = frame.as_ptr();
             let trc = match (*raw).color_trc {
                 ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084 => {
@@ -1774,7 +1937,46 @@ impl UniversalVideoDecoder {
             } else {
                 8
             };
-            (trc, prim, depth)
+
+            let mut max_cll: Option<f32> = None;
+            let cll_sd = ffmpeg::ffi::av_frame_get_side_data(
+                raw,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+            );
+            if !cll_sd.is_null()
+                && !(*cll_sd).data.is_null()
+                && (*cll_sd).size >= std::mem::size_of::<AvContentLightMetadata>()
+            {
+                let cll =
+                    std::ptr::read_unaligned((*cll_sd).data as *const AvContentLightMetadata);
+                if cll.max_cll > 0 {
+                    max_cll = Some(cll.max_cll as f32);
+                }
+            }
+
+            let mut mastering_max: Option<f32> = None;
+            let mdcv_sd = ffmpeg::ffi::av_frame_get_side_data(
+                raw,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+            );
+            if !mdcv_sd.is_null()
+                && !(*mdcv_sd).data.is_null()
+                && (*mdcv_sd).size >= std::mem::size_of::<AvMasteringDisplayMetadata>()
+            {
+                let mdcv =
+                    std::ptr::read_unaligned((*mdcv_sd).data as *const AvMasteringDisplayMetadata);
+                if mdcv.has_luminance != 0
+                    && mdcv.max_luminance.den > 0
+                    && mdcv.max_luminance.num > 0
+                {
+                    let nits = (mdcv.max_luminance.num as f64) / (mdcv.max_luminance.den as f64);
+                    if nits.is_finite() && nits > 0.0 {
+                        mastering_max = Some(nits as f32);
+                    }
+                }
+            }
+
+            (trc, prim, depth, max_cll, mastering_max)
         };
 
         VideoColorimetry {
@@ -1783,6 +1985,8 @@ impl UniversalVideoDecoder {
             transfer,
             primaries,
             bit_depth,
+            max_cll_nits,
+            mastering_max_nits,
         }
     }
 
@@ -2676,5 +2880,86 @@ mod tests {
         dec.flush();
         let after_flush = dec.extract_frame_pts_ms(&f);
         assert_eq!(after_flush, 0);
+    }
+
+    #[test]
+    fn test_extract_colorimetry_hdr10_max_cll_and_mdcv_side_data() {
+        ffmpeg::init().expect("ffmpeg init");
+        let dec =
+            UniversalVideoDecoder::from_codec_id(ffmpeg::codec::Id::HEVC, Some(64), Some(64), None)
+                .expect("init hevc decoder");
+
+        let mut frame = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::P010LE, 64, 64);
+        // SAFETY: `frame.as_mut_ptr()` is a valid AVFrame owned by `frame`. We configure standard
+        // HDR10 colorimetry fields and attach properly sized Content Light Level and Mastering
+        // Display side data buffers allocated by FFmpeg.
+        unsafe {
+            let raw = frame.as_mut_ptr();
+            (*raw).colorspace = ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT2020_NCL;
+            (*raw).color_range = ffmpeg::ffi::AVColorRange::AVCOL_RANGE_MPEG;
+            (*raw).color_trc = ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_SMPTE2084;
+            (*raw).color_primaries = ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020;
+
+            let cll_sd = ffmpeg::ffi::av_frame_new_side_data(
+                raw,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                std::mem::size_of::<AvContentLightMetadata>(),
+            );
+            assert!(!cll_sd.is_null());
+            let cll = AvContentLightMetadata {
+                max_cll: 1400,
+                max_fall: 450,
+            };
+            std::ptr::write_unaligned((*cll_sd).data as *mut AvContentLightMetadata, cll);
+
+            let mdcv_sd = ffmpeg::ffi::av_frame_new_side_data(
+                raw,
+                ffmpeg::ffi::AVFrameSideDataType::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                std::mem::size_of::<AvMasteringDisplayMetadata>(),
+            );
+            assert!(!mdcv_sd.is_null());
+            let mut mdcv: AvMasteringDisplayMetadata = std::mem::zeroed();
+            mdcv.has_luminance = 1;
+            mdcv.max_luminance = ffmpeg::ffi::AVRational {
+                num: 40_000_000,
+                den: 10_000,
+            };
+            mdcv.min_luminance = ffmpeg::ffi::AVRational { num: 50, den: 10_000 };
+            std::ptr::write_unaligned((*mdcv_sd).data as *mut AvMasteringDisplayMetadata, mdcv);
+        }
+
+        let col = dec.extract_colorimetry(&frame);
+        assert!(col.is_hdr());
+        assert_eq!(col.color_space, VideoColorSpace::Bt2020Ncl);
+        assert_eq!(col.transfer, VideoTransferFunction::Pq);
+        assert_eq!(col.primaries, VideoColorPrimaries::Bt2020);
+        assert_eq!(col.bit_depth, 10);
+        assert_eq!(col.max_cll_nits, Some(1400.0));
+        assert_eq!(col.mastering_max_nits, Some(4000.0));
+        assert_eq!(col.effective_hdr_peak_nits(1000.0), 1400.0);
+
+        // Plain frame without HDR10 side data leaves both metadata fields as None
+        let sdr = ffmpeg::util::frame::Video::new(ffmpeg::format::Pixel::YUV420P, 64, 64);
+        let sdr_col = dec.extract_colorimetry(&sdr);
+        assert_eq!(sdr_col.max_cll_nits, None);
+        assert_eq!(sdr_col.mastering_max_nits, None);
+    }
+
+    #[test]
+    fn test_vulkan_and_cuda_policy_bad_device_fallback_to_software() {
+        ffmpeg::init().expect("ffmpeg init");
+        for policy in [HwdecPolicy::Vulkan, HwdecPolicy::Cuda] {
+            let cfg = HwdecConfig::new(policy).with_device("/nonexistent_gpu_device");
+            let dec = UniversalVideoDecoder::from_codec_name_with_hw(
+                "h264",
+                Some(320),
+                Some(240),
+                None,
+                &cfg,
+            )
+            .expect("must fall back cleanly to software");
+            assert_eq!(dec.active_backend(), DecoderBackend::Software);
+            assert!(dec.fallback_reason().is_some());
+        }
     }
 }

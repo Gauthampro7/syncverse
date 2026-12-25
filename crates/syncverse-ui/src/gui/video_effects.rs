@@ -13,6 +13,12 @@ pub struct VideoColorAdjustments {
     pub saturation: f32,
     /// Gamma correction power in range [0.2, 2.5], default 1.0.
     pub gamma: f32,
+    /// FidelityFX Contrast Adaptive Sharpening (CAS) strength in range [0.0, 1.0], default 0.0.
+    pub sharpness: f32,
+    /// Stochastic debanding threshold in range [0.0, 1.0], default 0.0.
+    pub deband_threshold: f32,
+    /// Debanding triangular dither / grain amplitude in range [0.0, 1.0], default 0.0.
+    pub deband_grain: f32,
 }
 
 impl Default for VideoColorAdjustments {
@@ -23,6 +29,9 @@ impl Default for VideoColorAdjustments {
             contrast: 1.0,
             saturation: 1.0,
             gamma: 1.0,
+            sharpness: 0.0,
+            deband_threshold: 0.0,
+            deband_grain: 0.0,
         }
     }
 }
@@ -39,6 +48,9 @@ impl VideoColorAdjustments {
         self.contrast = 1.0;
         self.saturation = 1.0;
         self.gamma = 1.0;
+        self.sharpness = 0.0;
+        self.deband_threshold = 0.0;
+        self.deband_grain = 0.0;
     }
 
     /// Returns `true` if the configuration results in a bit-exact no-op identity transformation.
@@ -50,6 +62,9 @@ impl VideoColorAdjustments {
             && (self.contrast - 1.0).abs() < 0.005
             && (self.saturation - 1.0).abs() < 0.005
             && (self.gamma - 1.0).abs() < 0.005
+            && self.sharpness.abs() < 0.005
+            && self.deband_threshold.abs() < 0.005
+            && self.deband_grain.abs() < 0.005
     }
 
     /// Computes a 256-entry lookup table for the non-linear brightness, contrast, and gamma stage.
@@ -156,18 +171,33 @@ mod tests {
     fn test_video_adjustments_default_and_identity() {
         let adj = VideoColorAdjustments::default();
         assert!(!adj.enabled);
+        assert_eq!(adj.sharpness, 0.0);
+        assert_eq!(adj.deband_threshold, 0.0);
+        assert_eq!(adj.deband_grain, 0.0);
         assert!(adj.is_identity());
 
         let mut adj_enabled = VideoColorAdjustments {
             enabled: true,
-            brightness: 0.0,
-            contrast: 1.0,
-            saturation: 1.0,
-            gamma: 1.0,
+            ..Default::default()
         };
         assert!(adj_enabled.is_identity());
 
         adj_enabled.brightness = 0.1;
+        assert!(!adj_enabled.is_identity());
+        adj_enabled.reset();
+        assert!(adj_enabled.is_identity());
+
+        adj_enabled.sharpness = 0.5;
+        assert!(!adj_enabled.is_identity());
+        adj_enabled.reset();
+        assert!(adj_enabled.is_identity());
+
+        adj_enabled.deband_threshold = 0.25;
+        assert!(!adj_enabled.is_identity());
+        adj_enabled.reset();
+        assert!(adj_enabled.is_identity());
+
+        adj_enabled.deband_grain = 0.15;
         assert!(!adj_enabled.is_identity());
         adj_enabled.reset();
         assert!(adj_enabled.is_identity());
@@ -178,9 +208,7 @@ mod tests {
         let adj = VideoColorAdjustments {
             enabled: true,
             brightness: 0.1,
-            contrast: 1.0,
-            saturation: 1.0,
-            gamma: 1.0,
+            ..Default::default()
         };
         let lut = adj.compute_lut();
         // Midpoint 128 should be brighter
@@ -189,9 +217,7 @@ mod tests {
         let adj_dark = VideoColorAdjustments {
             enabled: true,
             brightness: -0.1,
-            contrast: 1.0,
-            saturation: 1.0,
-            gamma: 1.0,
+            ..Default::default()
         };
         let lut_dark = adj_dark.compute_lut();
         assert!(lut_dark[128] < 128);
@@ -201,10 +227,8 @@ mod tests {
     fn test_apply_saturation_grayscale() {
         let adj_grayscale = VideoColorAdjustments {
             enabled: true,
-            brightness: 0.0,
-            contrast: 1.0,
             saturation: 0.0,
-            gamma: 1.0,
+            ..Default::default()
         };
         let src = vec![255, 0, 0, 255]; // Pure red
         let mut dst = Vec::new();
