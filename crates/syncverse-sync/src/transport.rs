@@ -4,7 +4,7 @@
 //! `HostServer` and `ClientNode` orchestration engines for synchronized watch parties.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,8 +25,8 @@ use crate::pll::{PllCorrection, PllSpeedController, PllZone};
 use crate::timeline::RoomState;
 use crate::wire::{
     ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, PacketPayload,
-    PacketType, PeerControlAction, PeerControlPayload, PeerStatusPayload, PollStatePayload,
-    ReactionPayload, WirePacket, FLAG_BARRIER_COMMIT,
+    PacketType, PeerControlAction, PeerControlPayload, PeerStatusPayload, PlaylistStatePayload,
+    PollStatePayload, ReactionPayload, WirePacket, FLAG_BARRIER_COMMIT,
 };
 
 /// How long a peer that said `Bye` is ignored by implicit (v0.4-style) registration, so
@@ -70,6 +70,16 @@ const MAX_DATAGRAMS_PER_POLL: usize = 4096;
 
 /// Upper bound of remembered auth-failed Hello senders awaiting a reject reply.
 const MAX_PENDING_REJECTS: usize = 64;
+
+/// Binds a UDP socket on `[::]:port` (dual-stack on platforms where `IPV6_V6ONLY` defaults
+/// to `false`, such as Linux), falling back cleanly to `0.0.0.0:port` on IPv4-only systems.
+pub fn bind_dual_stack_udp(port: u16) -> std::io::Result<UdpSocket> {
+    let v6_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+    match UdpSocket::bind(v6_addr) {
+        Ok(socket) => Ok(socket),
+        Err(_) => UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+    }
+}
 
 /// Non-blocking UDP transport wrapper for watch-party synchronization.
 pub struct UdpSyncTransport {
@@ -391,6 +401,7 @@ pub struct HostServer {
     host_locked: bool,
     dj_allowlist: HashSet<String>,
     active_poll: Option<PollStatePayload>,
+    shared_playlist: Option<PlaylistStatePayload>,
     barrier: BarrierStateMachine,
     barrier_session_id: u32,
     barrier_prepare_started_at: Option<Instant>,
@@ -434,6 +445,7 @@ impl HostServer {
             host_locked: false,
             dj_allowlist: HashSet::new(),
             active_poll: None,
+            shared_playlist: None,
             barrier: BarrierStateMachine::default(),
             barrier_session_id: 0,
             barrier_prepare_started_at: None,
@@ -697,6 +709,33 @@ impl HostServer {
     /// Sets or clears the authoritative active room poll stored for late-joiner welcome replay.
     pub fn set_active_poll(&mut self, poll: Option<PollStatePayload>) {
         self.active_poll = poll;
+    }
+
+    /// Returns the authoritative shared playlist queue stored for late-joiner welcome replay, if any.
+    pub fn shared_playlist(&self) -> Option<&PlaylistStatePayload> {
+        self.shared_playlist.as_ref()
+    }
+
+    /// Sets or clears the authoritative shared playlist queue stored for late-joiner welcome replay.
+    pub fn set_shared_playlist(&mut self, playlist: Option<PlaylistStatePayload>) {
+        self.shared_playlist = playlist;
+    }
+
+    /// Broadcasts the currently stored shared playlist queue (`PlaylistState`, `0x0F`) to all
+    /// connected peers. Returns `Ok(0)` if no shared playlist is currently set.
+    pub fn broadcast_playlist_state(&mut self) -> Result<usize, SyncError> {
+        let Some(playlist) = self.shared_playlist.clone() else {
+            return Ok(0);
+        };
+        let packet = WirePacket::playlist_state(playlist);
+        let mut sent_count = 0;
+        let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        for addr in targets {
+            if self.transport.send_packet(&packet, addr).is_ok() {
+                sent_count += 1;
+            }
+        }
+        Ok(sent_count)
     }
 
     /// Stores `poll` as the authoritative active room poll and broadcasts a `PollState` (`0x0B`)
@@ -1280,6 +1319,11 @@ impl HostServer {
             self.transport.send_packet(&poll_pkt, peer_addr)?;
             sent_packets += 1;
         }
+        if let Some(ref playlist) = self.shared_playlist {
+            let playlist_pkt = WirePacket::playlist_state(playlist.clone());
+            self.transport.send_packet(&playlist_pkt, peer_addr)?;
+            sent_packets += 1;
+        }
         self.resend_barrier_prepare_to(peer_addr);
 
         let wall_ms = self.current_server_wall_ms();
@@ -1733,6 +1777,8 @@ pub struct ClientNode {
     next_chat_seq: u32,
     reactions: Vec<ReactionPayload>,
     pending_poll_states: Vec<PollStatePayload>,
+    latest_shared_playlist: Option<PlaylistStatePayload>,
+    pending_playlist_states: Vec<PlaylistStatePayload>,
     pending_host_handoff: Option<HostHandoffPayload>,
     peer_statuses: HashMap<u32, PeerStatusPayload>,
     pending_peer_statuses: Vec<PeerStatusPayload>,
@@ -1812,6 +1858,8 @@ impl ClientNode {
             next_chat_seq: 1,
             reactions: Vec::new(),
             pending_poll_states: Vec::new(),
+            latest_shared_playlist: None,
+            pending_playlist_states: Vec::new(),
             pending_host_handoff: None,
             peer_statuses: HashMap::new(),
             pending_peer_statuses: Vec::new(),
@@ -2008,6 +2056,8 @@ impl ClientNode {
         if host_restarted {
             self.host_locked = false;
             self.pending_host_handoff = None;
+            self.latest_shared_playlist = None;
+            self.pending_playlist_states.clear();
             self.filter = Rfc5905Filter::default();
             self.ntp_accepted_count = 0;
             self.probes_sent = 0;
@@ -2114,6 +2164,8 @@ impl ClientNode {
         self.latest_room_state = None;
         self.host_locked = false;
         self.pending_host_handoff = None;
+        self.latest_shared_playlist = None;
+        self.pending_playlist_states.clear();
         self.last_applied_room_state_server_ms = 0;
         self.last_applied_seek_event_id = None;
         self.filter = Rfc5905Filter::default();
@@ -2489,6 +2541,20 @@ impl ClientNode {
                             MAX_PENDING_EVENTS,
                         );
                     }
+                    PacketPayload::PlaylistState(playlist) => {
+                        let is_newer = self
+                            .latest_shared_playlist
+                            .as_ref()
+                            .is_none_or(|curr| playlist.version > curr.version);
+                        if is_newer {
+                            self.latest_shared_playlist = Some(playlist.clone());
+                            push_bounded(
+                                &mut self.pending_playlist_states,
+                                playlist.clone(),
+                                MAX_PENDING_EVENTS,
+                            );
+                        }
+                    }
                     PacketPayload::HostHandoff(handoff) => {
                         self.pending_host_handoff = Some(*handoff);
                     }
@@ -2515,6 +2581,16 @@ impl ClientNode {
     /// Drains and returns all pending authoritative `PollState` (`0x0B`) updates from the host.
     pub fn poll_poll_states(&mut self) -> Vec<PollStatePayload> {
         std::mem::take(&mut self.pending_poll_states)
+    }
+
+    /// Returns the highest-version shared playlist queue received from the host, if any.
+    pub fn latest_shared_playlist(&self) -> Option<&PlaylistStatePayload> {
+        self.latest_shared_playlist.as_ref()
+    }
+
+    /// Drains and returns all pending monotonic `PlaylistState` (`0x0F`) updates from the host.
+    pub fn poll_playlist_states(&mut self) -> Vec<PlaylistStatePayload> {
+        std::mem::take(&mut self.pending_playlist_states)
     }
 
     /// Takes the pending voluntary `HostHandoff` (`0x0C`) payload from the host, if received.
