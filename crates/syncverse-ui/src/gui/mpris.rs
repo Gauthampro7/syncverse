@@ -4,9 +4,35 @@
 //! quick-settings media controls, lock screen widgets, and multimedia keyboard keys
 //! to natively display and control Syncverse playback.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use crate::command::PlayerCommand;
+
+/// All 20 video, audio, and playlist MIME types supported by Syncverse,
+/// matching `assets/syncverse.desktop`.
+pub const SUPPORTED_MIME_TYPES: &[&str] = &[
+    "video/x-matroska",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/x-msvideo",
+    "video/mp2t",
+    "video/x-flv",
+    "video/ogg",
+    "audio/ogg",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/x-matroska",
+    "audio/flac",
+    "audio/x-flac",
+    "audio/wav",
+    "audio/x-wav",
+    "audio/aac",
+    "audio/opus",
+    "audio/x-mpegurl",
+    "application/vnd.apple.mpegurl",
+];
 
 /// Shared playback metadata and state tracked by the MPRIS D-Bus service.
 #[derive(Debug, Clone, Default)]
@@ -21,6 +47,10 @@ pub struct MprisPlaybackState {
     pub duration_us: i64,
     /// Volume ratio [0.0, 1.0].
     pub volume: f64,
+    /// Optional `file://` or HTTP URL to cover art (`mpris:artUrl`).
+    pub art_url: Option<String>,
+    /// Optional media artist / creator (`xesam:artist`).
+    pub artist: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -34,7 +64,15 @@ mod linux_mpris {
     pub const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
     pub const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
-    /// Signal payload sent from `MprisManager::update` to the background D-Bus thread.
+    /// Signal payload sent from `MprisManager` to the background D-Bus thread.
+    pub enum MprisSignal {
+        /// Emits `org.freedesktop.DBus.Properties.PropertiesChanged`.
+        Properties(MprisPropertyUpdate),
+        /// Emits `org.mpris.MediaPlayer2.Player.Seeked(position_us)`.
+        Seeked(i64),
+    }
+
+    /// Property delta payload for `PropertiesChanged`.
     pub struct MprisPropertyUpdate {
         pub status: Option<String>,
         pub metadata: Option<HashMap<String, Value<'static>>>,
@@ -48,6 +86,19 @@ mod linux_mpris {
         map.insert("mpris:length".to_string(), Value::from(st.duration_us));
         if let Ok(track_id) = ObjectPath::try_from("/org/syncverse/current_track") {
             map.insert("mpris:trackid".to_string(), Value::from(track_id));
+        }
+        if let Some(ref art_url) = st.art_url {
+            if !art_url.is_empty() {
+                map.insert("mpris:artUrl".to_string(), Value::from(art_url.clone()));
+            }
+        }
+        if let Some(ref artist) = st.artist {
+            if !artist.is_empty() {
+                map.insert(
+                    "xesam:artist".to_string(),
+                    Value::from(vec![artist.clone()]),
+                );
+            }
         }
         map
     }
@@ -91,7 +142,7 @@ mod linux_mpris {
 
         #[zbus(property)]
         fn supported_mime_types(&self) -> Vec<&str> {
-            vec!["video/mp4", "video/x-matroska", "video/webm"]
+            SUPPORTED_MIME_TYPES.to_vec()
         }
     }
 
@@ -240,7 +291,8 @@ mod linux_mpris {
 pub struct MprisManager {
     state: Arc<Mutex<MprisPlaybackState>>,
     #[cfg(target_os = "linux")]
-    notify_tx: Option<Sender<linux_mpris::MprisPropertyUpdate>>,
+    notify_tx: Option<Sender<linux_mpris::MprisSignal>>,
+    art_temp_path: Mutex<Option<PathBuf>>,
     _handle: Option<std::thread::JoinHandle<()>>,
     last_title: String,
     last_playing: Option<bool>,
@@ -258,13 +310,15 @@ impl MprisManager {
             position_us: 0,
             duration_us: 0,
             volume: 1.0,
+            art_url: None,
+            artist: None,
         }));
 
         #[cfg(target_os = "linux")]
         {
             let s_clone = state.clone();
             let (notify_tx, notify_rx) =
-                std::sync::mpsc::channel::<linux_mpris::MprisPropertyUpdate>();
+                std::sync::mpsc::channel::<linux_mpris::MprisSignal>();
             let handle = std::thread::Builder::new()
                 .name("syncverse-mpris".to_string())
                 .spawn(move || {
@@ -294,39 +348,53 @@ impl MprisManager {
                             let _ = conn.request_name(fallback_name.as_str());
                         }
 
-                        while let Ok(update) = notify_rx.recv() {
-                            let mut changed: std::collections::HashMap<
-                                &str,
-                                zbus::zvariant::Value<'static>,
-                            > = std::collections::HashMap::new();
-                            if let Some(status) = update.status {
-                                changed.insert(
-                                    "PlaybackStatus",
-                                    zbus::zvariant::Value::from(status),
-                                );
-                            }
-                            if let Some(metadata) = update.metadata {
-                                changed.insert(
-                                    "Metadata",
-                                    zbus::zvariant::Value::from(metadata),
-                                );
-                            }
-                            if let Some(volume) = update.volume {
-                                changed.insert("Volume", zbus::zvariant::Value::from(volume));
-                            }
-                            if !changed.is_empty() {
-                                let invalidated: Vec<&str> = Vec::new();
-                                let _ = conn.emit_signal(
-                                    None::<zbus::names::BusName<'_>>,
-                                    linux_mpris::MPRIS_OBJECT_PATH,
-                                    linux_mpris::DBUS_PROPERTIES_INTERFACE,
-                                    "PropertiesChanged",
-                                    &(
+                        while let Ok(signal) = notify_rx.recv() {
+                            match signal {
+                                linux_mpris::MprisSignal::Properties(update) => {
+                                    let mut changed: std::collections::HashMap<
+                                        &str,
+                                        zbus::zvariant::Value<'static>,
+                                    > = std::collections::HashMap::new();
+                                    if let Some(status) = update.status {
+                                        changed.insert(
+                                            "PlaybackStatus",
+                                            zbus::zvariant::Value::from(status),
+                                        );
+                                    }
+                                    if let Some(metadata) = update.metadata {
+                                        changed.insert(
+                                            "Metadata",
+                                            zbus::zvariant::Value::from(metadata),
+                                        );
+                                    }
+                                    if let Some(volume) = update.volume {
+                                        changed
+                                            .insert("Volume", zbus::zvariant::Value::from(volume));
+                                    }
+                                    if !changed.is_empty() {
+                                        let invalidated: Vec<&str> = Vec::new();
+                                        let _ = conn.emit_signal(
+                                            None::<zbus::names::BusName<'_>>,
+                                            linux_mpris::MPRIS_OBJECT_PATH,
+                                            linux_mpris::DBUS_PROPERTIES_INTERFACE,
+                                            "PropertiesChanged",
+                                            &(
+                                                linux_mpris::MPRIS_PLAYER_INTERFACE,
+                                                changed,
+                                                invalidated,
+                                            ),
+                                        );
+                                    }
+                                }
+                                linux_mpris::MprisSignal::Seeked(position_us) => {
+                                    let _ = conn.emit_signal(
+                                        None::<zbus::names::BusName<'_>>,
+                                        linux_mpris::MPRIS_OBJECT_PATH,
                                         linux_mpris::MPRIS_PLAYER_INTERFACE,
-                                        changed,
-                                        invalidated,
-                                    ),
-                                );
+                                        "Seeked",
+                                        &(position_us,),
+                                    );
+                                }
                             }
                         }
                     }
@@ -336,6 +404,7 @@ impl MprisManager {
             Self {
                 state,
                 notify_tx: Some(notify_tx),
+                art_temp_path: Mutex::new(None),
                 _handle: handle,
                 last_title: String::new(),
                 last_playing: None,
@@ -350,6 +419,7 @@ impl MprisManager {
             let _ = command_tx;
             Self {
                 state,
+                art_temp_path: Mutex::new(None),
                 _handle: None,
                 last_title: String::new(),
                 last_playing: None,
@@ -440,11 +510,13 @@ impl MprisManager {
                 None
             };
             if status_changed.is_some() || metadata_snapshot.is_some() || vol_opt.is_some() {
-                let _ = tx.send(linux_mpris::MprisPropertyUpdate {
-                    status: status_changed,
-                    metadata: metadata_snapshot,
-                    volume: vol_opt,
-                });
+                let _ = tx.send(linux_mpris::MprisSignal::Properties(
+                    linux_mpris::MprisPropertyUpdate {
+                        status: status_changed,
+                        metadata: metadata_snapshot,
+                        volume: vol_opt,
+                    },
+                ));
             }
         }
 
@@ -453,11 +525,119 @@ impl MprisManager {
             let _ = (status_changed, metadata_changed, volume_changed);
         }
     }
+
+    /// Writes optional cover-art image bytes to `$XDG_RUNTIME_DIR/syncverse-mpris-art.img`
+    /// (falling back to the system temp directory) so GNOME/KDE lock-screen widgets can
+    /// render `mpris:artUrl`. Passing `None` clears the artwork and removes the temp file.
+    pub fn set_cover_art_bytes(&self, bytes: Option<&[u8]>) {
+        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let art_path = base_dir.join("syncverse-mpris-art.img");
+
+        let new_art_url = match bytes {
+            Some(data) if !data.is_empty() => {
+                if std::fs::write(&art_path, data).is_ok() {
+                    if let Ok(mut guard) = self.art_temp_path.lock() {
+                        *guard = Some(art_path.clone());
+                    }
+                    Some(format!("file://{}", art_path.display()))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if let Ok(mut guard) = self.art_temp_path.lock() {
+                    if let Some(prev) = guard.take() {
+                        let _ = std::fs::remove_file(prev);
+                    }
+                }
+                None
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        let mut metadata_snapshot = None;
+
+        if let Ok(mut st) = self.state.lock() {
+            if st.art_url != new_art_url {
+                st.art_url = new_art_url;
+                #[cfg(target_os = "linux")]
+                {
+                    metadata_snapshot = Some(linux_mpris::build_metadata(&st));
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        if let (Some(ref tx), Some(metadata)) = (&self.notify_tx, metadata_snapshot) {
+            let _ = tx.send(linux_mpris::MprisSignal::Properties(
+                linux_mpris::MprisPropertyUpdate {
+                    status: None,
+                    metadata: Some(metadata),
+                    volume: None,
+                },
+            ));
+        }
+    }
+
+    /// Emits the MPRIS2 `Seeked` D-Bus signal after a seek operation completes.
+    pub fn emit_seeked(&self, position_us: i64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.position_us = position_us;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref tx) = self.notify_tx {
+            let _ = tx.send(linux_mpris::MprisSignal::Seeked(position_us));
+        }
+    }
+}
+
+impl Drop for MprisManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.art_temp_path.lock() {
+            if let Some(path) = guard.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_supported_mime_types_matches_desktop_entry() {
+        assert_eq!(SUPPORTED_MIME_TYPES.len(), 20);
+        for expected in [
+            "video/x-matroska",
+            "video/mp4",
+            "video/webm",
+            "video/quicktime",
+            "video/x-msvideo",
+            "video/mp2t",
+            "video/x-flv",
+            "video/ogg",
+            "audio/ogg",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/x-matroska",
+            "audio/flac",
+            "audio/x-flac",
+            "audio/wav",
+            "audio/x-wav",
+            "audio/aac",
+            "audio/opus",
+            "audio/x-mpegurl",
+            "application/vnd.apple.mpegurl",
+        ] {
+            assert!(
+                SUPPORTED_MIME_TYPES.contains(&expected),
+                "missing MIME type: {expected}"
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -468,6 +648,8 @@ mod tests {
             position_us: 10_000_000,
             duration_us: 600_000_000,
             volume: 0.75,
+            art_url: None,
+            artist: None,
         };
         let meta = linux_mpris::build_metadata(&state);
         match meta.get("mpris:trackid") {
@@ -476,5 +658,69 @@ mod tests {
             }
             other => panic!("expected ObjectPath for mpris:trackid, got {other:?}"),
         }
+        assert!(!meta.contains_key("mpris:artUrl"));
+        assert!(!meta.contains_key("xesam:artist"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_build_metadata_includes_art_url_and_artist() {
+        let state = MprisPlaybackState {
+            title: "Interstellar".to_string(),
+            status: "Playing".to_string(),
+            position_us: 5_000_000,
+            duration_us: 10_140_000_000,
+            volume: 0.9,
+            art_url: Some("file:///run/user/1000/syncverse-mpris-art.img".to_string()),
+            artist: Some("Hans Zimmer".to_string()),
+        };
+        let meta = linux_mpris::build_metadata(&state);
+        match meta.get("mpris:artUrl") {
+            Some(zbus::zvariant::Value::Str(url)) => {
+                assert_eq!(url.as_str(), "file:///run/user/1000/syncverse-mpris-art.img");
+            }
+            other => panic!("expected Str for mpris:artUrl, got {other:?}"),
+        }
+        assert!(meta.contains_key("xesam:artist"));
+    }
+
+    #[test]
+    fn test_mpris_playback_state_updates_and_cover_art() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut mgr = MprisManager::start(tx);
+        mgr.update("Sintel", true, 42_000, 888_000, 0.8);
+        {
+            let st = mgr.state.lock().expect("state lock");
+            assert_eq!(st.title, "Sintel");
+            assert_eq!(st.status, "Playing");
+            assert_eq!(st.position_us, 42_000_000);
+            assert_eq!(st.duration_us, 888_000_000);
+        }
+
+        mgr.emit_seeked(120_000_000);
+        {
+            let st = mgr.state.lock().expect("state lock");
+            assert_eq!(st.position_us, 120_000_000);
+        }
+
+        mgr.set_cover_art_bytes(Some(b"\x89PNG\r\n\x1a\n"));
+        let art_path = mgr
+            .art_temp_path
+            .lock()
+            .expect("art_temp_path lock")
+            .clone()
+            .expect("temp art file created");
+        assert!(art_path.exists());
+        {
+            let st = mgr.state.lock().expect("state lock");
+            assert!(st
+                .art_url
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("file://"));
+        }
+
+        drop(mgr);
+        assert!(!art_path.exists(), "cover art temp file must be cleaned up on Drop");
     }
 }

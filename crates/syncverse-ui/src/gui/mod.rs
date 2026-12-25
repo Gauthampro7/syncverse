@@ -5,6 +5,7 @@ pub mod app;
 pub mod aspect_ratio;
 pub mod controls;
 pub mod dialogs;
+pub mod discord_rpc;
 pub mod drag_drop;
 pub mod effects_dialog;
 pub mod file_dialog;
@@ -40,6 +41,7 @@ pub use dialogs::{
     SubtitleConfigDialog, SubtitleTrackItem, VideoConfigAction, VideoConfigDialog,
     VideoStreamMetadata,
 };
+pub use discord_rpc::{DiscordActivity, DiscordRichPresence};
 pub use drag_drop::{is_supported_media, DragDropHandler, SUPPORTED_EXTENSIONS};
 pub use effects_dialog::{EffectsAction, EffectsDialog, EffectsTab};
 pub use file_dialog::FileDialogManager;

@@ -1,0 +1,28 @@
+# Created using WinGet 1.6 manifest schema
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Syncverse.Syncverse
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Syncverse Project
+PublisherUrl: https://github.com/Gauthampro7/syncverse
+PublisherSupportUrl: https://github.com/Gauthampro7/syncverse/issues
+PackageName: Syncverse
+PackageUrl: https://github.com/Gauthampro7/syncverse
+License: MIT
+LicenseUrl: https://github.com/Gauthampro7/syncverse/blob/main/LICENSE
+ShortDescription: Standalone native desktop media player and long-distance synchronized watch-party platform.
+Description: >-
+  Syncverse is an open-source, ultra-efficient standalone desktop media player
+  and long-distance synchronized watch-party platform written in pure Rust.
+  It features universal media decoding, deterministic NTP + PI-PLL WAN
+  synchronization, lock-free playback pipelines, and locally persisted smart chat.
+Tags:
+  - media-player
+  - video-player
+  - audio-player
+  - watch-party
+  - sync
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
