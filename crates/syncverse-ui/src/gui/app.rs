@@ -5264,9 +5264,9 @@ impl SyncverseApp {
                     }
                     if let Some((cache_key, bmp)) = self.current_active_bitmap_subtitle(sub_pts_ms) {
                         let norm_x = (bmp.canvas_width > 0)
-                            .then(|| bmp.x as f32 / bmp.canvas_width as f32);
+                            .then_some(bmp.x as f32 / bmp.canvas_width as f32);
                         let norm_y = (bmp.canvas_height > 0)
-                            .then(|| bmp.y as f32 / bmp.canvas_height as f32);
+                            .then_some(bmp.y as f32 / bmp.canvas_height as f32);
                         self.subtitle_overlay.render_bitmap(
                             ui,
                             video_rect,
