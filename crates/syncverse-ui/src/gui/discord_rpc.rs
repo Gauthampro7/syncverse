@@ -266,7 +266,8 @@ impl DiscordRichPresence {
 
     #[cfg(not(unix))]
     fn send_activity(&mut self, activity: Option<&DiscordActivity>) {
-        let _ = (activity, &self.client_id, self.next_nonce());
+        let _nonce = self.next_nonce();
+        let _ = (activity, &self.client_id);
     }
 }
 
