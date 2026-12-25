@@ -19,10 +19,11 @@ pub use audio::{
     db_to_linear, linear_to_db, parse_r128_q78_gain_db, parse_replay_gain_db,
     parse_replay_gain_peak, soft_clip_sample, true_peak_limit_sample, unpack_opus_packet,
     unpack_pcm, unpack_vorbis_audio_packet, AudioCodec, AudioDecoder, AudioDynamicsCompressor,
-    AudioEqualizer10Band, AudioEqualizerConfig, AudioStereoPan, EqualizerPreset, LinearResampler,
-    LoudnessNormalizerConfig, OpusBandwidth, OpusMode, OpusToc, PcmFormat, ReplayGainMetadata,
-    ReplayGainMode, UniversalAudioDecoder, UniversalAudioError, VorbisIdentificationHeader,
-    WsolaTimeStretcher, BAND_FREQUENCIES, WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
+    AudioEqualizer10Band, AudioEqualizerConfig, AudioOutputMode, AudioStereoPan, EqualizerPreset,
+    LinearResampler, LoudnessNormalizerConfig, MomentaryLoudnessMeter, OpusBandwidth, OpusMode,
+    OpusToc, PcmFormat, ReplayGainMetadata, ReplayGainMode, StereoSpatializer,
+    UniversalAudioDecoder, UniversalAudioError, VorbisIdentificationHeader, WsolaTimeStretcher,
+    BAND_FREQUENCIES, WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
 };
 pub use color::{
     clamp_u8, convert_rgba_to_terminal, convert_yuv420p_to_rgba, convert_yuv420p_to_terminal,

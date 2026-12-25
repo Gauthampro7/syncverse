@@ -2,7 +2,9 @@
 //!
 //! Powered by `ffmpeg-next` (`libavcodec` and `libswresample`).
 //! Decodes all standard audio codecs: AAC, MP3, Opus, Vorbis, FLAC, AC3, E-AC3, DTS, and PCM.
-//! Normalizes all output to 48,000 Hz, 2 channels (stereo), interleaved 32-bit float samples in `[-1.0, 1.0]`.
+//! Defaults to 48,000 Hz, 2 channels (stereo), interleaved 32-bit float samples in `[-1.0, 1.0]`,
+//! and supports live switching to native Hi-Res sample-rate preservation, dialogue-boosted stereo,
+//! 5.1/7.1 surround passthrough, and mono downmix.
 
 use ffmpeg_next::codec::{decoder, Context as CodecContext, Id, Parameters};
 use ffmpeg_next::format::sample::Type;
@@ -35,12 +37,54 @@ pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000;
 /// Target audio channel count (Stereo = 2).
 pub const TARGET_AUDIO_CHANNELS: u16 = 2;
 
+/// Minimum supported output sample rate in Hertz (`8 kHz`).
+pub const MIN_AUDIO_SAMPLE_RATE: u32 = 8_000;
+
+/// Maximum supported output sample rate in Hertz (`384 kHz`).
+pub const MAX_AUDIO_SAMPLE_RATE: u32 = 384_000;
+
 /// Default ITU-R BS.775 center-channel downmix coefficient (`-3 dB` = `1 / sqrt(2)`) used when
 /// downmixing 5.1/7.1 surround streams to stereo.
 pub const DEFAULT_CENTER_MIX_LEVEL: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// Maximum supported center-channel dialogue boost multiplier (`+6 dB` = `2.0`).
 pub const MAX_CENTER_MIX_LEVEL: f64 = 2.0;
+
+/// Output channel layout mode for [`UniversalAudioDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioOutputMode {
+    /// Standard ITU-R BS.775 stereo downmix (`2` channels).
+    #[default]
+    Stereo,
+    /// Stereo downmix with a `+3 dB` center-channel boost for clear dialogue on 5.1/7.1 movies.
+    StereoDialogueBoost,
+    /// Preserves source multichannel layout (`3..=8` channels, e.g. 5.1/7.1) without downmixing to stereo.
+    SurroundPassthrough,
+    /// Clean `1`-channel mono downmix.
+    Mono,
+}
+
+/// Resolves the output FFmpeg channel layout and channel count for a given [`AudioOutputMode`]
+/// and decoded input channel layout.
+#[inline]
+fn resolve_output_layout(mode: AudioOutputMode, in_layout: ChannelLayout) -> (ChannelLayout, u16) {
+    let in_ch = in_layout.channels().max(1);
+    match mode {
+        AudioOutputMode::Stereo | AudioOutputMode::StereoDialogueBoost => {
+            (ChannelLayout::STEREO, TARGET_AUDIO_CHANNELS)
+        }
+        AudioOutputMode::Mono => (ChannelLayout::MONO, 1),
+        AudioOutputMode::SurroundPassthrough => {
+            if (3..=8).contains(&in_ch) {
+                (in_layout, in_ch as u16)
+            } else if in_ch > 8 {
+                (ChannelLayout::_7POINT1, 8)
+            } else {
+                (ChannelLayout::STEREO, TARGET_AUDIO_CHANNELS)
+            }
+        }
+    }
+}
 
 /// Strongly typed operational errors for universal audio decoding.
 #[derive(Debug, thiserror::Error)]
@@ -109,6 +153,13 @@ pub struct UniversalAudioDecoder {
     last_in_layout: Option<ChannelLayout>,
     last_in_channels: Option<u16>,
     last_in_rate: Option<u32>,
+    last_out_layout: Option<ChannelLayout>,
+    last_out_channels: Option<u16>,
+    last_out_rate: Option<u32>,
+    /// Output channel layout mode (defaults to ITU-R BS.775 stereo downmix).
+    output_mode: AudioOutputMode,
+    /// Target output sample rate (`Some(48_000)` default; `None` preserves native source rate).
+    target_sample_rate: Option<u32>,
     /// Center-channel downmix coefficient (`center_mix_level` in `libswresample`), defaulting to
     /// ITU-R BS.775 (`1 / sqrt(2)`). Values above `0.707` boost dialogue clarity on 5.1/7.1 tracks
     /// while `rematrix_maxval = 1.0` guards against clipping.
@@ -147,6 +198,11 @@ impl UniversalAudioDecoder {
             last_in_layout: None,
             last_in_channels: None,
             last_in_rate: None,
+            last_out_layout: None,
+            last_out_channels: None,
+            last_out_rate: None,
+            output_mode: AudioOutputMode::default(),
+            target_sample_rate: Some(TARGET_AUDIO_SAMPLE_RATE),
             center_mix_level: DEFAULT_CENTER_MIX_LEVEL,
             pending_skip_samples: 0,
             pending_discard_padding: 0,
@@ -224,6 +280,11 @@ impl UniversalAudioDecoder {
             last_in_layout: None,
             last_in_channels: None,
             last_in_rate: None,
+            last_out_layout: None,
+            last_out_channels: None,
+            last_out_rate: None,
+            output_mode: AudioOutputMode::default(),
+            target_sample_rate: Some(TARGET_AUDIO_SAMPLE_RATE),
             center_mix_level: DEFAULT_CENTER_MIX_LEVEL,
             pending_skip_samples: 0,
             pending_discard_padding: 0,
@@ -301,14 +362,105 @@ impl UniversalAudioDecoder {
         }
     }
 
+    /// Returns the active output channel layout mode.
+    #[inline]
+    pub fn output_mode(&self) -> AudioOutputMode {
+        self.output_mode
+    }
+
+    /// Updates the output channel layout mode (`Stereo`, `StereoDialogueBoost`,
+    /// `SurroundPassthrough`, or `Mono`).
+    ///
+    /// Invalidates the cached `libswresample` context so live switching takes effect immediately
+    /// on the next decoded frame.
+    pub fn set_output_mode(&mut self, mode: AudioOutputMode) {
+        if self.output_mode != mode {
+            self.output_mode = mode;
+            self.resampler = None;
+            self.last_out_layout = None;
+            self.last_out_channels = None;
+        }
+    }
+
+    /// Returns the configured target output sample rate, or `None` when native Hi-Res sample-rate
+    /// preservation is active. Defaults to `Some(48_000)`.
+    #[inline]
+    pub fn target_sample_rate(&self) -> Option<u32> {
+        self.target_sample_rate
+    }
+
+    /// Configures the target output sample rate.
+    ///
+    /// - `Some(rate)` resamples all audio to `rate` clamped to `8_000..=384_000` Hz.
+    /// - `None` enables native Hi-Res mode, preserving the stream's native sample rate
+    ///   (clamped safely to `8_000..=384_000` Hz, e.g. 44.1 / 48 / 88.2 / 96 / 192 kHz FLAC/PCM)
+    ///   without lossy resampling.
+    ///
+    /// Invalidates the cached `libswresample` context so changes take effect immediately.
+    pub fn set_target_sample_rate(&mut self, rate: Option<u32>) {
+        let normalized = rate.map(|r| r.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE));
+        if self.target_sample_rate != normalized {
+            if self.anchored {
+                self.base_pts_us = self.expected_pts_us();
+                self.samples_since_anchor = 0;
+            }
+            self.target_sample_rate = normalized;
+            self.resampler = None;
+            self.last_out_rate = None;
+        }
+    }
+
+    /// Returns the detected source stream sample rate in Hz (falls back to the decoder context rate).
+    #[inline]
+    pub fn source_sample_rate(&self) -> u32 {
+        self.last_in_rate.unwrap_or_else(|| self.decoder.rate())
+    }
+
+    /// Returns the detected source stream channel count (falls back to the decoder context count).
+    #[inline]
+    pub fn source_channels(&self) -> u16 {
+        self.last_in_channels
+            .unwrap_or_else(|| self.decoder.channels())
+    }
+
+    /// Resolves the effective output sample rate in Hz for an input frame rate `in_rate`.
+    #[inline]
+    fn effective_output_rate(&self, in_rate: u32) -> u32 {
+        match self.target_sample_rate {
+            Some(r) => r.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE),
+            None => in_rate.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE),
+        }
+    }
+
+    /// Returns the active output sample rate used for sample-accurate clock progression.
+    #[inline]
+    fn active_output_rate(&self) -> u32 {
+        if let Some(r) = self.last_out_rate {
+            return r.max(MIN_AUDIO_SAMPLE_RATE);
+        }
+        let fallback_in = self.source_sample_rate().max(MIN_AUDIO_SAMPLE_RATE);
+        self.effective_output_rate(fallback_in)
+    }
+
+    /// Returns the effective `center_mix_level` for the current [`AudioOutputMode`].
+    #[inline]
+    fn effective_center_mix_level(&self) -> f64 {
+        match self.output_mode {
+            AudioOutputMode::StereoDialogueBoost => {
+                (self.center_mix_level * std::f64::consts::SQRT_2).min(MAX_CENTER_MIX_LEVEL)
+            }
+            _ => self.center_mix_level,
+        }
+    }
+
     /// Maximum tolerated drift (in microseconds) before re-anchoring the continuous sample clock.
     const CONTINUITY_REANCHOR_THRESHOLD_US: i64 = 2_000;
 
     /// Computes the expected continuous sample clock timestamp in microseconds.
     #[inline]
     fn expected_pts_us(&self) -> i64 {
-        let delta_us = ((self.samples_since_anchor as i128 * 1_000_000)
-            / TARGET_AUDIO_SAMPLE_RATE as i128) as i64;
+        let rate = self.active_output_rate() as i128;
+        let delta_us = ((self.samples_since_anchor as i128 * 1_000_000) / rate) as i64;
         self.base_pts_us.saturating_add(delta_us)
     }
 
@@ -423,6 +575,9 @@ impl UniversalAudioDecoder {
         self.last_in_layout = None;
         self.last_in_channels = None;
         self.last_in_rate = None;
+        self.last_out_layout = None;
+        self.last_out_channels = None;
+        self.last_out_rate = None;
         self.anchored = false;
         self.base_pts_us = 0;
         self.samples_since_anchor = 0;
@@ -447,20 +602,23 @@ impl UniversalAudioDecoder {
         }
 
         // Flush resampler internal delay buffer if active
+        let flush_dst_layout = self.last_out_layout.unwrap_or(ChannelLayout::STEREO);
+        let flush_dst_channels = self.last_out_channels.unwrap_or(TARGET_AUDIO_CHANNELS);
+        let flush_dst_rate = self.active_output_rate();
         if let Some(ref mut resampler) = self.resampler {
             if let Some(delay) = resampler.delay() {
                 if delay.output > 0 {
                     let delay_samples = delay.output as usize;
                     let dst_format = Sample::F32(Type::Packed);
-                    let dst_layout = ChannelLayout::STEREO;
-                    let mut flush_frame = AudioFrame::new(dst_format, delay_samples, dst_layout);
-                    flush_frame.set_rate(TARGET_AUDIO_SAMPLE_RATE);
+                    let mut flush_frame =
+                        AudioFrame::new(dst_format, delay_samples, flush_dst_layout);
+                    flush_frame.set_rate(flush_dst_rate);
 
                     if resampler.flush(&mut flush_frame).is_ok() && flush_frame.samples() > 0 {
                         let flushed_samples_count = flush_frame.samples();
                         let plane = flush_frame.plane::<f32>(0);
                         let expected_floats =
-                            flushed_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
+                            flushed_samples_count.saturating_mul(flush_dst_channels as usize);
                         let active_plane = &plane[..expected_floats.min(plane.len())];
                         let samples: Vec<f32> = active_plane
                             .iter()
@@ -471,8 +629,8 @@ impl UniversalAudioDecoder {
                         self.samples_since_anchor += flushed_samples_count as u64;
 
                         if let Ok(pcm_frame) = AudioFramePCM::new(
-                            TARGET_AUDIO_SAMPLE_RATE,
-                            TARGET_AUDIO_CHANNELS,
+                            flush_dst_rate,
+                            flush_dst_channels,
                             pts_ms,
                             samples,
                         ) {
@@ -489,10 +647,11 @@ impl UniversalAudioDecoder {
         Ok(output_frames)
     }
 
-    /// Resamples a decoded raw frame into standardized 48kHz stereo f32 and packages into `AudioFramePCM`.
+    /// Resamples a decoded raw frame into the configured output layout and sample rate
+    /// (default: 48 kHz stereo f32) and packages it into `AudioFramePCM`.
     ///
-    /// Automatically re-initializes the `libswresample` context whenever `frame.format()`,
-    /// `frame.rate()`, `frame.channel_layout()`, or `frame.channels()` changes mid-stream.
+    /// Automatically re-initializes the `libswresample` context whenever input or target
+    /// format, sample rate, channel layout, or channel count changes mid-stream.
     /// Returns `Ok(None)` when the input frame has zero samples or the resampler buffers a small
     /// priming frame without emitting output samples yet.
     fn process_and_resample(
@@ -568,19 +727,36 @@ impl UniversalAudioDecoder {
         }
 
         let dst_format = Sample::F32(Type::Packed);
-        let dst_layout = ChannelLayout::STEREO;
-        let dst_rate = TARGET_AUDIO_SAMPLE_RATE;
+        let (dst_layout, dst_channels) = resolve_output_layout(self.output_mode, in_layout);
+        let dst_rate = self.effective_output_rate(in_rate);
 
-        // Reconfigure resampler if input format, channel layout, channel count, or sampling rate changed
+        // Preserve continuous sample-clock PTS if the effective output rate changes mid-stream.
+        if let Some(prev_out_rate) = self.last_out_rate {
+            if prev_out_rate != dst_rate && self.anchored {
+                self.base_pts_us = self.expected_pts_us();
+                self.samples_since_anchor = 0;
+            }
+        }
+
+        // Reconfigure resampler if input or output format, layout, channel count, or rate changed
         let needs_new_resampler = match (
             &self.resampler,
             self.last_in_format,
             self.last_in_layout,
             self.last_in_channels,
             self.last_in_rate,
+            self.last_out_layout,
+            self.last_out_channels,
+            self.last_out_rate,
         ) {
-            (Some(_), Some(f), Some(l), Some(c), Some(r)) => {
-                f != in_format || l != in_layout || c != in_channels || r != in_rate
+            (Some(_), Some(f), Some(l), Some(c), Some(r), Some(ol), Some(oc), Some(or_)) => {
+                f != in_format
+                    || l != in_layout
+                    || c != in_channels
+                    || r != in_rate
+                    || ol != dst_layout
+                    || oc != dst_channels
+                    || or_ != dst_rate
             }
             _ => true,
         };
@@ -595,31 +771,38 @@ impl UniversalAudioDecoder {
                 dst_layout,
                 dst_rate,
             )?;
-            // Configure ITU-R BS.775 / dialogue-boosted downmix matrix with clipping guard
-            // (`rematrix_maxval = 1.0`, `center_mix_level = self.center_mix_level`) and re-init
-            // SwrContext so 5.1/7.1 -> 2.0 downmixes preserve dialogue clarity without clipping.
-            // SAFETY: `swr.as_mut_ptr()` is a valid initialized `SwrContext` owned by `swr`;
-            // option names are static NUL-terminated C strings and `swr_init` re-initializes the
-            // matrix in place.
-            unsafe {
-                let raw_swr = swr.as_mut_ptr();
-                if !raw_swr.is_null() {
-                    let obj = raw_swr as *mut std::os::raw::c_void;
-                    let _ = ffmpeg_next::ffi::av_opt_set_double(
-                        obj,
-                        c"rematrix_maxval".as_ptr(),
-                        1.0,
-                        0,
-                    );
-                    let _ = ffmpeg_next::ffi::av_opt_set_double(
-                        obj,
-                        c"center_mix_level".as_ptr(),
-                        self.center_mix_level,
-                        0,
-                    );
-                    let init_ret = ffmpeg_next::ffi::swr_init(raw_swr);
-                    if init_ret < 0 {
-                        return Err(UniversalAudioError::Ffmpeg(FfmpegError::from(init_ret)));
+            let apply_downmix_matrix = matches!(
+                self.output_mode,
+                AudioOutputMode::Stereo | AudioOutputMode::StereoDialogueBoost
+            ) || (in_channels > dst_channels && dst_channels <= 2);
+            if apply_downmix_matrix {
+                let effective_center = self.effective_center_mix_level();
+                // Configure ITU-R BS.775 / dialogue-boosted downmix matrix with clipping guard
+                // (`rematrix_maxval = 1.0`, `center_mix_level = effective_center`) and re-init
+                // SwrContext so 5.1/7.1 -> 2.0/1.0 downmixes preserve dialogue clarity without clipping.
+                // SAFETY: `swr.as_mut_ptr()` is a valid initialized `SwrContext` owned by `swr`;
+                // option names are static NUL-terminated C strings and `swr_init` re-initializes the
+                // matrix in place.
+                unsafe {
+                    let raw_swr = swr.as_mut_ptr();
+                    if !raw_swr.is_null() {
+                        let obj = raw_swr as *mut std::os::raw::c_void;
+                        let _ = ffmpeg_next::ffi::av_opt_set_double(
+                            obj,
+                            c"rematrix_maxval".as_ptr(),
+                            1.0,
+                            0,
+                        );
+                        let _ = ffmpeg_next::ffi::av_opt_set_double(
+                            obj,
+                            c"center_mix_level".as_ptr(),
+                            effective_center,
+                            0,
+                        );
+                        let init_ret = ffmpeg_next::ffi::swr_init(raw_swr);
+                        if init_ret < 0 {
+                            return Err(UniversalAudioError::Ffmpeg(FfmpegError::from(init_ret)));
+                        }
                     }
                 }
             }
@@ -628,6 +811,9 @@ impl UniversalAudioDecoder {
             self.last_in_layout = Some(in_layout);
             self.last_in_channels = Some(in_channels);
             self.last_in_rate = Some(in_rate);
+            self.last_out_layout = Some(dst_layout);
+            self.last_out_channels = Some(dst_channels);
+            self.last_out_rate = Some(dst_rate);
         }
 
         let resampler = self.resampler.as_mut().expect("resampler initialized");
@@ -640,59 +826,57 @@ impl UniversalAudioDecoder {
         }
 
         let plane = out_frame.plane::<f32>(0);
-        let expected_floats = out_samples_count.saturating_mul(TARGET_AUDIO_CHANNELS as usize);
+        let expected_floats = out_samples_count.saturating_mul(dst_channels as usize);
         let active_plane = &plane[..expected_floats.min(plane.len())];
         let mut samples: Vec<f32> = active_plane
             .iter()
             .map(|&s| limit_decoded_sample(s))
             .collect();
 
-        let mut remaining_frames = samples.len() / (TARGET_AUDIO_CHANNELS as usize);
+        let mut remaining_frames = samples.len() / (dst_channels as usize);
         let mut trimmed_leading_frames: u64 = 0;
 
-        // Apply Opus/AAC gapless leading sample trim (`skip_samples` scaled from `in_rate` to 48 kHz).
+        // Apply Opus/AAC gapless leading sample trim (`skip_samples` scaled from `in_rate` to `dst_rate`).
         if self.pending_skip_samples > 0 && remaining_frames > 0 {
-            let skip_out_total = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+            let skip_out_total = if in_rate == dst_rate {
                 self.pending_skip_samples
             } else {
-                ((self.pending_skip_samples as u128 * TARGET_AUDIO_SAMPLE_RATE as u128
-                    + (in_rate as u128 / 2))
+                ((self.pending_skip_samples as u128 * dst_rate as u128 + (in_rate as u128 / 2))
                     / in_rate.max(1) as u128) as u64
             };
             let to_skip = (skip_out_total as usize).min(remaining_frames);
             if to_skip > 0 {
-                samples.drain(..to_skip * (TARGET_AUDIO_CHANNELS as usize));
+                samples.drain(..to_skip * (dst_channels as usize));
                 remaining_frames -= to_skip;
                 trimmed_leading_frames = to_skip as u64;
-                let consumed_in = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                let consumed_in = if in_rate == dst_rate {
                     to_skip as u64
                 } else {
-                    ((to_skip as u128 * in_rate as u128 + (TARGET_AUDIO_SAMPLE_RATE as u128 / 2))
-                        / TARGET_AUDIO_SAMPLE_RATE as u128) as u64
+                    ((to_skip as u128 * in_rate as u128 + (dst_rate as u128 / 2))
+                        / dst_rate as u128) as u64
                 };
                 self.pending_skip_samples = self.pending_skip_samples.saturating_sub(consumed_in);
             }
         }
 
-        // Apply Opus/AAC gapless trailing sample discard (`discard_padding` scaled to 48 kHz).
+        // Apply Opus/AAC gapless trailing sample discard (`discard_padding` scaled to `dst_rate`).
         if self.pending_discard_padding > 0 && remaining_frames > 0 {
-            let discard_out_total = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+            let discard_out_total = if in_rate == dst_rate {
                 self.pending_discard_padding
             } else {
-                ((self.pending_discard_padding as u128 * TARGET_AUDIO_SAMPLE_RATE as u128
+                ((self.pending_discard_padding as u128 * dst_rate as u128
                     + (in_rate as u128 / 2))
                     / in_rate.max(1) as u128) as u64
             };
             let to_discard = (discard_out_total as usize).min(remaining_frames);
             if to_discard > 0 {
                 remaining_frames -= to_discard;
-                samples.truncate(remaining_frames * (TARGET_AUDIO_CHANNELS as usize));
-                let consumed_in = if in_rate == TARGET_AUDIO_SAMPLE_RATE {
+                samples.truncate(remaining_frames * (dst_channels as usize));
+                let consumed_in = if in_rate == dst_rate {
                     to_discard as u64
                 } else {
-                    ((to_discard as u128 * in_rate as u128
-                        + (TARGET_AUDIO_SAMPLE_RATE as u128 / 2))
-                        / TARGET_AUDIO_SAMPLE_RATE as u128) as u64
+                    ((to_discard as u128 * in_rate as u128 + (dst_rate as u128 / 2))
+                        / dst_rate as u128) as u64
                 };
                 self.pending_discard_padding =
                     self.pending_discard_padding.saturating_sub(consumed_in);
@@ -709,14 +893,9 @@ impl UniversalAudioDecoder {
         let frame_pts_ms = (frame_pts_us.max(0) / 1000) as u64;
         self.samples_since_anchor += remaining_frames as u64;
 
-        AudioFramePCM::new(
-            TARGET_AUDIO_SAMPLE_RATE,
-            TARGET_AUDIO_CHANNELS,
-            frame_pts_ms,
-            samples,
-        )
-        .map(Some)
-        .map_err(UniversalAudioError::Frame)
+        AudioFramePCM::new(dst_rate, dst_channels, frame_pts_ms, samples)
+            .map(Some)
+            .map_err(UniversalAudioError::Frame)
     }
 }
 
