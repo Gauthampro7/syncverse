@@ -1,4 +1,47 @@
-//! Real-time video picture adjustments (brightness, contrast, saturation, gamma) with LUT acceleration.
+//! Real-time video picture adjustments (brightness, contrast, saturation, gamma, scaling) with LUT acceleration.
+
+/// GPU texture upscaling filter mode for planar video presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoScalingFilter {
+    /// Default hardware single-tap bilinear filtering (zero extra GPU cost).
+    #[default]
+    Bilinear,
+    /// Single-pass 5-tap optimized bilinear-fetched Catmull-Rom bicubic luma upscaler
+    /// for sharp upscaling (e.g. anime / 720p→4K) without extra render passes.
+    BicubicCatmullRom,
+}
+
+impl VideoScalingFilter {
+    /// All supported GPU video scaling filters in UI display order.
+    pub const ALL: [Self; 2] = [Self::Bilinear, Self::BicubicCatmullRom];
+
+    /// Human-readable display label for menus and picture-adjustment controls.
+    #[inline]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Bilinear => "Bilinear (Fast)",
+            Self::BicubicCatmullRom => "Catmull-Rom Bicubic (Sharp)",
+        }
+    }
+
+    /// Returns the WGSL uniform scalar discriminant (`0.0` = Bilinear, `1.0` = Catmull-Rom Bicubic).
+    #[inline]
+    pub const fn as_shader_f32(self) -> f32 {
+        match self {
+            Self::Bilinear => 0.0,
+            Self::BicubicCatmullRom => 1.0,
+        }
+    }
+
+    /// Returns the integer uniform discriminant (`0` = Bilinear, `1` = Catmull-Rom Bicubic).
+    #[inline]
+    pub const fn as_shader_u32(self) -> u32 {
+        match self {
+            Self::Bilinear => 0,
+            Self::BicubicCatmullRom => 1,
+        }
+    }
+}
 
 /// Real-time video picture color adjustments.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,6 +62,8 @@ pub struct VideoColorAdjustments {
     pub deband_threshold: f32,
     /// Debanding triangular dither / grain amplitude in range [0.0, 1.0], default 0.0.
     pub deband_grain: f32,
+    /// GPU texture upscaling filter mode, default [`VideoScalingFilter::Bilinear`].
+    pub scaling_filter: VideoScalingFilter,
 }
 
 impl Default for VideoColorAdjustments {
@@ -32,6 +77,7 @@ impl Default for VideoColorAdjustments {
             sharpness: 0.0,
             deband_threshold: 0.0,
             deband_grain: 0.0,
+            scaling_filter: VideoScalingFilter::Bilinear,
         }
     }
 }
@@ -42,7 +88,7 @@ impl VideoColorAdjustments {
         Self::default()
     }
 
-    /// Resets all adjustment sliders to their neutral identity values.
+    /// Resets all adjustment sliders and scaling filters to their neutral identity values.
     pub fn reset(&mut self) {
         self.brightness = 0.0;
         self.contrast = 1.0;
@@ -51,6 +97,7 @@ impl VideoColorAdjustments {
         self.sharpness = 0.0;
         self.deband_threshold = 0.0;
         self.deband_grain = 0.0;
+        self.scaling_filter = VideoScalingFilter::Bilinear;
     }
 
     /// Returns `true` if the configuration results in a bit-exact no-op identity transformation.
@@ -65,6 +112,7 @@ impl VideoColorAdjustments {
             && self.sharpness.abs() < 0.005
             && self.deband_threshold.abs() < 0.005
             && self.deband_grain.abs() < 0.005
+            && self.scaling_filter == VideoScalingFilter::Bilinear
     }
 
     /// Computes a 256-entry lookup table for the non-linear brightness, contrast, and gamma stage.
@@ -200,6 +248,12 @@ mod tests {
         adj_enabled.deband_grain = 0.15;
         assert!(!adj_enabled.is_identity());
         adj_enabled.reset();
+        assert!(adj_enabled.is_identity());
+
+        adj_enabled.scaling_filter = VideoScalingFilter::BicubicCatmullRom;
+        assert!(!adj_enabled.is_identity());
+        adj_enabled.reset();
+        assert_eq!(adj_enabled.scaling_filter, VideoScalingFilter::Bilinear);
         assert!(adj_enabled.is_identity());
     }
 
