@@ -15,7 +15,10 @@ use syncverse_codecs::{VideoFramePlanar, VideoFrameRGBA};
 use crate::command::PlayerCommand;
 use crate::event::{SubtitleBitmapCue, TrackSubtitleEvent, UiEvent};
 use crate::gui::controls::{ControlsBarAction, ControlsBarState, PlaybackControlsBar};
-use crate::gui::dialogs::{AboutDialog, ConnectPartyDialog, HostPartyDialog, ShortcutsDialog};
+use crate::gui::dialogs::{
+    validate_stream_url, AboutDialog, ConnectPartyDialog, HostPartyDialog, OpenUrlDialog,
+    ShortcutsDialog,
+};
 use crate::gui::drag_drop::{DragDropHandler, DroppedFileAction};
 use crate::gui::file_dialog::FileDialogManager;
 use crate::gui::recent_files::RecentFilesManager;
@@ -120,6 +123,7 @@ pub struct SyncverseApp {
     recent_files: RecentFilesManager,
     host_dialog: HostPartyDialog,
     connect_dialog: ConnectPartyDialog,
+    open_url_dialog: OpenUrlDialog,
     shortcuts_dialog: ShortcutsDialog,
     about_dialog: AboutDialog,
     exchange: Arc<TripleBufferSnapshotExchange>,
@@ -229,6 +233,7 @@ impl Default for SyncverseApp {
             recent_files: RecentFilesManager::load(),
             host_dialog: HostPartyDialog::default(),
             connect_dialog: ConnectPartyDialog::default(),
+            open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
             about_dialog: AboutDialog::default(),
             exchange,
@@ -492,6 +497,7 @@ impl SyncverseApp {
             recent_files: RecentFilesManager::load(),
             host_dialog: HostPartyDialog::default(),
             connect_dialog: ConnectPartyDialog::default(),
+            open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
             about_dialog: AboutDialog::default(),
             exchange,
@@ -651,6 +657,7 @@ impl SyncverseApp {
             recent_files: RecentFilesManager::load(),
             host_dialog: HostPartyDialog::default(),
             connect_dialog: ConnectPartyDialog::default(),
+            open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
             about_dialog: AboutDialog::default(),
             exchange,
@@ -745,6 +752,7 @@ impl SyncverseApp {
     pub fn is_any_modal_open(&self) -> bool {
         self.host_dialog.is_open
             || self.connect_dialog.is_open
+            || self.open_url_dialog.is_open
             || self.shortcuts_dialog.is_open
             || self.about_dialog.is_open
             || self.controls_state.audio_dialog.is_open
@@ -755,6 +763,16 @@ impl SyncverseApp {
             || self.effects_dialog.is_open
             || self.jump_time_dialog.is_open
             || self.preferences_dialog.is_open
+    }
+
+    /// Returns a reference to the Open Network Stream URL dialog.
+    pub fn open_url_dialog(&self) -> &OpenUrlDialog {
+        &self.open_url_dialog
+    }
+
+    /// Returns a mutable reference to the Open Network Stream URL dialog.
+    pub fn open_url_dialog_mut(&mut self) -> &mut OpenUrlDialog {
+        &mut self.open_url_dialog
     }
 
     /// Returns `true` if Mini-Player / Always-On-Top PiP mode is currently active.
@@ -2856,6 +2874,8 @@ impl SyncverseApp {
                 self.controls_state.subtitle_dialog.close();
             } else if self.controls_state.audio_dialog.is_open {
                 self.controls_state.audio_dialog.close();
+            } else if self.open_url_dialog.is_open {
+                self.open_url_dialog.close();
             } else if self.connect_dialog.is_open {
                 self.connect_dialog.is_open = false;
             } else if self.host_dialog.is_open {
@@ -2924,6 +2944,9 @@ impl SyncverseApp {
             }
             if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::O)) {
                 self.file_dialog.open_file_dialog();
+            }
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::U)) {
+                self.open_url_dialog.open();
             }
             if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::O)) {
                 self.file_dialog.open_add_to_playlist_dialog();
@@ -3059,6 +3082,14 @@ impl SyncverseApp {
                     let trimmed = text.trim().trim_matches('"').trim_matches('\'');
                     if trimmed.starts_with("syncverse://") {
                         self.open_connect_with_invite(trimmed, now);
+                    } else if let Ok(stream_url) = validate_stream_url(trimmed) {
+                        let _ = self
+                            .command_tx
+                            .send(PlayerCommand::OpenFile(PathBuf::from(&stream_url)));
+                        self.osd_overlay.show_notification(
+                            format!("Opening network stream: {}", stream_url),
+                            now,
+                        );
                     } else if !trimmed.is_empty() {
                         let unescaped = if let Some(after) = trimmed.strip_prefix("file://") {
                             let path_part = after.strip_prefix("localhost").unwrap_or(after);
@@ -3819,6 +3850,10 @@ impl SyncverseApp {
                             ui.close();
                             self.file_dialog.open_file_dialog();
                         }
+                        if ui.button("🌐 Open Network URL... (Ctrl+U)").clicked() {
+                            ui.close();
+                            self.open_url_dialog.open();
+                        }
                         if ui.button("Add to Queue... (Ctrl+Shift+O)").clicked() {
                             ui.close();
                             self.pending_queue_play_next = false;
@@ -3851,6 +3886,14 @@ impl SyncverseApp {
                                 let trimmed = text.trim().trim_matches('"').trim_matches('\'');
                                 if trimmed.starts_with("syncverse://") {
                                     self.open_connect_with_invite(trimmed, now);
+                                } else if let Ok(stream_url) = validate_stream_url(trimmed) {
+                                    let _ = self
+                                        .command_tx
+                                        .send(PlayerCommand::OpenFile(PathBuf::from(&stream_url)));
+                                    self.osd_overlay.show_notification(
+                                        format!("Opening network stream: {}", stream_url),
+                                        now,
+                                    );
                                 } else if !trimmed.is_empty() {
                                     let unescaped = if let Some(after) = trimmed.strip_prefix("file://") {
                                         let path_part = after.strip_prefix("localhost").unwrap_or(after);
@@ -5402,6 +5445,13 @@ impl SyncverseApp {
         // 12. Modal Dialogs
         self.host_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
         self.connect_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
+        if let Some(url) =
+            self.open_url_dialog
+                .show(&ctx, self.cached_clipboard.as_deref(), &self.command_tx)
+        {
+            self.osd_overlay
+                .show_notification(format!("Opening network stream: {}", url), now);
+        }
         self.shortcuts_dialog.show(&ctx);
         self.about_dialog.show(&ctx);
 
