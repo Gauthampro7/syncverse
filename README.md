@@ -26,6 +26,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Subtitles & Language Automation**: MKV embedded font extraction & full ASS styling, 2-tap subtitle sync, preferred audio/subtitle language rules, and auto-next-episode.
   - **Watch-Party Governance**: Host DJ lock (`/dj`), authoritative polls (`/poll close`), and voluntary `/transfer-host`.
   - **Desktop UX & Diagnostics**: Themes & UI zoom, draggable A–B repeat handles, `syncverse --diagnose` system check, and a Windows WinGet manifest.
+- **v1.2.0 Relay, Streaming & Sync Resilience Upgrades**:
+  - **Self-Hostable Pure-Rust UDP Relay**: Run `syncverse relay --bind [::]:18243` and share `?relay=` invite links for 100% connectivity across mobile hotspots and dual-CGNAT ISPs, forwarding opaque **ChaCha20-Poly1305** E2EE packets without inspecting room traffic.
+  - **HTTP(S) / HLS (`.m3u8`) / DASH Network Streaming**: Open network streams directly via <kbd>Ctrl</kbd> + <kbd>U</kbd> with automatic reconnect and instant cancellation.
+  - **Synchronized Shared Playlist Queue**: Host-authoritative room queue with `media_hash` matching so peers stay aligned across multi-file watch parties.
+  - **Dual-Stack IPv6 & PCP (RFC 6887)**: Cross-platform dual-stack IPv6 sockets and Port Control Protocol firewall pinholes alongside UPnP/NAT-PMP.
+  - **Decoupled Sync Worker**: Dedicated `syncverse-sync-worker` thread and non-blocking DNS resolution for jitter-free NTP/PLL synchronization.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -97,6 +103,7 @@ syncverse play ~/Videos/movie.mkv --terminal
 | **Loop current file** | — | <kbd>L</kbd> |
 | **Fullscreen Toggle** | Double-click viewport | <kbd>F</kbd>, <kbd>F11</kbd> or <kbd>Alt</kbd> + <kbd>Enter</kbd>; <kbd>Esc</kbd> leaves fullscreen |
 | **Open File Dialog** | `File -> Open File` | <kbd>Ctrl</kbd> + <kbd>O</kbd> |
+| **Open Network Stream (HTTP/HLS/DASH)** | `File -> Open Stream URL...` | <kbd>Ctrl</kbd> + <kbd>U</kbd> |
 | **Add files to queue** | `File -> Add Files to Playlist` | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>O</kbd> |
 | **Open path from clipboard** | `File -> Open Path from Clipboard` | <kbd>Ctrl</kbd> + <kbd>V</kbd> |
 | **Queue dialog** | — | <kbd>Ctrl</kbd> + <kbd>L</kbd> |
@@ -137,13 +144,13 @@ In the sidebar and OSD status bar, a real-time badge reports sync health:
 - 🟡 **`● DRIFT`** (Amber): Phase error between $15\text{ms}$ and $1500\text{ms}$. PI PLL micro-speed steering is actively nudging playback speed ($0.96\times \dots 1.04\times$) smoothly without pitch changes or stutter.
 - 🔴 **`● SEEK`** (Red): Phase error $> 1500\text{ms}$. Automatic hard seek triggered to re-align immediately with the room reference timeline.
 
-### NAT Traversal & Room Resilience
-Syncverse runs watch parties directly peer-to-peer over UDP without a central relay server:
-1. **UPnP / NAT-PMP Port Mapping**: When hosting a room, Syncverse can ask your router via UPnP IGD or NAT-PMP to forward the room UDP port automatically. If your router does not support UPnP/NAT-PMP, forward the UDP port manually on your router.
+### NAT Traversal, UDP Relay & Room Resilience
+Syncverse runs watch parties directly peer-to-peer over dual-stack IPv4/IPv6 UDP when possible, with an optional self-hostable relay for strict NAT environments:
+1. **UPnP / NAT-PMP / PCP (RFC 6887) Port Mapping**: When hosting a room, Syncverse can ask your router via UPnP IGD, NAT-PMP, or PCP (including IPv6 firewall pinholes) to forward the room UDP port automatically. If your router does not support automatic mapping, forward the UDP port manually.
 2. **STUN Public Address Discovery (Opt-in)**: In the Host/Connect dialogs, click **Detect public address** to query STUN (`stun.l.google.com:19302` and `stun.cloudflare.com:3478`). No third-party STUN server is contacted unless you click that button. It reports your public `ip:port` and NAT type (`Open`, `EndpointIndependent`, or `Symmetric`).
 3. **UDP Hole Punching**: When both peers share their public `ip:port`, either side can trigger a punch packet on the same room UDP socket to open the NAT mapping so normal watch-party traffic flows through.
-4. **Symmetric NAT Limitation**: If **both** the host and the client sit behind Symmetric NAT (or carrier-grade NAT that randomises ports per destination), direct UDP hole punching cannot succeed without a relay server, and Syncverse does not ship a relay. In that case, use manual port forwarding on at least one side or a VPN/overlay network.
-5. **Room Resilience**: Connections use an explicit `Hello` / `HelloAck` handshake, periodic heartbeats, host-loss detection, automatic reconnect with backoff, and clean `Bye` on exit. The sidebar shows live connection status (`Connecting`, `Connected`, `Reconnecting`, `Failed`, `Closed`).
+4. **Self-Hostable Pure-Rust UDP Relay (Dual-CGNAT & Mobile Hotspots)**: If **both** the host and the client sit behind Symmetric NAT, mobile hotspots, or carrier-grade NAT, run `syncverse relay --bind [::]:18243` on any reachable host and share a `?relay=` invite link. The relay forwards opaque **ChaCha20-Poly1305** end-to-end encrypted datagrams without decrypting room traffic, guaranteeing 100% connectivity without third-party SaaS relays or VPN setup.
+5. **Room Resilience & Decoupled Sync**: Connections use an explicit `Hello` / `HelloAck` handshake, periodic heartbeats, host-loss detection, automatic reconnect with backoff, and clean `Bye` on exit. NTP/PLL sync runs on a dedicated `syncverse-sync-worker` thread with non-blocking DNS resolution. The sidebar shows live connection status (`Connecting`, `Connected`, `Reconnecting`, `Failed`, `Closed`).
 
 ---
 
@@ -207,6 +214,9 @@ syncverse chat query "awesome solo"
 # Export local binary chat log to Markdown, JSON, or plain text:
 syncverse chat export --format md --output chat_history.md
 
+# Run the self-hostable dual-stack UDP relay for dual-CGNAT / mobile hotspot peers:
+syncverse relay --bind [::]:18243
+
 # Verify all architectural invariants and Intent Contracts:
 syncverse verify
 ```
@@ -221,7 +231,7 @@ syncverse verify
   New-NetFirewallRule -DisplayName "Syncverse Watch Party (UDP)" -Direction Inbound -Protocol UDP -LocalPort 18242 -Action Allow
   ```
 - **CGNAT / Dual-Symmetric NAT**  
-  Direct UDP hole-punching requires at least one peer behind a cone NAT or a router with UPnP/NAT-PMP port forwarding. Syncverse automatically detects carrier-grade NAT (`100.64.0.0/10`) and reports it in the Watch Party dialog. If *both* peers are behind Symmetric NAT or CGNAT, use manual port forwarding on one side or a VPN/overlay network (e.g., Tailscale or WireGuard).
+  Direct UDP hole-punching requires at least one peer behind a cone NAT or a router with UPnP/NAT-PMP/PCP (RFC 6887) port forwarding. Syncverse automatically detects carrier-grade NAT (`100.64.0.0/10`) and reports it in the Watch Party dialog. If *both* peers are behind Symmetric NAT, mobile hotspots, or dual-CGNAT ISPs, run the built-in pure-Rust relay (`syncverse relay --bind [::]:18243`) on a reachable server/VPS and share a `?relay=` invite link. All room traffic stays end-to-end encrypted with **ChaCha20-Poly1305**, so the relay only forwards opaque packets.
 - **Fedora Linux Codecs & VA-API Hardware Decoding**  
   For patented codec decoding (H.264/HEVC) and GPU hardware acceleration on Fedora, install RPM Fusion's `libavcodec-freeworld` along with `mesa-va-drivers-freeworld` (AMD) or `intel-media-driver` (Intel). Enable hardware decoding with `--hwdec=auto` (uses VA-API on Linux and D3D11VA on Windows), or disable it with `--hwdec=off`.
 - **macOS Support Status**  

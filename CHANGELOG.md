@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- **Self-Hostable Pure-Rust UDP Relay**: Added `syncverse relay --bind [::]:18243` and `?relay=` invite link support for 100% connectivity across mobile hotspots and dual-CGNAT ISPs, forwarding opaque ChaCha20-Poly1305 E2EE packets without inspecting room traffic.
+- **Network Streaming (`Ctrl+U`)**: Added HTTP(S), HLS (`.m3u8`), and DASH streaming support with automatic reconnect and instant cancellation.
+- **Synchronized Shared Playlist Queue**: Added host-authoritative room queue synchronization with `media_hash` matching across watch-party peers.
+- **Dual-Stack IPv6 & PCP (RFC 6887)**: Added cross-platform dual-stack IPv6 sockets and Port Control Protocol firewall pinholes alongside UPnP/NAT-PMP.
+- **Decoupled Sync Worker**: Moved NTP/PLL synchronization to a dedicated `syncverse-sync-worker` thread with non-blocking DNS resolution for jitter-free clock alignment.
+
+### Changed
+- Updated `README.md` with `v1.2.0` feature highlights, `Ctrl+U` shortcut, `syncverse relay` CLI usage, and revised dual-CGNAT/Symmetric NAT troubleshooting guidance.
+
 ## [1.1.0] - 2026-12-25
 
 ### Added
