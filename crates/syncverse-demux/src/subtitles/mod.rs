@@ -8,8 +8,8 @@ pub mod style;
 pub mod vtt;
 
 pub use ass::{
-    clean_ass_text, parse_ass, parse_ass_dialogue_line, parse_ass_timestamp,
-    parse_matroska_ass_packet,
+    clean_ass_text, parse_ass, parse_ass_dialogue_line, parse_ass_document, parse_ass_timestamp,
+    parse_matroska_ass_packet, AssDocument, AssScriptInfo, AssStyle,
 };
 pub use microdvd::{clean_microdvd_text, parse_microdvd, parse_microdvd_line};
 pub use scanner::{
@@ -20,9 +20,9 @@ pub use scanner::{
 };
 pub use srt::{clean_srt_text, parse_srt, parse_srt_timestamp};
 pub use style::{
-    parse_ass_color, parse_ass_styled_text, parse_html_color, parse_markup_styled_text,
-    parse_srt_styled_text, parse_vtt_styled_text, StyledSubtitleText, SubtitleAlignment,
-    SubtitleStyleSpan,
+    parse_ass_color, parse_ass_styled_text, parse_ass_styled_text_with_defaults, parse_html_color,
+    parse_markup_styled_text, parse_srt_styled_text, parse_vtt_styled_text, AssStyleDefaults,
+    StyledSubtitleText, SubtitleAlignment, SubtitleStyleSpan,
 };
 pub use vtt::{clean_vtt_text, parse_vtt, parse_vtt_timestamp};
 

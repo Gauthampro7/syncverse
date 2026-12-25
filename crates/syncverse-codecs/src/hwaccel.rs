@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use thiserror::Error;
 
-/// Environment variable selecting the hardware decode policy (`off|auto|vaapi`).
+/// Environment variable selecting the hardware decode policy (`off|auto|vaapi|d3d11va|vulkan|cuda`).
 pub const ENV_HWDEC: &str = "SYNCVERSE_HWDEC";
 /// Environment variable overriding the VA-API DRM render node path.
 pub const ENV_HWDEC_DEVICE: &str = "SYNCVERSE_HWDEC_DEVICE";
@@ -50,17 +50,21 @@ pub enum HwdecPolicy {
     /// Software decode only (default in v0.5.0).
     #[default]
     Off,
-    /// Try the platform-preferred hardware backend (VA-API on Linux, D3D11VA on Windows);
-    /// silently use software when unavailable.
+    /// Try platform-preferred hardware backends (VA-API/Vulkan/CUDA on Linux,
+    /// D3D11VA/Vulkan/CUDA on Windows); silently use software when unavailable.
     Auto,
     /// User explicitly asked for VA-API; fall back to software but report it loudly.
     Vaapi,
     /// User explicitly asked for Windows D3D11VA; fall back to software but report it loudly.
     D3d11va,
+    /// User explicitly asked for Vulkan Video; fall back to platform HW/software when unavailable.
+    Vulkan,
+    /// User explicitly asked for NVIDIA CUDA / NVDEC; fall back to platform HW/software when unavailable.
+    Cuda,
 }
 
 impl HwdecPolicy {
-    /// Parses `off|auto|vaapi|d3d11va` (ASCII case-insensitive, surrounding whitespace ignored).
+    /// Parses `off|auto|vaapi|d3d11va|vulkan|cuda|nvdec` (ASCII case-insensitive, surrounding whitespace ignored).
     ///
     /// # Errors
     /// [`HwdecPolicyError::Unknown`] for any other value.
@@ -70,6 +74,8 @@ impl HwdecPolicy {
             "auto" => Ok(Self::Auto),
             "vaapi" | "va-api" => Ok(Self::Vaapi),
             "d3d11va" | "d3d11" => Ok(Self::D3d11va),
+            "vulkan" | "vk" => Ok(Self::Vulkan),
+            "cuda" | "nvdec" => Ok(Self::Cuda),
             _ => Err(HwdecPolicyError::Unknown {
                 value: value.to_string(),
             }),
@@ -81,19 +87,32 @@ impl HwdecPolicy {
         self != Self::Off
     }
 
-    /// Returns `true` when the user explicitly demanded a hardware backend (`vaapi` or `d3d11va`).
+    /// Returns `true` when the user explicitly demanded a hardware backend (`vaapi`, `d3d11va`, `vulkan`, or `cuda`).
     pub fn is_explicit(self) -> bool {
-        matches!(self, Self::Vaapi | Self::D3d11va)
+        matches!(
+            self,
+            Self::Vaapi | Self::D3d11va | Self::Vulkan | Self::Cuda
+        )
     }
 
-    /// Canonical lowercase name (`off`, `auto`, `vaapi`, `d3d11va`).
+    /// Canonical lowercase name (`off`, `auto`, `vaapi`, `d3d11va`, `vulkan`, `cuda`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Auto => "auto",
             Self::Vaapi => "vaapi",
             Self::D3d11va => "d3d11va",
+            Self::Vulkan => "vulkan",
+            Self::Cuda => "cuda",
         }
+    }
+}
+
+impl std::str::FromStr for HwdecPolicy {
+    type Err = HwdecPolicyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
     }
 }
 
@@ -106,8 +125,8 @@ impl fmt::Display for HwdecPolicy {
 /// Error parsing a hardware decode policy string.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum HwdecPolicyError {
-    /// The value is not one of `off`, `auto`, `vaapi`, `d3d11va`.
-    #[error("unknown hwdec policy '{value}' (expected off, auto, vaapi or d3d11va)")]
+    /// The value is not one of `off`, `auto`, `vaapi`, `d3d11va`, `vulkan`, `cuda`, or `nvdec`.
+    #[error("unknown hwdec policy '{value}' (expected off, auto, vaapi, d3d11va, vulkan or cuda)")]
     Unknown {
         /// The rejected input.
         value: String,
@@ -257,7 +276,9 @@ impl HwAccelBackend {
         use ffmpeg::ffi::AVPixelFormat as P;
         match self {
             Self::VaApi => Some(P::AV_PIX_FMT_VAAPI),
+            Self::Vulkan => Some(P::AV_PIX_FMT_VULKAN),
             Self::D3d11va => Some(P::AV_PIX_FMT_D3D11),
+            Self::Cuda => Some(P::AV_PIX_FMT_CUDA),
             _ => None,
         }
     }
@@ -556,20 +577,35 @@ pub enum DecoderBackend {
         /// D3D11 adapter identifier or `"default"` when auto-selected.
         device: PathBuf,
     },
+    /// Cross-platform Vulkan Video hardware decode with CPU readback.
+    Vulkan {
+        /// Vulkan device identifier or `"default"` when auto-selected.
+        device: PathBuf,
+    },
+    /// NVIDIA CUDA / NVDEC hardware decode with CPU readback.
+    Cuda {
+        /// CUDA GPU ordinal/identifier or `"default"` when auto-selected.
+        device: PathBuf,
+    },
 }
 
 impl DecoderBackend {
-    /// Returns `true` for hardware-accelerated backends ([`DecoderBackend::Vaapi`] or [`DecoderBackend::D3d11va`]).
+    /// Returns `true` for hardware-accelerated backends (`Vaapi`, `D3d11va`, `Vulkan`, `Cuda`).
     pub fn is_hardware(&self) -> bool {
-        matches!(self, Self::Vaapi { .. } | Self::D3d11va { .. })
+        matches!(
+            self,
+            Self::Vaapi { .. } | Self::D3d11va { .. } | Self::Vulkan { .. } | Self::Cuda { .. }
+        )
     }
 
-    /// Short label for UI / media info, e.g. `"VA-API"`, `"D3D11VA"`, or `"software"`.
+    /// Short label for UI / media info, e.g. `"VA-API"`, `"D3D11VA"`, `"Vulkan"`, `"CUDA"`, or `"software"`.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Software => "software",
             Self::Vaapi { .. } => "VA-API",
             Self::D3d11va { .. } => "D3D11VA",
+            Self::Vulkan { .. } => "Vulkan",
+            Self::Cuda { .. } => "CUDA",
         }
     }
 }
@@ -580,6 +616,8 @@ impl fmt::Display for DecoderBackend {
             Self::Software => f.write_str("software"),
             Self::Vaapi { device } => write!(f, "VA-API ({})", device.display()),
             Self::D3d11va { device } => write!(f, "D3D11VA ({})", device.display()),
+            Self::Vulkan { device } => write!(f, "Vulkan ({})", device.display()),
+            Self::Cuda { device } => write!(f, "CUDA ({})", device.display()),
         }
     }
 }
@@ -712,40 +750,46 @@ impl HwDeviceContext {
         })
     }
 
-    /// Opens a Windows D3D11VA hardware device context (`AV_HWDEVICE_TYPE_D3D11VA`).
-    ///
-    /// When `adapter` is `None`, FFmpeg selects the system default Direct3D 11 adapter (`NULL`).
-    /// When `Some(adapter)` is supplied, its UTF-8/OS string representation (e.g. `"0"`) is passed
-    /// to `av_hwdevice_ctx_create`.
-    ///
-    /// # Errors
-    /// [`HwFallbackReason::DeviceOpenFailed`] if D3D11VA is unavailable or device creation fails.
-    pub fn open_d3d11va(adapter: Option<&Path>) -> Result<Self, HwFallbackReason> {
-        let display_path = adapter
+    /// Opens a generic FFmpeg hardware device context (`D3D11VA`, `Vulkan`, `CUDA`) via
+    /// `av_hwdevice_ctx_create`.
+    fn open_device_type(
+        backend: HwAccelBackend,
+        device_type: ffmpeg::ffi::AVHWDeviceType,
+        device: Option<&Path>,
+    ) -> Result<Self, HwFallbackReason> {
+        let display_path = device
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("default"));
         let fail = |code: i32| HwFallbackReason::DeviceOpenFailed {
             device: display_path.clone(),
             code,
         };
-        if !ffmpeg_has_hwdevice_type(ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA) {
-            return Err(fail(-38)); // -ENOSYS: D3D11VA not compiled into FFmpeg
+        if !ffmpeg_has_hwdevice_type(device_type) {
+            return Err(fail(-38)); // -ENOSYS: backend not compiled into FFmpeg
         }
-        let c_adapter = match adapter {
-            Some(p) => Some(CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| fail(-22))?),
+        // Guard against nonexistent filesystem paths (e.g. `/nonexistent` or missing DRM nodes)
+        // being silently coerced to device index 0 by FFmpeg backends that parse integers with strtol.
+        if let Some(p) = device {
+            let s = p.to_string_lossy();
+            if (s.starts_with('/') || s.contains('/')) && !p.exists() {
+                return Err(fail(-19)); // -ENODEV
+            }
+        }
+        let c_device = match device {
+            Some(p) => {
+                Some(CString::new(p.as_os_str().as_encoded_bytes()).map_err(|_| fail(-22))?)
+            }
             None => None,
         };
-        let dev_ptr = c_adapter
-            .as_ref()
-            .map_or(std::ptr::null(), |s| s.as_ptr());
+        let dev_ptr = c_device.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let mut buf: *mut ffmpeg::ffi::AVBufferRef = std::ptr::null_mut();
-        // SAFETY: `buf` is a valid out-pointer; `dev_ptr` is either NULL (selects default D3D11
-        // adapter) or a valid NUL-terminated CString living for the duration of this call; opts is
-        // NULL and flags are 0.
+        // SAFETY: `buf` is a valid out-pointer; `dev_ptr` is either NULL (selects default
+        // adapter/GPU) or a valid NUL-terminated CString living for the duration of this call;
+        // options dictionary is NULL and flags are 0.
         let ret = unsafe {
             ffmpeg::ffi::av_hwdevice_ctx_create(
                 &mut buf,
-                ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+                device_type,
                 dev_ptr,
                 std::ptr::null_mut(),
                 0,
@@ -757,8 +801,52 @@ impl HwDeviceContext {
         Ok(Self {
             buf,
             path: display_path,
-            backend: HwAccelBackend::D3d11va,
+            backend,
         })
+    }
+
+    /// Opens a Windows D3D11VA hardware device context (`AV_HWDEVICE_TYPE_D3D11VA`).
+    ///
+    /// When `adapter` is `None`, FFmpeg selects the system default Direct3D 11 adapter (`NULL`).
+    /// When `Some(adapter)` is supplied, its UTF-8/OS string representation (e.g. `"0"`) is passed
+    /// to `av_hwdevice_ctx_create`.
+    ///
+    /// # Errors
+    /// [`HwFallbackReason::DeviceOpenFailed`] if D3D11VA is unavailable or device creation fails.
+    pub fn open_d3d11va(adapter: Option<&Path>) -> Result<Self, HwFallbackReason> {
+        Self::open_device_type(
+            HwAccelBackend::D3d11va,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            adapter,
+        )
+    }
+
+    /// Opens a cross-platform Vulkan Video hardware device context (`AV_HWDEVICE_TYPE_VULKAN`).
+    ///
+    /// When `device` is `None`, FFmpeg selects the default Vulkan physical device (`NULL`).
+    ///
+    /// # Errors
+    /// [`HwFallbackReason::DeviceOpenFailed`] if Vulkan Video is unavailable or device creation fails.
+    pub fn open_vulkan(device: Option<&Path>) -> Result<Self, HwFallbackReason> {
+        Self::open_device_type(
+            HwAccelBackend::Vulkan,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VULKAN,
+            device,
+        )
+    }
+
+    /// Opens an NVIDIA CUDA / NVDEC hardware device context (`AV_HWDEVICE_TYPE_CUDA`).
+    ///
+    /// When `device` is `None`, FFmpeg selects GPU ordinal `"0"` / default CUDA device (`NULL`).
+    ///
+    /// # Errors
+    /// [`HwFallbackReason::DeviceOpenFailed`] if CUDA/NVDEC is unavailable or device creation fails.
+    pub fn open_cuda(device: Option<&Path>) -> Result<Self, HwFallbackReason> {
+        Self::open_device_type(
+            HwAccelBackend::Cuda,
+            ffmpeg::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA,
+            device,
+        )
     }
 
     /// Device path or adapter label this context was opened on.
@@ -766,7 +854,7 @@ impl HwDeviceContext {
         &self.path
     }
 
-    /// Hardware backend family backing this device context (`VaApi` or `D3d11va`).
+    /// Hardware backend family backing this device context (`VaApi`, `D3d11va`, `Vulkan`, or `Cuda`).
     pub fn backend(&self) -> HwAccelBackend {
         self.backend
     }
@@ -785,6 +873,12 @@ impl HwDeviceContext {
                 device: self.path.clone(),
             },
             HwAccelBackend::D3d11va => DecoderBackend::D3d11va {
+                device: self.path.clone(),
+            },
+            HwAccelBackend::Vulkan => DecoderBackend::Vulkan {
+                device: self.path.clone(),
+            },
+            HwAccelBackend::Cuda => DecoderBackend::Cuda {
                 device: self.path.clone(),
             },
             _ => DecoderBackend::Software,
@@ -931,12 +1025,16 @@ pub(crate) fn codec_has_hw_config(
     }
 }
 
-/// Returns `true` if `pix_fmt` is a hardware surface format handled by Syncverse (`VAAPI` or `D3D11`).
+/// Returns `true` if `pix_fmt` is a hardware surface format handled by Syncverse
+/// (`VAAPI`, `D3D11`, `VULKAN`, or `CUDA`).
 #[inline]
 pub(crate) fn is_hw_surface_pixel_format(pix_fmt: ffmpeg::format::Pixel) -> bool {
-    let raw: ffmpeg::ffi::AVPixelFormat = pix_fmt.into();
-    raw == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_VAAPI
-        || raw == ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_D3D11
+    use ffmpeg::ffi::AVPixelFormat as P;
+    let raw: P = pix_fmt.into();
+    matches!(
+        raw,
+        P::AV_PIX_FMT_VAAPI | P::AV_PIX_FMT_D3D11 | P::AV_PIX_FMT_VULKAN | P::AV_PIX_FMT_CUDA
+    )
 }
 
 /// Copies a hardware (`AV_PIX_FMT_VAAPI`) frame into system memory, preserving timestamps and
@@ -1168,5 +1266,75 @@ mod tests {
         let fallback = unsafe { hw_get_format(&mut fake_ctx, offered_sw_only.as_ptr()) };
         assert_eq!(fallback, P::AV_PIX_FMT_NV12);
         assert_eq!(neg.take_failure(), Some(HwFallbackReason::ProfileUnsupported));
+    }
+
+    #[test]
+    fn test_vulkan_and_cuda_policy_from_str_backend_and_negotiation() {
+        use std::str::FromStr;
+
+        // FromStr and parse support vulkan, vk, cuda, nvdec (case-insensitive)
+        assert_eq!(HwdecPolicy::from_str("vulkan").unwrap(), HwdecPolicy::Vulkan);
+        assert_eq!(HwdecPolicy::from_str(" VK ").unwrap(), HwdecPolicy::Vulkan);
+        assert_eq!(HwdecPolicy::from_str("cuda").unwrap(), HwdecPolicy::Cuda);
+        assert_eq!(HwdecPolicy::from_str(" NVDEC ").unwrap(), HwdecPolicy::Cuda);
+        assert_eq!(HwdecPolicy::parse("CUDA").unwrap(), HwdecPolicy::Cuda);
+        assert!(HwdecPolicy::from_str("invalid_backend").is_err());
+
+        assert!(HwdecPolicy::Vulkan.is_enabled());
+        assert!(HwdecPolicy::Vulkan.is_explicit());
+        assert_eq!(HwdecPolicy::Vulkan.as_str(), "vulkan");
+        assert_eq!(HwdecPolicy::Vulkan.to_string(), "vulkan");
+
+        assert!(HwdecPolicy::Cuda.is_enabled());
+        assert!(HwdecPolicy::Cuda.is_explicit());
+        assert_eq!(HwdecPolicy::Cuda.as_str(), "cuda");
+        assert_eq!(HwdecPolicy::Cuda.to_string(), "cuda");
+
+        // DecoderBackend descriptors
+        let vk_backend = DecoderBackend::Vulkan {
+            device: PathBuf::from("default"),
+        };
+        assert!(vk_backend.is_hardware());
+        assert_eq!(vk_backend.label(), "Vulkan");
+        assert_eq!(vk_backend.to_string(), "Vulkan (default)");
+
+        let cuda_backend = DecoderBackend::Cuda {
+            device: PathBuf::from("0"),
+        };
+        assert!(cuda_backend.is_hardware());
+        assert_eq!(cuda_backend.label(), "CUDA");
+        assert_eq!(cuda_backend.to_string(), "CUDA (0)");
+
+        // Pixel format mapping and hw surface recognition
+        use ffmpeg::ffi::AVPixelFormat as P;
+        assert_eq!(HwAccelBackend::Vulkan.ffmpeg_pixel_format(), Some(P::AV_PIX_FMT_VULKAN));
+        assert_eq!(HwAccelBackend::Cuda.ffmpeg_pixel_format(), Some(P::AV_PIX_FMT_CUDA));
+        assert!(is_hw_surface_pixel_format(ffmpeg::format::Pixel::from(P::AV_PIX_FMT_VULKAN)));
+        assert!(is_hw_surface_pixel_format(ffmpeg::format::Pixel::from(P::AV_PIX_FMT_CUDA)));
+        assert!(!is_hw_surface_pixel_format(ffmpeg::format::Pixel::NV12));
+
+        // Verify generalized `hw_get_format` negotiates Vulkan and CUDA surfaces cleanly
+        for target in [P::AV_PIX_FMT_VULKAN, P::AV_PIX_FMT_CUDA] {
+            let neg = HwNegotiation::new(target);
+            // SAFETY: Zeroed AVCodecContext with only `opaque` read by `hw_get_format`.
+            let mut fake_ctx: ffmpeg::ffi::AVCodecContext = unsafe { std::mem::zeroed() };
+            fake_ctx.opaque = (&neg as *const HwNegotiation) as *mut std::os::raw::c_void;
+
+            let offered = [target, P::AV_PIX_FMT_P010LE, P::AV_PIX_FMT_NONE];
+            // SAFETY: `fake_ctx.opaque` points to live `neg` and `offered` is NONE-terminated.
+            let picked = unsafe { hw_get_format(&mut fake_ctx, offered.as_ptr()) };
+            assert_eq!(picked, target);
+            assert!(neg.take_failure().is_none());
+
+            let sw_only = [P::AV_PIX_FMT_P010LE, P::AV_PIX_FMT_NONE];
+            // SAFETY: `fake_ctx.opaque` points to live `neg` and `sw_only` is NONE-terminated.
+            let fallback = unsafe { hw_get_format(&mut fake_ctx, sw_only.as_ptr()) };
+            assert_eq!(fallback, P::AV_PIX_FMT_P010LE);
+            assert_eq!(neg.take_failure(), Some(HwFallbackReason::ProfileUnsupported));
+        }
+
+        // Nonexistent explicit path must fail cleanly without panicking
+        assert!(HwDeviceContext::open_vulkan(Some(Path::new("/nonexistent_vk_dev"))).is_err());
+        assert!(HwDeviceContext::open_cuda(Some(Path::new("/nonexistent_cuda_dev"))).is_err());
     }
 }

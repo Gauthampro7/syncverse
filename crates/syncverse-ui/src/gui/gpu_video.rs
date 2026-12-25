@@ -19,8 +19,11 @@ use crate::gui::video_effects::VideoColorAdjustments;
 pub const SHADER_PIXEL_FORMAT_I420: u32 = 0;
 /// Pixel format discriminant for 8-bit bi-planar `NV12`.
 pub const SHADER_PIXEL_FORMAT_NV12: u32 = 1;
-/// Pixel format discriminant for 10-bit MSB-aligned bi-planar `P010LE`.
+/// Pixel format discriminant for 10-bit MSB-aligned bi-planar `P010LE` packed in 8-bit textures.
 pub const SHADER_PIXEL_FORMAT_P010LE: u32 = 2;
+/// Pixel format discriminant for 10-bit MSB-aligned bi-planar `P010LE` using hardware-filtered
+/// `R16Unorm` / `Rg16Unorm` textures (`wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`).
+pub const SHADER_PIXEL_FORMAT_P010LE_NATIVE16: u32 = 3;
 
 /// Color space discriminant for ITU-R BT.601.
 pub const SHADER_COLOR_SPACE_BT601: u32 = 0;
@@ -140,11 +143,13 @@ pub fn paint_rotated_texture(
 pub enum ToneMapOperator {
     /// No tone-mapping (used for SDR content or pass-through).
     None,
-    /// Hable / Uncharted 2 filmic shoulder curve (default for HDR content).
-    #[default]
+    /// Hable / Uncharted 2 filmic shoulder curve.
     Hable,
     /// Extended Reinhard luminance tone-mapping operator.
     Reinhard,
+    /// Hue-preserving ITU-R BT.2390 maxRGB Hermite spline roll-off adaptive to HDR10 metadata (default).
+    #[default]
+    Bt2390,
 }
 
 impl ToneMapOperator {
@@ -155,23 +160,26 @@ impl ToneMapOperator {
             Self::None => 0.0,
             Self::Hable => 1.0,
             Self::Reinhard => 2.0,
+            Self::Bt2390 => 3.0,
         }
     }
 }
 
-/// WGSL vertex + fragment shader performing planar YUV (`I420`/`NV12`/`P010LE`) → RGB
-/// conversion with BT.601/BT.709/BT.2020 matrices, limited/full range scaling,
-/// PQ/HLG HDR-to-SDR tone-mapping (Hable & Reinhard), and GPU color adjustments.
+/// WGSL vertex + fragment shader performing planar YUV (`I420`/`NV12`/`P010LE` packed & native
+/// `R16Unorm`/`Rg16Unorm`) → RGB conversion with BT.601/BT.709/BT.2020 matrices, limited/full
+/// range scaling, single-pass FidelityFX CAS luma sharpening + 4-tap stochastic debanding +
+/// triangular dither, PQ/HLG HDR-to-SDR tone-mapping (BT.2390 maxRGB, Hable & Reinhard), and
+/// GPU color adjustments.
 pub const GPU_VIDEO_WGSL: &str = r#"
 struct VideoUniforms {
-    // x: pixel_format (0=I420, 1=NV12, 2=P010LE)
+    // x: pixel_format (0=I420, 1=NV12, 2=P010LE_PACKED, 3=P010LE_NATIVE16)
     // y: color_space  (0=BT.601, 1=BT.709, 2=BT.2020)
     // z: color_range (bits 0..7: 0=Limited, 1=Full) | (rotation_quadrants << 8: 0=0°, 1=90°, 2=180°, 3=270° CW)
     // w: transfer_fn  (0=SDR, 1=PQ, 2=HLG, 3=Linear)
     color_params: vec4<u32>,
-    // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard)
+    // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard, 3=BT.2390)
     // y: sdr_white_nits (203.0)
-    // z: hdr_peak_nits (1000.0)
+    // z: hdr_peak_nits (adaptive from MaxCLL/MDCV, fallback 1000.0)
     // w: output_is_srgb (1.0 if sRGB framebuffer, 0.0 if gamma)
     tonemap_params: vec4<f32>,
     // x: brightness, y: contrast, z: saturation, w: inv_gamma
@@ -180,6 +188,8 @@ struct VideoUniforms {
     tex_uv_scale: vec4<f32>,
     // x: width, y: height, z: chroma_width, w: chroma_height
     frame_dims: vec4<f32>,
+    // x: sharpness (0..1), y: deband_threshold (0..1), z: deband_grain (0..1), w: reserved
+    post_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VideoUniforms;
@@ -275,6 +285,43 @@ fn sample_p010_uv(uv: vec2<f32>) -> vec2<f32> {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+fn sample_y_at(uv: vec2<f32>, fmt: u32) -> f32 {
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (fmt == 2u) {
+        return sample_p010_y(clamped_uv);
+    }
+    return textureSample(tex_y, video_sampler, clamped_uv * u.tex_uv_scale.xy).x;
+}
+
+fn ign_hash(p: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn pq_eotf_nits_scalar(v_in: f32) -> f32 {
+    let m1: f32 = 0.1593017578125;
+    let m2: f32 = 78.84375;
+    let c1: f32 = 0.8359375;
+    let c2: f32 = 18.8515625;
+    let c3: f32 = 18.6875;
+
+    let v = clamp(v_in, 0.0, 1.0);
+    let p = pow(v, 1.0 / m2);
+    let num = max(p - c1, 0.0);
+    let den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+fn pq_oetf_from_nits(nits: f32) -> f32 {
+    let m1: f32 = 0.1593017578125;
+    let m2: f32 = 78.84375;
+    let c1: f32 = 0.8359375;
+    let c2: f32 = 18.8515625;
+    let c3: f32 = 18.6875;
+
+    let y = pow(clamp(nits / 10000.0, 0.0, 1.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
 fn pq_eotf_nits(v_in: vec3<f32>) -> vec3<f32> {
     let m1: f32 = 0.1593017578125;
     let m2: f32 = 78.84375;
@@ -328,6 +375,39 @@ fn tonemap_hable(color: vec3<f32>) -> vec3<f32> {
 fn tonemap_reinhard(color: vec3<f32>) -> vec3<f32> {
     let c = max(color, vec3<f32>(0.0));
     return clamp(c / (vec3<f32>(1.0) + c), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Hue-preserving ITU-R BT.2390 EETF Hermite spline roll-off on maxRGB.
+fn tonemap_bt2390(color: vec3<f32>, sdr_white_nits: f32, hdr_peak_nits: f32) -> vec3<f32> {
+    let c = max(color, vec3<f32>(0.0));
+    let max_c = max(max(c.x, c.y), c.z);
+    if (max_c <= 1e-6) {
+        return vec3<f32>(0.0);
+    }
+
+    let lw = max(hdr_peak_nits, sdr_white_nits);
+    if (lw <= sdr_white_nits + 1e-3) {
+        return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    let e_max = max(pq_oetf_from_nits(lw), 1e-5);
+    let max_lum = clamp(pq_oetf_from_nits(sdr_white_nits) / e_max, 0.0, 1.0);
+    let ks = clamp(1.5 * max_lum - 0.5, 0.0, max_lum);
+
+    let e1 = clamp(pq_oetf_from_nits(max_c * sdr_white_nits) / e_max, 0.0, 1.0);
+    var e2: f32 = e1;
+    if (e1 >= ks) {
+        let t = clamp((e1 - ks) / max(1.0 - ks, 1e-5), 0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+            + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+
+    let mapped_nits = pq_eotf_nits_scalar(e2 * e_max);
+    let mapped_peak = clamp(mapped_nits / sdr_white_nits, 0.0, 1.0);
+    return clamp(c * (mapped_peak / max_c), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb_channel(c: f32) -> f32 {
@@ -384,18 +464,78 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         y_raw = textureSample(tex_y, video_sampler, y_uv).x;
         cb_raw = textureSample(tex_uv, video_sampler, c_uv).x;
         cr_raw = textureSample(tex_v, video_sampler, c_uv).x;
-    } else if (fmt == 1u) {
-        // NV12 (8-bit bi-planar)
+    } else if (fmt == 1u || fmt == 3u) {
+        // NV12 (R8Unorm/Rg8Unorm) or P010LE native 16-bit (R16Unorm/Rg16Unorm) hardware-filtered
         y_raw = textureSample(tex_y, video_sampler, y_uv).x;
         let uv_sample = textureSample(tex_uv, video_sampler, c_uv).xy;
         cb_raw = uv_sample.x;
         cr_raw = uv_sample.y;
     } else {
-        // P010LE (10-bit MSB-aligned bi-planar packed in Rg8Unorm / Rgba8Unorm)
+        // P010LE fallback (10-bit MSB-aligned bi-planar packed in Rg8Unorm / Rgba8Unorm)
         y_raw = sample_p010_y(in.uv);
         let uv_sample = sample_p010_uv(in.uv);
         cb_raw = uv_sample.x;
         cr_raw = uv_sample.y;
+    }
+
+    // Single-pass stochastic debanding (4-tap) + FidelityFX CAS sharpening (5-tap luma).
+    // Early-branches on uniform parameters so zero extra texture taps run when both are 0.0.
+    let sharpness = clamp(u.post_params.x, 0.0, 1.0);
+    let deband_thresh_param = clamp(u.post_params.y, 0.0, 1.0);
+    let deband_grain = clamp(u.post_params.z, 0.0, 1.0);
+
+    if (sharpness > 0.0 || deband_thresh_param > 0.0) {
+        let texel = vec2<f32>(1.0) / max(u.frame_dims.xy, vec2<f32>(1.0, 1.0));
+
+        if (deband_thresh_param > 0.0) {
+            let h_rad = ign_hash(in.position.xy);
+            let h_ang = ign_hash(in.position.xy + vec2<f32>(17.0, 31.0));
+            let range = mix(2.0, 16.0, h_rad);
+            let angle = 6.2831853 * h_ang;
+            let dir = vec2<f32>(cos(angle), sin(angle)) * range * texel;
+            let perp = vec2<f32>(-dir.y, dir.x);
+
+            let y1 = sample_y_at(in.uv + dir, fmt);
+            let y2 = sample_y_at(in.uv - dir, fmt);
+            let y3 = sample_y_at(in.uv + perp, fmt);
+            let y4 = sample_y_at(in.uv - perp, fmt);
+
+            let avg = 0.25 * (y1 + y2 + y3 + y4);
+            let diff = abs(y_raw - avg);
+            let max_diff = max(max(abs(y1 - y_raw), abs(y2 - y_raw)), max(abs(y3 - y_raw), abs(y4 - y_raw)));
+            let thresh = deband_thresh_param * 0.06;
+            let w_deband = (1.0 - smoothstep(thresh * 0.5, thresh, diff))
+                * (1.0 - smoothstep(thresh, thresh * 2.0, max_diff));
+            y_raw = mix(y_raw, avg, w_deband);
+
+            // Triangular PDF dither (-1..1) breaks residual 8-bit quantization contours.
+            let n1 = ign_hash(in.position.xy + vec2<f32>(0.5, 0.5));
+            let n2 = ign_hash(in.position.xy + vec2<f32>(13.37, 29.71));
+            let tri_dither = (n1 + n2 - 1.0);
+            y_raw = clamp(y_raw + tri_dither * (deband_grain * 0.025 + 0.002), 0.0, 1.0);
+        }
+
+        if (sharpness > 0.0) {
+            // 5-tap luma FidelityFX Contrast Adaptive Sharpening (center + N/S/E/W)
+            let b = sample_y_at(in.uv + vec2<f32>(0.0, -texel.y), fmt);
+            let d = sample_y_at(in.uv + vec2<f32>(-texel.x, 0.0), fmt);
+            let f = sample_y_at(in.uv + vec2<f32>(texel.x, 0.0), fmt);
+            let h = sample_y_at(in.uv + vec2<f32>(0.0, texel.y), fmt);
+
+            let mn = min(min(min(d, y_raw), min(f, b)), h);
+            let mx = max(max(max(d, y_raw), max(f, b)), h);
+            let rcp_mx = 1.0 / max(mx, 1e-4);
+            let amp = clamp(min(mn, 1.0 - mx) * rcp_mx, 0.0, 1.0);
+            let peak = -1.0 / mix(8.0, 5.0, sharpness);
+            let w = sqrt(amp) * peak * sharpness;
+            let rcp_weight = 1.0 / (1.0 + 4.0 * w);
+            y_raw = clamp(((b + d + f + h) * w + y_raw) * rcp_weight, 0.0, 1.0);
+        }
+    } else if (deband_grain > 0.0) {
+        // Zero extra texture taps: subtle triangular dither grain only
+        let n1 = ign_hash(in.position.xy + vec2<f32>(0.5, 0.5));
+        let n2 = ign_hash(in.position.xy + vec2<f32>(13.37, 29.71));
+        y_raw = clamp(y_raw + (n1 + n2 - 1.0) * (deband_grain * 0.025), 0.0, 1.0);
     }
 
     // Quantization range rescaling (bits 0..7: 0 = Limited, 1 = Full)
@@ -433,15 +573,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // HDR EOTF + BT.2020->BT.709 gamut mapping + SDR tone-mapping
+    // HDR EOTF + BT.2020->BT.709 gamut mapping + adaptive SDR tone-mapping
     let transfer = u.color_params.w;
     if (transfer == 1u || transfer == 2u || transfer == 3u) {
         let sdr_white = max(u.tonemap_params.y, 80.0);
+        let hdr_peak = max(u.tonemap_params.z, sdr_white);
         var linear_rgb: vec3<f32>;
         if (transfer == 1u) {
             linear_rgb = pq_eotf_nits(rgb) / sdr_white;
         } else if (transfer == 2u) {
-            linear_rgb = hlg_inverse_oetf(rgb) * (max(u.tonemap_params.z, 203.0) / sdr_white);
+            linear_rgb = hlg_inverse_oetf(rgb) * (hdr_peak / sdr_white);
         } else {
             linear_rgb = rgb;
         }
@@ -451,7 +592,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
 
         let tm_mode = u.tonemap_params.x;
-        if (tm_mode > 1.5) {
+        if (tm_mode > 2.5) {
+            linear_rgb = tonemap_bt2390(linear_rgb, sdr_white, hdr_peak);
+        } else if (tm_mode > 1.5) {
             linear_rgb = tonemap_reinhard(linear_rgb);
         } else if (tm_mode > 0.5) {
             linear_rgb = tonemap_hable(linear_rgb);
@@ -487,11 +630,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 /// 16-byte WGSL std140-aligned uniform buffer uploaded to the GPU video shader.
 ///
-/// Exact memory size: `5 * 16 = 80` bytes (strictly aligned to 16-byte uniform boundaries).
+/// Exact memory size: `6 * 16 = 96` bytes (strictly aligned to 16-byte uniform boundaries).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct VideoShaderUniforms {
-    /// `[pixel_format, color_space, color_range, transfer_fn]`.
+    /// `[pixel_format, color_space, color_range | (rot << 8), transfer_fn]`.
     pub color_params: [u32; 4],
     /// `[tonemap_mode, sdr_white_nits, hdr_peak_nits, output_is_srgb]`.
     pub tonemap_params: [f32; 4],
@@ -501,14 +644,16 @@ pub struct VideoShaderUniforms {
     pub tex_uv_scale: [f32; 4],
     /// `[width, height, chroma_width, chroma_height]`.
     pub frame_dims: [f32; 4],
+    /// `[sharpness, deband_threshold, deband_grain, reserved]`.
+    pub post_params: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>() == 80);
+const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>() == 96);
 const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>().is_multiple_of(16));
 
 impl VideoShaderUniforms {
-    /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`80` bytes).
-    pub const SIZE_BYTES: usize = 80;
+    /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`96` bytes).
+    pub const SIZE_BYTES: usize = 96;
 
     /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, and tone-mapper
     /// with `0°` rotation.
@@ -564,21 +709,33 @@ impl VideoShaderUniforms {
             ToneMapOperator::None
         };
 
-        let adj = if adjustments.enabled {
+        let hdr_peak_nits = frame
+            .colorimetry
+            .effective_hdr_peak_nits(DEFAULT_HDR_PEAK_NITS);
+
+        let (adj, post) = if adjustments.enabled {
             let gamma = adjustments.gamma.clamp(0.2, 2.5);
             let inv_gamma = if (gamma - 1.0).abs() > 0.005 {
                 1.0 / gamma
             } else {
                 1.0
             };
-            [
-                adjustments.brightness.clamp(-1.0, 1.0),
-                adjustments.contrast.clamp(0.0, 2.0),
-                adjustments.saturation.clamp(0.0, 3.0),
-                inv_gamma,
-            ]
+            (
+                [
+                    adjustments.brightness.clamp(-1.0, 1.0),
+                    adjustments.contrast.clamp(0.0, 2.0),
+                    adjustments.saturation.clamp(0.0, 3.0),
+                    inv_gamma,
+                ],
+                [
+                    adjustments.sharpness.clamp(0.0, 1.0),
+                    adjustments.deband_threshold.clamp(0.0, 1.0),
+                    adjustments.deband_grain.clamp(0.0, 1.0),
+                    0.0,
+                ],
+            )
         } else {
-            [0.0, 1.0, 1.0, 1.0]
+            ([0.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0])
         };
 
         let chroma_w = frame.width.div_ceil(2).max(1);
@@ -594,7 +751,7 @@ impl VideoShaderUniforms {
             tonemap_params: [
                 effective_tonemap.as_shader_f32(),
                 DEFAULT_SDR_WHITE_NITS,
-                DEFAULT_HDR_PEAK_NITS,
+                hdr_peak_nits,
                 if output_is_srgb { 1.0 } else { 0.0 },
             ],
             adjustments: adj,
@@ -605,7 +762,18 @@ impl VideoShaderUniforms {
                 chroma_w as f32,
                 chroma_h as f32,
             ],
+            post_params: post,
         }
+    }
+
+    /// Selects hardware-filtered `R16Unorm`/`Rg16Unorm` sampling for `P010LE` frames when
+    /// `native_p010` is `true` (device supports `wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`).
+    #[inline]
+    pub const fn with_native_p010(mut self, native_p010: bool) -> Self {
+        if native_p010 && self.color_params[0] == SHADER_PIXEL_FORMAT_P010LE {
+            self.color_params[0] = SHADER_PIXEL_FORMAT_P010LE_NATIVE16;
+        }
+        self
     }
 
     /// Returns the packed clockwise rotation angle in degrees (`0`, `90`, `180`, or `270`).
@@ -629,6 +797,7 @@ impl VideoShaderUniforms {
             self.adjustments,
             self.tex_uv_scale,
             self.frame_dims,
+            self.post_params,
         ] {
             for val in group {
                 out[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
@@ -660,11 +829,15 @@ pub struct GpuVideoResources {
     bind_group: wgpu::BindGroup,
     current_key: Option<PlaneTextureKey>,
     target_is_srgb: bool,
+    supports_16bit_norm: bool,
 }
 
 impl GpuVideoResources {
     /// Creates the `wgpu` shader module, bind group layout, render pipeline, and initial dummy textures.
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let supports_16bit_norm = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("syncverse_gpu_video_shader"),
             source: wgpu::ShaderSource::Wgsl(GPU_VIDEO_WGSL.into()),
@@ -805,6 +978,7 @@ impl GpuVideoResources {
             bind_group,
             current_key: None,
             target_is_srgb: target_format.is_srgb(),
+            supports_16bit_norm,
         }
     }
 
@@ -812,6 +986,13 @@ impl GpuVideoResources {
     #[inline]
     pub fn target_is_srgb(&self) -> bool {
         self.target_is_srgb
+    }
+
+    /// Returns `true` when the `wgpu::Device` supports `TEXTURE_FORMAT_16BIT_NORM` for
+    /// hardware-filtered `R16Unorm` / `Rg16Unorm` P010LE uploads.
+    #[inline]
+    pub fn supports_native_p010(&self) -> bool {
+        self.supports_16bit_norm
     }
 
     fn create_plane_texture(
@@ -916,13 +1097,25 @@ impl GpuVideoResources {
                     1,
                     1,
                 ),
-                PlanarPixelFormat::P010Le => (
-                    wgpu::TextureFormat::Rg8Unorm,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    wgpu::TextureFormat::R8Unorm,
-                    1,
-                    1,
-                ),
+                PlanarPixelFormat::P010Le => {
+                    if self.supports_16bit_norm {
+                        (
+                            wgpu::TextureFormat::R16Unorm,
+                            wgpu::TextureFormat::Rg16Unorm,
+                            wgpu::TextureFormat::R8Unorm,
+                            1,
+                            1,
+                        )
+                    } else {
+                        (
+                            wgpu::TextureFormat::Rg8Unorm,
+                            wgpu::TextureFormat::Rgba8Unorm,
+                            wgpu::TextureFormat::R8Unorm,
+                            1,
+                            1,
+                        )
+                    }
+                }
             };
 
             self.tex_y = Self::create_plane_texture(device, "syncverse_y", frame.width, frame.height, fmt_y);
@@ -1025,7 +1218,8 @@ impl GpuVideoResources {
             tonemap,
             self.target_is_srgb,
             rotation_degrees,
-        );
+        )
+        .with_native_p010(self.supports_16bit_norm);
         queue.write_buffer(&self.uniform_buffer, 0, &uniforms.to_bytes());
     }
 }
@@ -1182,6 +1376,43 @@ pub fn pq_eotf_to_nits(v: f32) -> f32 {
     (num / den).powf(1.0 / M1) * 10_000.0
 }
 
+/// Evaluates the SMPTE ST 2084 (PQ) opto-electronic transfer function, mapping luminance in nits
+/// (`0..=10000`) to normalized PQ code value (`[0.0, 1.0]`).
+pub fn pq_oetf_from_nits(nits: f32) -> f32 {
+    const M1: f32 = 0.159_301_76;
+    const M2: f32 = 78.843_75;
+    const C1: f32 = 0.835_937_5;
+    const C2: f32 = 18.851_563;
+    const C3: f32 = 18.687_5;
+
+    let y = (nits / 10_000.0).clamp(0.0, 1.0).powf(M1);
+    ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
+}
+
+/// Evaluates the 5-tap luma FidelityFX Contrast Adaptive Sharpening (CAS) filter matching
+/// [`GPU_VIDEO_WGSL`] for center sample `center` and cardinal neighbors `north`, `south`, `east`, `west`.
+pub fn cas_luma_5tap(
+    center: f32,
+    north: f32,
+    south: f32,
+    east: f32,
+    west: f32,
+    sharpness: f32,
+) -> f32 {
+    let s = sharpness.clamp(0.0, 1.0);
+    if s <= 0.0 {
+        return center.clamp(0.0, 1.0);
+    }
+    let mn = west.min(center).min(east.min(north)).min(south);
+    let mx = west.max(center).max(east.max(north)).max(south);
+    let rcp_mx = 1.0 / mx.max(1e-4);
+    let amp = (mn.min(1.0 - mx) * rcp_mx).clamp(0.0, 1.0);
+    let peak = -1.0 / (8.0 + (5.0 - 8.0) * s);
+    let w = amp.sqrt() * peak * s;
+    let rcp_weight = 1.0 / (1.0 + 4.0 * w);
+    (((north + west + east + south) * w + center) * rcp_weight).clamp(0.0, 1.0)
+}
+
 /// Evaluates the ARIB STD-B67 / BT.2100 HLG inverse OETF, returning normalized scene-referred linear light (`[0.0, 1.0]`).
 pub fn hlg_inverse_oetf(v: f32) -> f32 {
     const A: f32 = 0.178_832_77;
@@ -1231,6 +1462,52 @@ pub fn tonemap_reinhard(rgb: [f32; 3]) -> [f32; 3] {
         (rgb[0].max(0.0) / (1.0 + rgb[0].max(0.0))).clamp(0.0, 1.0),
         (rgb[1].max(0.0) / (1.0 + rgb[1].max(0.0))).clamp(0.0, 1.0),
         (rgb[2].max(0.0) / (1.0 + rgb[2].max(0.0))).clamp(0.0, 1.0),
+    ]
+}
+
+/// Applies hue-preserving ITU-R BT.2390 EETF maxRGB Hermite spline roll-off to linear HDR RGB
+/// values normalized to `sdr_white_nits` (`1.0 == sdr_white_nits`), adapting the highlight
+/// shoulder to `hdr_peak_nits` (e.g. `MaxCLL` / `MDCV` mastering peak).
+pub fn tonemap_bt2390(rgb: [f32; 3], sdr_white_nits: f32, hdr_peak_nits: f32) -> [f32; 3] {
+    let c = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    let max_c = c[0].max(c[1]).max(c[2]);
+    if max_c <= 1e-6 {
+        return [0.0, 0.0, 0.0];
+    }
+
+    let sdr_white = sdr_white_nits.max(80.0);
+    let lw = hdr_peak_nits.max(sdr_white);
+    if lw <= sdr_white + 1e-3 {
+        return [
+            c[0].clamp(0.0, 1.0),
+            c[1].clamp(0.0, 1.0),
+            c[2].clamp(0.0, 1.0),
+        ];
+    }
+
+    let e_max = pq_oetf_from_nits(lw).max(1e-5);
+    let max_lum = (pq_oetf_from_nits(sdr_white) / e_max).clamp(0.0, 1.0);
+    let ks = (1.5 * max_lum - 0.5).clamp(0.0, max_lum);
+
+    let e1 = (pq_oetf_from_nits(max_c * sdr_white) / e_max).clamp(0.0, 1.0);
+    let e2 = if e1 < ks {
+        e1
+    } else {
+        let t = ((e1 - ks) / (1.0 - ks).max(1e-5)).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+            + (-2.0 * t3 + 3.0 * t2) * max_lum
+    };
+
+    let mapped_nits = pq_eotf_to_nits(e2 * e_max);
+    let mapped_peak = (mapped_nits / sdr_white).clamp(0.0, 1.0);
+    let scale = mapped_peak / max_c;
+    [
+        (c[0] * scale).clamp(0.0, 1.0),
+        (c[1] * scale).clamp(0.0, 1.0),
+        (c[2] * scale).clamp(0.0, 1.0),
     ]
 }
 
@@ -1364,6 +1641,9 @@ pub fn convert_planar_frame_cpu(
             let mut rgb = yuv_to_rgb_f32(y_norm, cb_norm, cr_norm, space, full_range);
 
             if is_hdr_transfer {
+                let hdr_peak = frame
+                    .colorimetry
+                    .effective_hdr_peak_nits(DEFAULT_HDR_PEAK_NITS);
                 let mut lin = match transfer {
                     VideoTransferFunction::Pq => [
                         pq_eotf_to_nits(rgb[0]) / DEFAULT_SDR_WHITE_NITS,
@@ -1371,7 +1651,7 @@ pub fn convert_planar_frame_cpu(
                         pq_eotf_to_nits(rgb[2]) / DEFAULT_SDR_WHITE_NITS,
                     ],
                     VideoTransferFunction::Hlg => {
-                        let scale = DEFAULT_HDR_PEAK_NITS / DEFAULT_SDR_WHITE_NITS;
+                        let scale = hdr_peak / DEFAULT_SDR_WHITE_NITS;
                         [
                             hlg_inverse_oetf(rgb[0]) * scale,
                             hlg_inverse_oetf(rgb[1]) * scale,
@@ -1384,6 +1664,9 @@ pub fn convert_planar_frame_cpu(
                     lin = bt2020_to_bt709_linear(lin);
                 }
                 let mapped = match tonemap {
+                    ToneMapOperator::Bt2390 => {
+                        tonemap_bt2390(lin, DEFAULT_SDR_WHITE_NITS, hdr_peak)
+                    }
                     ToneMapOperator::Hable => tonemap_hable(lin),
                     ToneMapOperator::Reinhard => tonemap_reinhard(lin),
                     ToneMapOperator::None => [
@@ -1421,13 +1704,22 @@ struct FallbackCacheKey {
     width: u32,
     height: u32,
     format: PlanarPixelFormat,
-    colorimetry: VideoColorimetry,
+    color_space: VideoColorSpace,
+    color_range: VideoColorRange,
+    transfer: VideoTransferFunction,
+    primaries: syncverse_codecs::VideoColorPrimaries,
+    bit_depth: u8,
+    max_cll_bits: Option<u32>,
+    mastering_max_bits: Option<u32>,
     tonemap: ToneMapOperator,
     adjustments_enabled: bool,
     brightness_bits: u32,
     contrast_bits: u32,
     saturation_bits: u32,
     gamma_bits: u32,
+    sharpness_bits: u32,
+    deband_threshold_bits: u32,
+    deband_grain_bits: u32,
 }
 
 impl FallbackCacheKey {
@@ -1442,13 +1734,22 @@ impl FallbackCacheKey {
             width: frame.width,
             height: frame.height,
             format: frame.format,
-            colorimetry: frame.colorimetry,
+            color_space: frame.colorimetry.color_space,
+            color_range: frame.colorimetry.color_range,
+            transfer: frame.colorimetry.transfer,
+            primaries: frame.colorimetry.primaries,
+            bit_depth: frame.colorimetry.bit_depth,
+            max_cll_bits: frame.colorimetry.max_cll_nits.map(f32::to_bits),
+            mastering_max_bits: frame.colorimetry.mastering_max_nits.map(f32::to_bits),
             tonemap,
             adjustments_enabled: adjustments.enabled,
             brightness_bits: adjustments.brightness.to_bits(),
             contrast_bits: adjustments.contrast.to_bits(),
             saturation_bits: adjustments.saturation.to_bits(),
             gamma_bits: adjustments.gamma.to_bits(),
+            sharpness_bits: adjustments.sharpness.to_bits(),
+            deband_threshold_bits: adjustments.deband_threshold.to_bits(),
+            deband_grain_bits: adjustments.deband_grain.to_bits(),
         }
     }
 }
@@ -1479,7 +1780,7 @@ impl GpuVideoPresenter {
             fallback_texture: None,
             fallback_packed_rgba: Vec::new(),
             last_fallback_key: None,
-            tonemap: ToneMapOperator::Hable,
+            tonemap: ToneMapOperator::Bt2390,
         }
     }
 
@@ -1631,6 +1932,8 @@ pub fn sdr_bt709_colorimetry() -> VideoColorimetry {
         transfer: VideoTransferFunction::Sdr,
         primaries: syncverse_codecs::VideoColorPrimaries::Bt709,
         bit_depth: 8,
+        max_cll_nits: None,
+        mastering_max_nits: None,
     }
 }
 
@@ -1642,14 +1945,19 @@ mod tests {
     #[test]
     fn test_wgsl_shader_contains_required_entrypoints_and_features() {
         assert!(GPU_VIDEO_WGSL.contains("struct VideoUniforms"));
+        assert!(GPU_VIDEO_WGSL.contains("post_params: vec4<f32>"));
         assert!(GPU_VIDEO_WGSL.contains("@vertex"));
         assert!(GPU_VIDEO_WGSL.contains("fn vs_main("));
         assert!(GPU_VIDEO_WGSL.contains("@fragment"));
         assert!(GPU_VIDEO_WGSL.contains("fn fs_main("));
         assert!(GPU_VIDEO_WGSL.contains("sample_p010_y"));
         assert!(GPU_VIDEO_WGSL.contains("sample_p010_uv"));
+        assert!(GPU_VIDEO_WGSL.contains("sample_y_at"));
+        assert!(GPU_VIDEO_WGSL.contains("ign_hash"));
         assert!(GPU_VIDEO_WGSL.contains("pq_eotf_nits"));
+        assert!(GPU_VIDEO_WGSL.contains("pq_oetf_from_nits"));
         assert!(GPU_VIDEO_WGSL.contains("hlg_inverse_oetf"));
+        assert!(GPU_VIDEO_WGSL.contains("tonemap_bt2390"));
         assert!(GPU_VIDEO_WGSL.contains("tonemap_hable"));
         assert!(GPU_VIDEO_WGSL.contains("tonemap_reinhard"));
         assert!(GPU_VIDEO_WGSL.contains("bt2020_to_bt709"));
@@ -1662,9 +1970,9 @@ mod tests {
 
     #[test]
     fn test_uniform_buffer_16_byte_std140_alignment_and_serialization() {
-        assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
         assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
-        assert_eq!(VideoShaderUniforms::SIZE_BYTES, 80);
+        assert_eq!(VideoShaderUniforms::SIZE_BYTES, 96);
 
         let colorimetry = VideoColorimetry {
             color_space: VideoColorSpace::Bt2020Ncl,
@@ -1672,6 +1980,8 @@ mod tests {
             transfer: VideoTransferFunction::Pq,
             primaries: VideoColorPrimaries::Bt2020,
             bit_depth: 10,
+            max_cll_nits: Some(2000.0),
+            mastering_max_nits: Some(4000.0),
         };
         let frame = VideoFramePlanar::new(1920, 1080, 1000, 1, PlanarPixelFormat::P010Le, colorimetry);
         let adj = VideoColorAdjustments {
@@ -1680,9 +1990,12 @@ mod tests {
             contrast: 1.25,
             saturation: 1.15,
             gamma: 2.0,
+            sharpness: 0.65,
+            deband_threshold: 0.4,
+            deband_grain: 0.2,
         };
 
-        let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Hable, false);
+        let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
         assert_eq!(
             uniforms.color_params,
             [
@@ -1692,18 +2005,29 @@ mod tests {
                 SHADER_TRANSFER_PQ,
             ]
         );
-        assert_eq!(uniforms.tonemap_params[0], ToneMapOperator::Hable.as_shader_f32());
+        assert_eq!(uniforms.tonemap_params[0], ToneMapOperator::Bt2390.as_shader_f32());
+        assert!((uniforms.tonemap_params[2] - 2000.0).abs() < 1e-4);
         assert!((uniforms.adjustments[0] - 0.1).abs() < 1e-5);
         assert!((uniforms.adjustments[1] - 1.25).abs() < 1e-5);
         assert!((uniforms.adjustments[2] - 1.15).abs() < 1e-5);
         assert!((uniforms.adjustments[3] - 0.5).abs() < 1e-5); // inv_gamma = 1 / 2.0
+        assert!((uniforms.post_params[0] - 0.65).abs() < 1e-5);
+        assert!((uniforms.post_params[1] - 0.4).abs() < 1e-5);
+        assert!((uniforms.post_params[2] - 0.2).abs() < 1e-5);
+        assert_eq!(uniforms.post_params[3], 0.0);
+
+        let native = uniforms.with_native_p010(true);
+        assert_eq!(native.color_params[0], SHADER_PIXEL_FORMAT_P010LE_NATIVE16);
 
         let bytes = uniforms.to_bytes();
-        assert_eq!(bytes.len(), 80);
+        assert_eq!(bytes.len(), 96);
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHADER_PIXEL_FORMAT_P010LE);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), SHADER_COLOR_SPACE_BT2020);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), SHADER_RANGE_LIMITED);
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), SHADER_TRANSFER_PQ);
+        assert!((f32::from_le_bytes(bytes[80..84].try_into().unwrap()) - 0.65).abs() < 1e-5);
+        assert!((f32::from_le_bytes(bytes[84..88].try_into().unwrap()) - 0.4).abs() < 1e-5);
+        assert!((f32::from_le_bytes(bytes[88..92].try_into().unwrap()) - 0.2).abs() < 1e-5);
     }
 
     #[test]
@@ -1810,13 +2134,15 @@ mod tests {
         let rgba_nv12 = convert_planar_frame_cpu(&nv12, &VideoColorAdjustments::default(), ToneMapOperator::Hable);
         assert!((rgba_nv12.data[0] as i32 - 128).abs() <= 2);
 
-        // 3. P010LE HDR PQ frame with Reinhard tone-mapping
+        // 3. P010LE HDR PQ frame with Reinhard and BT.2390 tone-mapping
         let hdr_color = VideoColorimetry {
             color_space: VideoColorSpace::Bt2020Ncl,
             color_range: VideoColorRange::Limited,
             transfer: VideoTransferFunction::Pq,
             primaries: VideoColorPrimaries::Bt2020,
             bit_depth: 10,
+            max_cll_nits: Some(4000.0),
+            mastering_max_nits: Some(4000.0),
         };
         let mut p010 = VideoFramePlanar::new(4, 4, 300, 2, PlanarPixelFormat::P010Le, hdr_color);
         let y_word: u16 = 500 << 6;
@@ -1935,6 +2261,8 @@ mod tests {
             transfer: VideoTransferFunction::Sdr,
             primaries: VideoColorPrimaries::Bt709,
             bit_depth: 8,
+            max_cll_nits: None,
+            mastering_max_nits: None,
         };
         let frame = VideoFramePlanar::new(1280, 720, 42, 1, PlanarPixelFormat::Nv12, colorimetry);
         let adj = VideoColorAdjustments {
@@ -1943,6 +2271,9 @@ mod tests {
             contrast: 1.4,
             saturation: 0.75,
             gamma: 1.25,
+            sharpness: 0.5,
+            deband_threshold: 0.3,
+            deband_grain: 0.1,
         };
 
         for (input_deg, expected_deg) in [(0, 0), (90, 90), (180, 180), (270, 270), (-90, 270)] {
@@ -1953,7 +2284,7 @@ mod tests {
                 true,
                 input_deg,
             );
-            assert_eq!(std::mem::size_of_val(&u), 80);
+            assert_eq!(std::mem::size_of_val(&u), 96);
             assert_eq!(u.color_params[0], SHADER_PIXEL_FORMAT_NV12);
             assert_eq!(u.color_params[2] & 0xFF, SHADER_RANGE_FULL);
             assert_eq!(u.rotation_degrees(), expected_deg);
@@ -1962,6 +2293,9 @@ mod tests {
             assert!((u.adjustments[2] - 0.75).abs() < 1e-5);
             assert!((u.adjustments[3] - 0.8).abs() < 1e-5);
             assert_eq!(u.tonemap_params[3], 1.0);
+            assert!((u.post_params[0] - 0.5).abs() < 1e-5);
+            assert!((u.post_params[1] - 0.3).abs() < 1e-5);
+            assert!((u.post_params[2] - 0.1).abs() < 1e-5);
         }
 
         // Disabled adjustments pack neutral identity values
@@ -1971,6 +2305,9 @@ mod tests {
             contrast: 0.1,
             saturation: 2.5,
             gamma: 0.5,
+            sharpness: 0.9,
+            deband_threshold: 0.8,
+            deband_grain: 0.7,
         };
         let u_neutral = VideoShaderUniforms::from_frame_with_rotation(
             &frame,
@@ -1980,6 +2317,7 @@ mod tests {
             90,
         );
         assert_eq!(u_neutral.adjustments, [0.0, 1.0, 1.0, 1.0]);
+        assert_eq!(u_neutral.post_params, [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(u_neutral.rotation_degrees(), 90);
     }
 
@@ -2042,9 +2380,7 @@ mod tests {
         let bright = VideoColorAdjustments {
             enabled: true,
             brightness: 0.35,
-            contrast: 1.0,
-            saturation: 1.0,
-            gamma: 1.0,
+            ..Default::default()
         };
         presenter.prepare_fallback_texture(&ctx, &arc_frame, bright);
         assert_ne!(presenter.last_fallback_key, prev_key);
@@ -2068,5 +2404,44 @@ mod tests {
             .iter()
             .any(|cs| matches!(cs.shape, egui::epaint::Shape::Callback(_)));
         assert!(has_callback, "wgpu path must emit a PaintCallback");
+    }
+
+    #[test]
+    fn test_bt2390_hue_preservation_monotonicity_and_cas_luma() {
+        // PQ OETF <-> EOTF round-trip accuracy
+        for nits in [10.0f32, 203.0, 1000.0, 4000.0, 10_000.0] {
+            let pq = pq_oetf_from_nits(nits);
+            let rt = pq_eotf_to_nits(pq);
+            assert!(
+                (rt - nits).abs() / nits.max(1.0) < 1e-3,
+                "PQ round-trip mismatch at {nits} nits: got {rt}"
+            );
+        }
+
+        // BT.2390 preserves exact chromaticity / hue ratios (R:G:B) on bright HDR highlights
+        let hdr_orange = [6.0, 3.0, 1.5]; // ratio 4 : 2 : 1
+        let mapped = tonemap_bt2390(hdr_orange, DEFAULT_SDR_WHITE_NITS, 4000.0);
+        assert!(mapped[0] > 0.5 && mapped[0] <= 1.0);
+        assert!(((mapped[0] / mapped[1]) - 2.0).abs() < 1e-5);
+        assert!(((mapped[1] / mapped[2]) - 2.0).abs() < 1e-5);
+
+        // Monotonic luminance roll-off from 0.1x to 20x SDR white on a 4000-nit master
+        let mut prev = 0.0f32;
+        for step in [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 19.7] {
+            let out = tonemap_bt2390([step, step, step], DEFAULT_SDR_WHITE_NITS, 4000.0);
+            assert!(out[0] >= prev && out[0] <= 1.0);
+            prev = out[0];
+        }
+
+        // Higher mastering peak compresses mid-bright HDR highlights more gently than lower peak
+        let m_1000 = tonemap_bt2390([4.0, 4.0, 4.0], DEFAULT_SDR_WHITE_NITS, 1000.0);
+        let m_4000 = tonemap_bt2390([4.0, 4.0, 4.0], DEFAULT_SDR_WHITE_NITS, 4000.0);
+        assert!(m_1000[0] > m_4000[0]);
+
+        // CAS 5-tap luma preserves flat fields and enhances local contrast at edges
+        assert!((cas_luma_5tap(0.5, 0.5, 0.5, 0.5, 0.5, 1.0) - 0.5).abs() < 1e-5);
+        assert!((cas_luma_5tap(0.6, 0.4, 0.4, 0.4, 0.4, 0.0) - 0.6).abs() < 1e-5);
+        let sharp = cas_luma_5tap(0.6, 0.4, 0.4, 0.4, 0.4, 0.8);
+        assert!(sharp > 0.6 && sharp <= 1.0);
     }
 }

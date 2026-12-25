@@ -23,10 +23,11 @@ pub use isobmff::{
 };
 pub use subtitles::{
     clean_ass_text, clean_srt_text, clean_vtt_text, detect_subtitle_language, parse_ass,
-    parse_ass_color, parse_ass_styled_text, parse_html_color, parse_markup_styled_text, parse_srt,
+    parse_ass_color, parse_ass_document, parse_ass_styled_text,
+    parse_ass_styled_text_with_defaults, parse_html_color, parse_markup_styled_text, parse_srt,
     parse_srt_styled_text, parse_subtitle_file, parse_vtt, parse_vtt_styled_text,
-    scan_external_subtitles, StyledSubtitleText, SubtitleAlignment, SubtitleParseError,
-    SubtitleStyleSpan,
+    scan_external_subtitles, AssDocument, AssScriptInfo, AssStyle, AssStyleDefaults,
+    StyledSubtitleText, SubtitleAlignment, SubtitleParseError, SubtitleStyleSpan,
 };
 pub use synthetic::{
     build_synthetic_full_mkv, build_synthetic_full_mp4, get_synthetic_full_mkv,

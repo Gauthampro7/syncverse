@@ -272,7 +272,7 @@ pub enum VideoColorPrimaries {
 }
 
 /// Complete frame colorimetry and HDR metadata for GPU YUV-to-RGB shader conversion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoColorimetry {
     /// YCbCr matrix coefficients.
     pub color_space: VideoColorSpace,
@@ -284,6 +284,10 @@ pub struct VideoColorimetry {
     pub primaries: VideoColorPrimaries,
     /// Component bit depth (e.g. `8`, `10`, `12`).
     pub bit_depth: u8,
+    /// Content Light Level maximum luminance (`MaxCLL`) in nits, if signaled by HDR10 metadata.
+    pub max_cll_nits: Option<f32>,
+    /// Mastering Display Color Volume (`MDCV`) peak luminance in nits, if signaled by HDR10 metadata.
+    pub mastering_max_nits: Option<f32>,
 }
 
 impl Default for VideoColorimetry {
@@ -294,6 +298,8 @@ impl Default for VideoColorimetry {
             transfer: VideoTransferFunction::Unspecified,
             primaries: VideoColorPrimaries::Unspecified,
             bit_depth: 8,
+            max_cll_nits: None,
+            mastering_max_nits: None,
         }
     }
 }
@@ -327,6 +333,20 @@ impl VideoColorimetry {
     #[inline]
     pub fn is_full_range(&self) -> bool {
         self.color_range == VideoColorRange::Full
+    }
+
+    /// Resolves the effective HDR mastering/content peak luminance in nits for adaptive tone-mapping.
+    ///
+    /// Prefers positive finite `max_cll_nits`, then `mastering_max_nits`, falling back to
+    /// `default_peak_nits` (typically `1000.0`). Values are clamped to `[203.0, 10_000.0]`.
+    #[inline]
+    pub fn effective_hdr_peak_nits(&self, default_peak_nits: f32) -> f32 {
+        let raw = self
+            .max_cll_nits
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or_else(|| self.mastering_max_nits.filter(|v| v.is_finite() && *v > 0.0))
+            .unwrap_or(default_peak_nits);
+        raw.clamp(203.0, 10_000.0)
     }
 }
 
@@ -1348,10 +1368,25 @@ mod tests {
             transfer: VideoTransferFunction::Pq,
             primaries: VideoColorPrimaries::Bt2020,
             bit_depth: 10,
+            max_cll_nits: Some(1500.0),
+            mastering_max_nits: Some(4000.0),
         };
         assert!(hdr.is_hdr());
         assert!(!hdr.is_full_range());
         assert_eq!(hdr.effective_color_space(2160), VideoColorSpace::Bt2020Ncl);
+        assert_eq!(hdr.effective_hdr_peak_nits(1000.0), 1500.0);
+
+        let mdcv_only = VideoColorimetry {
+            max_cll_nits: Some(0.0),
+            mastering_max_nits: Some(4000.0),
+            ..hdr
+        };
+        assert_eq!(mdcv_only.effective_hdr_peak_nits(1000.0), 4000.0);
+
+        let fallback_default = VideoColorimetry::default();
+        assert_eq!(fallback_default.max_cll_nits, None);
+        assert_eq!(fallback_default.mastering_max_nits, None);
+        assert_eq!(fallback_default.effective_hdr_peak_nits(1000.0), 1000.0);
 
         let p010 = VideoFramePlanar::new(1920, 1080, 500, 3, PlanarPixelFormat::P010Le, hdr);
         assert_eq!(p010.stride_y, 3840);

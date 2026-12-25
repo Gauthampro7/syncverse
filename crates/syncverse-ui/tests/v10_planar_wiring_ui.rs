@@ -35,6 +35,8 @@ fn make_hdr_p010_frame(width: u32, height: u32, pts_ms: u64, generation: u64) ->
         transfer: VideoTransferFunction::Pq,
         primaries: VideoColorPrimaries::Bt2020,
         bit_depth: 10,
+        max_cll_nits: None,
+        mastering_max_nits: None,
     };
     let mut frame =
         VideoFramePlanar::new(width, height, pts_ms, generation, PlanarPixelFormat::P010Le, color);
