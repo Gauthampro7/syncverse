@@ -80,6 +80,14 @@ pub(crate) enum WatchPartyRole {
     },
 }
 
+impl WatchPartyRole {
+    /// Returns `true` when an active watch-party host or client role is running.
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Extracts the local sender name for chat announcements and system records.
 pub(crate) fn get_sender_name(party_role: &WatchPartyRole) -> String {
     match party_role {
