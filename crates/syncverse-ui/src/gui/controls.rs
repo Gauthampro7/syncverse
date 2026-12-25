@@ -174,6 +174,8 @@ pub struct ControlsBarState {
     pub bookmark_markers: Vec<(f32, String)>,
     /// Output hovered seekbar timestamp in milliseconds so callers can request preview thumbnails asynchronously.
     pub hovered_seek_pts_ms: Option<u64>,
+    /// Active background smart clip export progress `(percent 0..=100, frame_accurate)`, or `None` when idle.
+    pub clip_export_progress: Option<(u8, bool)>,
 }
 
 impl Default for ControlsBarState {
@@ -210,6 +212,7 @@ impl Default for ControlsBarState {
             hover_thumbnail_pts_ms: None,
             bookmark_markers: Vec::new(),
             hovered_seek_pts_ms: None,
+            clip_export_progress: None,
         }
     }
 }
@@ -353,6 +356,17 @@ pub enum ControlsBarAction {
     PreviousTrack,
     /// Jump to next track in playlist/folder.
     NextTrack,
+    /// Export the active A-B loop interval `[start_ms, end_ms]` as a smart media clip.
+    ExportAbClip {
+        /// Loop start timestamp in milliseconds.
+        start_ms: u64,
+        /// Loop end timestamp in milliseconds.
+        end_ms: u64,
+        /// Whether to use frame-accurate re-encoding (`true`) or lossless keyframe stream copy (`false`).
+        frame_accurate: bool,
+    },
+    /// Cancel an active background smart clip export immediately.
+    CancelClipExport,
 }
 
 /// Modern sleek dark aesthetics palette for player controls bar.
@@ -1179,6 +1193,65 @@ impl PlaybackControlsBar {
             } else if resp.secondary_clicked() && duration_ms > 0 {
                 actions.push(ControlsBarAction::ClearAbRepeat);
             }
+
+            // 1-Click A-B Loop Clip Export / Live Progress & Cancel pill
+            if let Some((pct, accurate)) = state.clip_export_progress {
+                let mode_tag = if accurate { "Accurate" } else { "Lossless" };
+                let cancel_tip = format!(
+                    "Exporting {mode_tag} clip ({pct}%) — click to cancel"
+                );
+                let cancel_resp = theme::control_button_styled(
+                    &mut left_ui,
+                    RichText::new(format!("✂ {pct}% ✖"))
+                        .size(11.0)
+                        .strong()
+                        .color(Color32::from_rgb(250, 204, 21)),
+                    Vec2::new(68.0, 32.0),
+                    ControlButtonState::Active,
+                    ControlAccent::Amber,
+                    true,
+                    false,
+                    &cancel_tip,
+                );
+                if cancel_resp.clicked() {
+                    actions.push(ControlsBarAction::CancelClipExport);
+                }
+            } else if let AbRepeatState::Active { a_ms, b_ms } = state.ab_repeat {
+                if duration_ms > 0 && b_ms > a_ms {
+                    let clip_tip = format!(
+                        "Export A–B loop ({} – {}) as clip\nLeft-click: Instant lossless · Shift+Click / Right-click: Frame-accurate",
+                        ControlsBarState::format_timestamp(a_ms),
+                        ControlsBarState::format_timestamp(b_ms),
+                    );
+                    let clip_resp = theme::control_button_styled(
+                        &mut left_ui,
+                        RichText::new("✂ Clip A–B")
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                        Vec2::new(72.0, 32.0),
+                        ControlButtonState::Idle,
+                        ControlAccent::Sky,
+                        false,
+                        false,
+                        &clip_tip,
+                    );
+                    if clip_resp.clicked() {
+                        let shift_held = left_ui.input(|i| i.modifiers.shift);
+                        actions.push(ControlsBarAction::ExportAbClip {
+                            start_ms: a_ms,
+                            end_ms: b_ms,
+                            frame_accurate: shift_held,
+                        });
+                    } else if clip_resp.secondary_clicked() {
+                        actions.push(ControlsBarAction::ExportAbClip {
+                            start_ms: a_ms,
+                            end_ms: b_ms,
+                            frame_accurate: true,
+                        });
+                    }
+                }
+            }
         }
 
         // Monotonic Timecode HUD: hidden < 115px, MM:SS < 360px, MM:SS / MM:SS < 560px, full HH:MM:SS >= 560px
@@ -1791,6 +1864,32 @@ impl PlaybackControlsBar {
             {
                 actions.push(ControlsBarAction::ClearAbRepeat);
                 ui.close();
+            }
+            if let Some((pct, _)) = state.clip_export_progress {
+                if ui.button(format!("✂ Cancel Clip Export ({pct}%)")).clicked() {
+                    actions.push(ControlsBarAction::CancelClipExport);
+                    ui.close();
+                }
+            } else if let AbRepeatState::Active { a_ms, b_ms } = state.ab_repeat {
+                if duration_ms > 0 && b_ms > a_ms {
+                    ui.separator();
+                    if ui.button("✂ Clip A–B (Lossless)").clicked() {
+                        actions.push(ControlsBarAction::ExportAbClip {
+                            start_ms: a_ms,
+                            end_ms: b_ms,
+                            frame_accurate: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("✂ Clip A–B (Frame-Accurate)").clicked() {
+                        actions.push(ControlsBarAction::ExportAbClip {
+                            start_ms: a_ms,
+                            end_ms: b_ms,
+                            frame_accurate: true,
+                        });
+                        ui.close();
+                    }
+                }
             }
         });
 

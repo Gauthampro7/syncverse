@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
     commands::{
-        parse_dj_command, parse_export_command, parse_poll_close_command,
-        parse_transfer_host_command, parse_vote_command, DjCommand,
+        parse_clip_frame_accurate, parse_dj_command, parse_export_command,
+        parse_poll_close_command, parse_transfer_host_command, parse_vote_command, DjCommand,
     },
     format_help, format_sync_status_report, format_timecode, ActivePoll, BookmarkEntry,
     ChatDeduplicator, ChatError, ChatLogStorage, ChatRecord, ChatStore, ClearReport,
@@ -27,14 +27,16 @@ use syncverse_chat::{
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::audio::{
-    compute_replay_gain_linear, LinearResampler, LoudnessNormalizerConfig, ReplayGainMetadata,
-    ReplayGainMode, WsolaTimeStretcher, WSOLA_MIN_SPEED,
+    compute_replay_gain_linear, AudioOutputMode, LinearResampler, LoudnessNormalizerConfig,
+    MomentaryLoudnessMeter, ReplayGainMetadata, ReplayGainMode, StereoSpatializer,
+    WsolaTimeStretcher, WSOLA_MIN_SPEED,
 };
 use syncverse_codecs::frame::{PlanarFramePool, RgbaFramePool};
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
 use syncverse_codecs::{
-    apply_gain, true_peak_limit_sample, UniversalAudioDecoder, UniversalVideoDecoder,
-    VideoFramePlanar, VideoFrameRGBA,
+    apply_gain, export_smart_clip, true_peak_limit_sample, ClipExportError, ClipExportMode,
+    ClipExportOptions, UniversalAudioDecoder, UniversalVideoDecoder, VideoFramePlanar,
+    VideoFrameRGBA,
 };
 use syncverse_common::subtitles::{
     normalize_lang_tag, select_initial_subtitle_track_by_langs, SubtitleSource,
@@ -78,8 +80,9 @@ use crate::resume::{FileMemory, ResumeDecision, ResumePolicy, ResumeTracker};
 use crate::subtitle_runtime::{
     build_embedded_subtitle_decoders, choose_initial_subtitle_track,
     composite_active_bitmap_subtitle, extract_active_bitmap_subtitle,
-    find_exact_stem_sidecar_languages, process_embedded_subtitle_packet, to_ui_subtitle_tracks,
-    BitmapOverlayKey, EmbeddedSubtitleDecoderEntry,
+    find_exact_stem_sidecar_languages, process_embedded_subtitle_packet,
+    resolve_active_subtitle_cues, to_ui_subtitle_tracks, BitmapOverlayKey,
+    EmbeddedSubtitleDecoderEntry,
 };
 use crate::sync_runtime::{
     broadcast_chat_announcement, broadcast_host_room_state, broadcast_local_peer_status,
@@ -902,6 +905,15 @@ pub enum AudioWorkerCommand {
     SetNightMode(bool),
     /// Update stereo balance panning [-1.0, 1.0].
     SetStereoPan(f32),
+    /// Update Mid/Side stereo spatializer width multiplier `[0.0, 2.0]` (`1.0` = unity bypass).
+    SetStereoWidth(f32),
+    /// Reconfigure the audio worker sink, resampler, WSOLA, and LUFS meter for a new `(sample_rate, channels)` format.
+    ConfigureFormat {
+        /// Active PCM sample rate in Hz (e.g. `48_000`, `96_000`).
+        sample_rate: u32,
+        /// Active PCM channel count (e.g. `1`, `2`, `6`, `8`).
+        channels: u16,
+    },
     /// Update output volume gain `[0.0, 2.0]`.
     SetVolume(f32),
     /// Update ReplayGain / EBU R128 linear loudness normalization multiplier (`1.0` = unity).
@@ -916,6 +928,156 @@ pub enum AudioWorkerCommand {
     SwitchDevice(Option<String>),
     /// Cleanly terminates the audio worker thread.
     Shutdown,
+}
+
+/// State tracking an in-flight asynchronous smart clip export thread.
+struct ActiveClipExport {
+    cancel_flag: Arc<AtomicBool>,
+    progress_pct: Arc<AtomicU8>,
+    in_flight: Arc<AtomicBool>,
+    frame_accurate: bool,
+    last_emitted_pct: u8,
+}
+
+/// Spawns a dedicated `"syncverse-clip-export"` worker thread executing [`export_smart_clip`]
+/// with cooperative cancellation (`cancel_flag`) and monotonic `0..=100` progress (`progress_pct`).
+#[allow(clippy::too_many_arguments)]
+fn spawn_smart_clip_export(
+    input_path: PathBuf,
+    start_ms: u64,
+    end_ms: u64,
+    frame_accurate: bool,
+    label: Option<String>,
+    emit_chat_record: bool,
+    event_tx: Sender<UiEvent>,
+) -> ActiveClipExport {
+    let output_path = build_clip_output_path(&input_path, start_ms, end_ms);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let progress_pct = Arc::new(AtomicU8::new(0));
+    let in_flight = Arc::new(AtomicBool::new(true));
+
+    let mode_label = if frame_accurate {
+        "frame-accurate"
+    } else {
+        "lossless"
+    };
+    let _ = event_tx.send(UiEvent::ClipExportProgress {
+        percent: 0,
+        frame_accurate,
+    });
+    let _ = event_tx.send(UiEvent::HudNotification {
+        text: format!(
+            "✂️ Exporting {mode_label} clip ({} – {})...",
+            format_timecode(start_ms),
+            format_timecode(end_ms)
+        ),
+        timestamp: Instant::now(),
+    });
+
+    let worker_cancel = Arc::clone(&cancel_flag);
+    let worker_progress = Arc::clone(&progress_pct);
+    let worker_in_flight = Arc::clone(&in_flight);
+    let _ = thread::Builder::new()
+        .name("syncverse-clip-export".to_string())
+        .spawn(move || {
+            let options = ClipExportOptions {
+                mode: if frame_accurate {
+                    ClipExportMode::FrameAccurate
+                } else {
+                    ClipExportMode::LosslessKeyframe
+                },
+                cancel_flag: Some(worker_cancel),
+                progress_pct: Some(worker_progress),
+            };
+            let res = export_smart_clip(&input_path, &output_path, start_ms, end_ms, &options);
+            worker_in_flight.store(false, Ordering::Release);
+
+            let done_wall_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let done_now = Instant::now();
+
+            match res {
+                Ok(export) => {
+                    let out_name = export
+                        .output_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("clip");
+                    let size_kb = (export.bytes_written / 1024).max(1);
+                    let tag = label
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|l| format!(" \"{l}\""))
+                        .unwrap_or_default();
+                    let msg = format!(
+                        "✂️ Clip{tag} ({mode_label}) exported: {out_name} ({:.1}s, {size_kb} KB)",
+                        export.actual_duration_ms as f64 / 1000.0
+                    );
+                    let _ = event_tx.send(UiEvent::ClipExportProgress {
+                        percent: 100,
+                        frame_accurate,
+                    });
+                    let _ = event_tx.send(UiEvent::ClipExportFinished {
+                        output_path: Some(export.output_path.display().to_string()),
+                        error: None,
+                        cancelled: false,
+                    });
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: msg.clone(),
+                        timestamp: done_now,
+                    });
+                    if emit_chat_record {
+                        let _ = event_tx.send(UiEvent::NewChatRecord(
+                            RoomAnnouncement::create_record(done_wall_ms, start_ms, &msg),
+                        ));
+                    }
+                }
+                Err(ClipExportError::Cancelled) => {
+                    let msg = "✂️ Clip export cancelled".to_string();
+                    let _ = event_tx.send(UiEvent::ClipExportFinished {
+                        output_path: None,
+                        error: None,
+                        cancelled: true,
+                    });
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: msg.clone(),
+                        timestamp: done_now,
+                    });
+                    if emit_chat_record {
+                        let _ = event_tx.send(UiEvent::NewChatRecord(
+                            RoomAnnouncement::create_record(done_wall_ms, start_ms, &msg),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("❌ Clip export failed: {err}");
+                    let _ = event_tx.send(UiEvent::ClipExportFinished {
+                        output_path: None,
+                        error: Some(err.to_string()),
+                        cancelled: false,
+                    });
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: msg.clone(),
+                        timestamp: done_now,
+                    });
+                    if emit_chat_record {
+                        let _ = event_tx.send(UiEvent::NewChatRecord(
+                            RoomAnnouncement::create_record(done_wall_ms, start_ms, &msg),
+                        ));
+                    }
+                }
+            }
+        });
+
+    ActiveClipExport {
+        cancel_flag,
+        progress_pct,
+        in_flight,
+        frame_accurate,
+        last_emitted_pct: 0,
+    }
 }
 
 /// Formats a millisecond timestamp into a filesystem-safe clip segment label (e.g. `01m30s`).
@@ -966,6 +1128,9 @@ struct PendingAudioChunk {
     processed: bool,
 }
 
+/// Minimum interval between `UiEvent::AudioTelemetryUpdated` emissions (~10 Hz).
+const AUDIO_TELEMETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Dispatches a single [`AudioWorkerCommand`] inside [`run_audio_sink_worker_with_sink`].
 ///
 /// Returns `false` when [`AudioWorkerCommand::Shutdown`] is received.
@@ -979,13 +1144,17 @@ fn handle_audio_worker_command(
     equalizer: &mut syncverse_codecs::audio::AudioEqualizer10Band,
     compressor: &mut Option<syncverse_codecs::audio::AudioDynamicsCompressor>,
     night_mode: &mut NightModeProcessor,
+    spatializer: &mut StereoSpatializer,
+    lufs_meter: &mut MomentaryLoudnessMeter,
+    active_sample_rate: &mut u32,
+    active_channels: &mut u16,
     stereo_pan: &mut f32,
     volume: &mut f32,
     replay_gain: &mut f32,
     muted: &mut bool,
     speed: &mut f64,
     audio_delay_ms: &mut i64,
-    resampler: &LinearResampler,
+    resampler: &mut LinearResampler,
     wsola: &mut WsolaTimeStretcher,
     clock: &MasterClock,
     event_tx: Option<&Sender<UiEvent>>,
@@ -999,6 +1168,7 @@ fn handle_audio_worker_command(
                 c.reset();
             }
             night_mode.reset();
+            lufs_meter.reset();
             resampler.reset();
             wsola.reset();
             let _ = sink.flush();
@@ -1022,6 +1192,47 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::SetStereoPan(pan) => {
             *stereo_pan = pan;
+        }
+        AudioWorkerCommand::SetStereoWidth(width) => {
+            spatializer.set_width(width);
+        }
+        AudioWorkerCommand::ConfigureFormat {
+            sample_rate,
+            channels,
+        } => {
+            let sr = sample_rate.clamp(8_000, 384_000);
+            let ch = channels.clamp(1, 8);
+            if sr != *active_sample_rate || ch != *active_channels {
+                *active_sample_rate = sr;
+                *active_channels = ch;
+                let _ = sink.reconfigure_format(sr, ch);
+                let effective = if *muted { 0.0 } else { *volume };
+                sink.set_volume(effective);
+                sink.set_muted(*muted);
+                if !clock.is_playing() {
+                    let _ = sink.pause();
+                }
+                if let Ok(new_resampler) = LinearResampler::new(sr, sr, ch) {
+                    let _ = new_resampler.set_speed_ratio(*speed);
+                    *resampler = new_resampler;
+                }
+                let mut new_wsola = WsolaTimeStretcher::new(sr, ch);
+                new_wsola.set_speed(*speed);
+                *wsola = new_wsola;
+                let was_night_enabled = night_mode.is_enabled();
+                *night_mode = NightModeProcessor::new(sr);
+                night_mode.set_enabled(was_night_enabled);
+                *lufs_meter = MomentaryLoudnessMeter::new(sr);
+                *needs_fade_in = true;
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::AudioTelemetryUpdated {
+                        momentary_lufs: lufs_meter.momentary_lufs(),
+                        sample_peak_dbfs: lufs_meter.sample_peak_dbfs(),
+                        sample_rate: sr,
+                        channels: ch,
+                    });
+                }
+            }
         }
         AudioWorkerCommand::SetVolume(vol) => {
             *volume = vol.clamp(0.0, 2.0);
@@ -1177,6 +1388,11 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     let mut compressor: Option<syncverse_codecs::audio::AudioDynamicsCompressor> = None;
     let mut night_mode = NightModeProcessor::new(48_000);
     night_mode.set_enabled(false);
+    let mut spatializer = StereoSpatializer::default();
+    let mut active_sample_rate: u32 = sink.sample_rate().max(8_000);
+    let mut active_channels: u16 = sink.channels().clamp(1, 8);
+    let mut lufs_meter = MomentaryLoudnessMeter::new(active_sample_rate);
+    let mut last_telemetry_emit = Instant::now();
     let mut stereo_pan: f32 = 0.0;
     let mut volume: f32 = 1.0;
     let mut replay_gain: f32 = 1.0;
@@ -1184,9 +1400,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     let mut speed: f64 = 1.0;
     let mut audio_delay_ms: i64 = 0;
     let mut last_reopen_attempt: Option<Instant> = None;
-    let resampler = LinearResampler::new(48_000, 48_000, 2)
-        .expect("48kHz stereo LinearResampler initialization must succeed");
-    let mut wsola = WsolaTimeStretcher::new(48_000, 2);
+    let mut resampler = LinearResampler::new(active_sample_rate, active_sample_rate, active_channels)
+        .expect("initial LinearResampler initialization must succeed");
+    let mut wsola = WsolaTimeStretcher::new(active_sample_rate, active_channels);
     let mut resampled_buf: Vec<f32> = Vec::with_capacity(4096);
 
     while running.load(Ordering::Relaxed) {
@@ -1201,13 +1417,17 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                 &mut equalizer,
                 &mut compressor,
                 &mut night_mode,
+                &mut spatializer,
+                &mut lufs_meter,
+                &mut active_sample_rate,
+                &mut active_channels,
                 &mut stereo_pan,
                 &mut volume,
                 &mut replay_gain,
                 &mut muted,
                 &mut speed,
                 &mut audio_delay_ms,
-                &resampler,
+                &mut resampler,
                 &mut wsola,
                 &clock,
                 event_tx.as_ref(),
@@ -1256,13 +1476,17 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut equalizer,
                         &mut compressor,
                         &mut night_mode,
+                        &mut spatializer,
+                        &mut lufs_meter,
+                        &mut active_sample_rate,
+                        &mut active_channels,
                         &mut stereo_pan,
                         &mut volume,
                         &mut replay_gain,
                         &mut muted,
                         &mut speed,
                         &mut audio_delay_ms,
-                        &resampler,
+                        &mut resampler,
                         &mut wsola,
                         &clock,
                         event_tx.as_ref(),
@@ -1294,13 +1518,17 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut equalizer,
                         &mut compressor,
                         &mut night_mode,
+                        &mut spatializer,
+                        &mut lufs_meter,
+                        &mut active_sample_rate,
+                        &mut active_channels,
                         &mut stereo_pan,
                         &mut volume,
                         &mut replay_gain,
                         &mut muted,
                         &mut speed,
                         &mut audio_delay_ms,
-                        &resampler,
+                        &mut resampler,
                         &mut wsola,
                         &clock,
                         event_tx.as_ref(),
@@ -1359,13 +1587,17 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut equalizer,
                         &mut compressor,
                         &mut night_mode,
+                        &mut spatializer,
+                        &mut lufs_meter,
+                        &mut active_sample_rate,
+                        &mut active_channels,
                         &mut stereo_pan,
                         &mut volume,
                         &mut replay_gain,
                         &mut muted,
                         &mut speed,
                         &mut audio_delay_ms,
-                        &resampler,
+                        &mut resampler,
                         &mut wsola,
                         &clock,
                         event_tx.as_ref(),
@@ -1409,21 +1641,45 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                     }
                 }
 
-                // Apply stereo panning, dynamic compression, 10-band equalizer, and Night Mode DSP before resampling
-                if stereo_pan.abs() > 0.01 {
-                    syncverse_codecs::audio::AudioStereoPan::pan_interleaved(
-                        &mut samples,
-                        stereo_pan,
-                    );
+                // Zero-allocation audio DSP chain: spatializer, stereo pan, compressor, EQ, Night Mode, and BS.1770 LUFS metering.
+                if active_channels == 2 {
+                    spatializer.process(&mut samples);
+                    if stereo_pan.abs() > 0.01 {
+                        syncverse_codecs::audio::AudioStereoPan::pan_interleaved(
+                            &mut samples,
+                            stereo_pan,
+                        );
+                    }
+                    if let Some(ref mut c) = compressor {
+                        c.process(&mut samples);
+                    }
+                    if equalizer.is_active() {
+                        equalizer.process_interleaved(&mut samples);
+                    }
+                    if night_mode.is_enabled() {
+                        night_mode.process(&mut samples);
+                    }
+                } else if active_channels == 1 {
+                    if let Some(ref mut c) = compressor {
+                        c.process_mono(&mut samples);
+                    }
+                    if night_mode.is_enabled() {
+                        night_mode.process_mono(&mut samples);
+                    }
                 }
-                if let Some(ref mut c) = compressor {
-                    c.process(&mut samples);
-                }
-                if equalizer.is_active() {
-                    equalizer.process_interleaved(&mut samples);
-                }
-                if night_mode.is_enabled() {
-                    night_mode.process(&mut samples);
+
+                // Zero-allocation ITU-R BS.1770-4 momentary loudness & peak metering (1..=8ch inline)
+                lufs_meter.process(&samples, active_channels);
+                if let Some(ref tx) = event_tx {
+                    if last_telemetry_emit.elapsed() >= AUDIO_TELEMETRY_INTERVAL {
+                        last_telemetry_emit = Instant::now();
+                        let _ = tx.send(UiEvent::AudioTelemetryUpdated {
+                            momentary_lufs: lufs_meter.momentary_lufs(),
+                            sample_peak_dbfs: lufs_meter.sample_peak_dbfs(),
+                            sample_rate: active_sample_rate,
+                            channels: active_channels,
+                        });
+                    }
                 }
 
                 // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
@@ -1489,13 +1745,17 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                                         &mut equalizer,
                                         &mut compressor,
                                         &mut night_mode,
+                                        &mut spatializer,
+                                        &mut lufs_meter,
+                                        &mut active_sample_rate,
+                                        &mut active_channels,
                                         &mut stereo_pan,
                                         &mut volume,
                                         &mut replay_gain,
                                         &mut muted,
                                         &mut speed,
                                         &mut audio_delay_ms,
-                                        &resampler,
+                                        &mut resampler,
                                         &mut wsola,
                                         &clock,
                                         event_tx.as_ref(),
@@ -1769,6 +2029,10 @@ struct PlaybackSession {
     available_subtitle_tracks: Vec<CommonSubtitleTrack>,
     selected_subtitle_track_index: Option<usize>,
     subtitle_track_id: Option<u64>,
+    selected_secondary_subtitle_track_index: Option<usize>,
+    secondary_subtitle_track_id: Option<u64>,
+    audio_output_mode: AudioOutputMode,
+    preserve_native_sample_rate: bool,
     subtitle_decoders: HashMap<u64, EmbeddedSubtitleDecoderEntry>,
     duration_ms: u64,
     eof_reached: bool,
@@ -2095,6 +2359,10 @@ impl PlaybackSession {
             available_subtitle_tracks,
             selected_subtitle_track_index,
             subtitle_track_id,
+            selected_secondary_subtitle_track_index: None,
+            secondary_subtitle_track_id: None,
+            audio_output_mode: AudioOutputMode::default(),
+            preserve_native_sample_rate: false,
             subtitle_decoders,
             duration_ms,
             eof_reached: false,
@@ -2150,8 +2418,53 @@ impl PlaybackSession {
                 (None, "Off".to_string())
             }
         };
-        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+        self.demuxer.set_active_subtitle_tracks(
+            self.subtitle_track_id,
+            self.secondary_subtitle_track_id,
+        );
         result
+    }
+
+    /// Switches the optional secondary (dual-subtitle) track to `track_idx` (`None` = Off).
+    fn select_secondary_subtitle_track(
+        &mut self,
+        track_idx: Option<usize>,
+    ) -> (Option<usize>, String) {
+        let result = match track_idx {
+            Some(idx) if idx < self.available_subtitle_tracks.len() => {
+                self.selected_secondary_subtitle_track_index = Some(idx);
+                let track = &self.available_subtitle_tracks[idx];
+                self.secondary_subtitle_track_id = if track.source == SubtitleSource::Embedded {
+                    Some(track.id as u64)
+                } else {
+                    None
+                };
+                (Some(idx), track.display_label())
+            }
+            _ => {
+                self.selected_secondary_subtitle_track_index = None;
+                self.secondary_subtitle_track_id = None;
+                (None, "Off".to_string())
+            }
+        };
+        self.demuxer.set_active_subtitle_tracks(
+            self.subtitle_track_id,
+            self.secondary_subtitle_track_id,
+        );
+        result
+    }
+
+    /// Applies the active [`AudioOutputMode`] and native Hi-Res sample-rate preservation setting
+    /// to the open [`UniversalAudioDecoder`].
+    fn apply_audio_decoder_settings(&mut self) {
+        if let Some(ref mut adec) = self.audio_decoder {
+            adec.set_output_mode(self.audio_output_mode);
+            adec.set_target_sample_rate(if self.preserve_native_sample_rate {
+                None
+            } else {
+                Some(48_000)
+            });
+        }
     }
 
     /// Non-disruptively backfills cues for a newly selected embedded subtitle track across
@@ -2163,9 +2476,25 @@ impl PlaybackSession {
         current_pts: u64,
         ui_event_tx: Option<&Sender<UiEvent>>,
     ) {
-        let Some(sub_id) = self.subtitle_track_id else {
-            return;
-        };
+        if let Some(sub_id) = self.subtitle_track_id {
+            self.backfill_embedded_subtitle_stream(sub_id, current_pts, ui_event_tx);
+        }
+    }
+
+    /// Non-disruptively backfills cues for a newly selected secondary embedded subtitle stream.
+    fn backfill_secondary_subtitle_non_disruptive(&mut self, current_pts: u64) {
+        if let Some(sub_id) = self.secondary_subtitle_track_id {
+            self.backfill_embedded_subtitle_stream(sub_id, current_pts, None);
+        }
+    }
+
+    /// Internal shared backfill helper for a single embedded subtitle stream `sub_id`.
+    fn backfill_embedded_subtitle_stream(
+        &mut self,
+        sub_id: u64,
+        current_pts: u64,
+        ui_event_tx: Option<&Sender<UiEvent>>,
+    ) {
         let catchup_dts = self.last_demuxed_video_dts;
         let was_eof = self.eof_reached;
         let backtrack_ms = current_pts.saturating_sub(SUBTITLE_SEEK_BACKTRACK_MS);
@@ -2225,7 +2554,10 @@ impl PlaybackSession {
         // Restore active streams and re-align demuxer position cleanly without disrupting video.
         self.demuxer
             .set_active_streams(self.video_track_id, self.audio_track_id, false);
-        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+        self.demuxer.set_active_subtitle_tracks(
+            self.subtitle_track_id,
+            self.secondary_subtitle_track_id,
+        );
 
         if was_eof {
             self.eof_reached = true;
@@ -2298,10 +2630,14 @@ impl PlaybackSession {
         };
 
         self.audio_decoder = Some(new_decoder);
+        self.apply_audio_decoder_settings();
         self.audio_track_id = Some(track_id);
         self.demuxer
             .set_active_streams(self.video_track_id, Some(track_id), false);
-        self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+        self.demuxer.set_active_subtitle_tracks(
+            self.subtitle_track_id,
+            self.secondary_subtitle_track_id,
+        );
 
         let desc = format_track_info(&track);
         Ok(desc)
@@ -2356,6 +2692,12 @@ impl PlaybackSession {
                 }
             }
             if !pcm.samples.is_empty() {
+                if pcm.sample_rate > 0 && pcm.channels > 0 {
+                    let _ = audio_tx.send(AudioWorkerCommand::ConfigureFormat {
+                        sample_rate: pcm.sample_rate,
+                        channels: pcm.channels,
+                    });
+                }
                 let _ = audio_tx.send(AudioWorkerCommand::TimestampedSamples {
                     pts_ms: pcm.pts_ms,
                     samples: pcm.samples,
@@ -2653,7 +2995,10 @@ impl PlaybackSession {
                 // Always restore normal active stream masks before main seek or interrupt return.
                 self.demuxer
                     .set_active_streams(self.video_track_id, self.audio_track_id, false);
-                self.demuxer.set_active_subtitle_track(self.subtitle_track_id);
+                self.demuxer.set_active_subtitle_tracks(
+                    self.subtitle_track_id,
+                    self.secondary_subtitle_track_id,
+                );
                 if let Some(interrupt) = bt_interrupt {
                     return interrupt;
                 }
@@ -3612,6 +3957,11 @@ fn run_playback_worker_core(
     let mut last_emitted_host_locked: bool = false;
     let mut host_playlist_version: u64 = 0;
     let mut local_playlist_items: Vec<(String, u64, [u8; 32])> = Vec::new();
+    let mut audio_output_mode = AudioOutputMode::default();
+    let mut preserve_native_sample_rate: bool = false;
+    let mut last_audio_format: (u32, u16) = (48_000, 2);
+    let mut last_emitted_secondary_cues: Vec<syncverse_ui::SubtitleCue> = Vec::new();
+    let mut active_clip_export: Option<ActiveClipExport> = None;
 
     while running.load(Ordering::Relaxed) {
         // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
@@ -3744,6 +4094,12 @@ fn run_playback_worker_core(
                             is_loop_enabled = false;
                             auto_paused_for_buffering = false;
                             pts_hist.clear();
+                            new_session.audio_output_mode = audio_output_mode;
+                            new_session.preserve_native_sample_rate = preserve_native_sample_rate;
+                            new_session.apply_audio_decoder_settings();
+                            last_emitted_secondary_cues.clear();
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
 
                             let open_decision = if is_stream || is_live {
                                 current_file_key = None;
@@ -4461,6 +4817,9 @@ fn run_playback_worker_core(
                     session = None;
                     video_sink.clear_overflow();
                     video_sink.clear_bitmap_subtitle(&event_tx);
+                    last_emitted_secondary_cues.clear();
+                    let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
+                    let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
                     current_file_path = None;
                     current_file_name = None;
                     current_file_size = 0;
@@ -4767,6 +5126,33 @@ fn run_playback_worker_core(
                             text: notif,
                             timestamp: Instant::now(),
                         });
+                    }
+                }
+                PlayerCommand::SetSecondarySubtitleTrack(track_index) => {
+                    if let Some(ref mut sess) = session {
+                        let (idx, name) = sess.select_secondary_subtitle_track(track_index);
+                        let cur_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
+                        sess.backfill_secondary_subtitle_non_disruptive(cur_pts);
+                        let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
+                        let _ = event_tx.send(UiEvent::SubtitleDataDiscovered(ui_tracks));
+                        let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(idx));
+                        let sec_track = idx.and_then(|i| sess.available_subtitle_tracks.get(i));
+                        let cues = resolve_active_subtitle_cues(sec_track, cur_pts, subtitle_delay_ms);
+                        last_emitted_secondary_cues = cues.clone();
+                        let _ = event_tx.send(UiEvent::SecondarySubtitleCues(cues));
+                        let notif = if idx.is_some() {
+                            format!("Secondary Subtitles: {name}")
+                        } else {
+                            "Secondary Subtitles: Off".to_string()
+                        };
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: notif,
+                            timestamp: Instant::now(),
+                        });
+                    } else {
+                        last_emitted_secondary_cues.clear();
+                        let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
+                        let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
                     }
                 }
                 PlayerCommand::CycleSubtitleTrack => {
@@ -5801,88 +6187,26 @@ fn run_playback_worker_core(
                                 let _ = event_tx.send(UiEvent::NewChatRecord(rec));
 
                                 if let Some(input_path) = current_file_path.clone() {
-                                    let output_path = build_clip_output_path(
-                                        &input_path,
-                                        start_pts_ms,
-                                        end_pts_ms,
-                                    );
-                                    let clip_event_tx = event_tx.clone();
-                                    let clip_label = label.clone();
-                                    let _ = event_tx.send(UiEvent::HudNotification {
-                                        text: format!(
-                                            "✂️ Exporting clip ({} – {})...",
-                                            format_timecode(start_pts_ms),
-                                            format_timecode(end_pts_ms)
-                                        ),
-                                        timestamp: now,
-                                    });
-                                    let _ = thread::Builder::new()
-                                        .name("syncverse-clip-export".to_string())
-                                        .spawn(move || {
-                                            let done_wall_ms = SystemTime::now()
-                                                .duration_since(UNIX_EPOCH)
-                                                .map(|d| d.as_millis() as u64)
-                                                .unwrap_or(0);
-                                            let done_now = Instant::now();
-                                            match syncverse_codecs::clip_export::export_lossless_clip(
-                                                &input_path,
-                                                &output_path,
-                                                start_pts_ms,
-                                                end_pts_ms,
-                                            ) {
-                                                Ok(res) => {
-                                                    let out_name = res
-                                                        .output_path
-                                                        .file_name()
-                                                        .and_then(|n| n.to_str())
-                                                        .unwrap_or("clip");
-                                                    let size_kb = (res.bytes_written / 1024).max(1);
-                                                    let tag = clip_label
-                                                        .as_deref()
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(|l| format!(" \"{l}\""))
-                                                        .unwrap_or_default();
-                                                    let msg = format!(
-                                                        "✂️ Clip{tag} exported: {out_name} ({:.1}s, {size_kb} KB)",
-                                                        res.actual_duration_ms as f64 / 1000.0
-                                                    );
-                                                    let _ = clip_event_tx.send(
-                                                        UiEvent::HudNotification {
-                                                            text: msg.clone(),
-                                                            timestamp: done_now,
-                                                        },
-                                                    );
-                                                    let _ = clip_event_tx.send(
-                                                        UiEvent::NewChatRecord(
-                                                            RoomAnnouncement::create_record(
-                                                                done_wall_ms,
-                                                                start_pts_ms,
-                                                                &msg,
-                                                            ),
-                                                        ),
-                                                    );
-                                                }
-                                                Err(err) => {
-                                                    let msg =
-                                                        format!("❌ Clip export failed: {err}");
-                                                    let _ = clip_event_tx.send(
-                                                        UiEvent::HudNotification {
-                                                            text: msg.clone(),
-                                                            timestamp: done_now,
-                                                        },
-                                                    );
-                                                    let _ = clip_event_tx.send(
-                                                        UiEvent::NewChatRecord(
-                                                            RoomAnnouncement::create_record(
-                                                                done_wall_ms,
-                                                                start_pts_ms,
-                                                                &msg,
-                                                            ),
-                                                        ),
-                                                    );
-                                                }
-                                            }
+                                    let already_running = active_clip_export
+                                        .as_ref()
+                                        .is_some_and(|e| e.in_flight.load(Ordering::Acquire));
+                                    if already_running {
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: "✂️ Clip export already in progress — cancel first".to_string(),
+                                            timestamp: now,
                                         });
+                                    } else {
+                                        let frame_accurate = parse_clip_frame_accurate(&text);
+                                        active_clip_export = Some(spawn_smart_clip_export(
+                                            input_path,
+                                            start_pts_ms,
+                                            end_pts_ms,
+                                            frame_accurate,
+                                            label.clone(),
+                                            true,
+                                            event_tx.clone(),
+                                        ));
+                                    }
                                 } else {
                                     let msg =
                                         "❌ Clip export failed: no media file loaded".to_string();
@@ -6596,6 +6920,86 @@ fn run_playback_worker_core(
                         timestamp: Instant::now(),
                     });
                 }
+                PlayerCommand::SetAudioOutputMode(mode) => {
+                    audio_output_mode = mode;
+                    if let Some(ref mut sess) = session {
+                        sess.audio_output_mode = mode;
+                        sess.apply_audio_decoder_settings();
+                    }
+                    let label = match mode {
+                        AudioOutputMode::Stereo => "Stereo",
+                        AudioOutputMode::StereoDialogueBoost => "Dialogue Boost (+3 dB)",
+                        AudioOutputMode::SurroundPassthrough => "Surround Passthrough",
+                        AudioOutputMode::Mono => "Mono",
+                    };
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: format!("Audio Output Mode: {label}"),
+                        timestamp: Instant::now(),
+                    });
+                }
+                PlayerCommand::SetPreserveNativeSampleRate(preserve) => {
+                    preserve_native_sample_rate = preserve;
+                    if let Some(ref mut sess) = session {
+                        sess.preserve_native_sample_rate = preserve;
+                        sess.apply_audio_decoder_settings();
+                    }
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: if preserve {
+                            "Hi-Res Audio: Preserving Native Sample Rate".to_string()
+                        } else {
+                            "Hi-Res Audio: Standard 48 kHz Output".to_string()
+                        },
+                        timestamp: Instant::now(),
+                    });
+                }
+                PlayerCommand::SetStereoWidth(width) => {
+                    let clamped = if width.is_finite() {
+                        width.clamp(0.0, 2.0)
+                    } else {
+                        1.0
+                    };
+                    let _ = audio_tx.send(AudioWorkerCommand::SetStereoWidth(clamped));
+                }
+                PlayerCommand::ExportSmartClip {
+                    start_ms,
+                    end_ms,
+                    frame_accurate,
+                } => {
+                    let already_running = active_clip_export
+                        .as_ref()
+                        .is_some_and(|e| e.in_flight.load(Ordering::Acquire));
+                    if already_running {
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: "✂️ Clip export already in progress — cancel first".to_string(),
+                            timestamp: Instant::now(),
+                        });
+                    } else if let Some(input_path) = current_file_path.clone() {
+                        active_clip_export = Some(spawn_smart_clip_export(
+                            input_path,
+                            start_ms,
+                            end_ms,
+                            frame_accurate,
+                            None,
+                            false,
+                            event_tx.clone(),
+                        ));
+                    } else {
+                        let _ = event_tx.send(UiEvent::ClipExportFinished {
+                            output_path: None,
+                            error: Some("no media file loaded".to_string()),
+                            cancelled: false,
+                        });
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: "❌ Clip export failed: no media file loaded".to_string(),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+                PlayerCommand::CancelClipExport => {
+                    if let Some(ref exp) = active_clip_export {
+                        exp.cancel_flag.store(true, Ordering::Release);
+                    }
+                }
                 PlayerCommand::ResumeAccept => {
                     if let Some(target_ms) = pending_resume_pos_ms.take() {
                         if matches!(party_role, WatchPartyRole::None) {
@@ -7096,6 +7500,20 @@ fn run_playback_worker_core(
                                         if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
                                             for pcm in pcm_frames {
                                                 if !pcm.samples.is_empty() {
+                                                    if pcm.sample_rate > 0
+                                                        && pcm.channels > 0
+                                                        && (pcm.sample_rate, pcm.channels)
+                                                            != last_audio_format
+                                                    {
+                                                        last_audio_format =
+                                                            (pcm.sample_rate, pcm.channels);
+                                                        let _ = audio_tx.send(
+                                                            AudioWorkerCommand::ConfigureFormat {
+                                                                sample_rate: pcm.sample_rate,
+                                                                channels: pcm.channels,
+                                                            },
+                                                        );
+                                                    }
                                                     let _ = audio_tx.send(
                                                         AudioWorkerCommand::TimestampedSamples {
                                                             pts_ms: pcm.pts_ms,
@@ -8786,6 +9204,34 @@ fn run_playback_worker_core(
                 }
             }
 
+            // Poll active clip export progress and resolve active secondary subtitle cues.
+            if let Some(ref mut exp) = active_clip_export {
+                let pct = exp.progress_pct.load(Ordering::Relaxed);
+                if pct > exp.last_emitted_pct && pct < 100 {
+                    exp.last_emitted_pct = pct;
+                    let _ = event_tx.send(UiEvent::ClipExportProgress {
+                        percent: pct,
+                        frame_accurate: exp.frame_accurate,
+                    });
+                }
+                if !exp.in_flight.load(Ordering::Acquire) {
+                    active_clip_export = None;
+                }
+            }
+
+            if let Some(ref sess) = session {
+                if let Some(sec_idx) = sess.selected_secondary_subtitle_track_index {
+                    let sec_track = sess.available_subtitle_tracks.get(sec_idx);
+                    let cur_pts_u64 = current_pts_ms.max(0.0) as u64;
+                    let resolved =
+                        resolve_active_subtitle_cues(sec_track, cur_pts_u64, subtitle_delay_ms);
+                    if resolved != last_emitted_secondary_cues {
+                        last_emitted_secondary_cues = resolved.clone();
+                        let _ = event_tx.send(UiEvent::SecondarySubtitleCues(resolved));
+                    }
+                }
+            }
+
             let (
                 peer_count,
                 peers_ready,
@@ -9467,13 +9913,17 @@ mod tests {
         let mut comp = None;
         let mut night_mode = NightModeProcessor::new(48_000);
         night_mode.set_enabled(false);
+        let mut spatializer = StereoSpatializer::default();
+        let mut lufs_meter = MomentaryLoudnessMeter::new(48_000);
+        let mut active_sr = 48_000u32;
+        let mut active_ch = 2u16;
         let mut pan = 0.0f32;
         let mut vol = 1.0f32;
         let mut replay_gain = 1.0f32;
         let mut muted = false;
         let mut speed = 1.0f64;
         let mut delay_ms = 0i64;
-        let resampler = LinearResampler::new(48_000, 48_000, 2).unwrap();
+        let mut resampler = LinearResampler::new(48_000, 48_000, 2).unwrap();
         let mut wsola = WsolaTimeStretcher::new(48_000, 2);
         let clock = MasterClock::new(0.0, 1.0, PlaybackState::Playing);
 
@@ -9486,13 +9936,17 @@ mod tests {
             &mut eq,
             &mut comp,
             &mut night_mode,
+            &mut spatializer,
+            &mut lufs_meter,
+            &mut active_sr,
+            &mut active_ch,
             &mut pan,
             &mut vol,
             &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
-            &resampler,
+            &mut resampler,
             &mut wsola,
             &clock,
             None,
@@ -9510,13 +9964,17 @@ mod tests {
             &mut eq,
             &mut comp,
             &mut night_mode,
+            &mut spatializer,
+            &mut lufs_meter,
+            &mut active_sr,
+            &mut active_ch,
             &mut pan,
             &mut vol,
             &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
-            &resampler,
+            &mut resampler,
             &mut wsola,
             &clock,
             None,
@@ -9532,13 +9990,17 @@ mod tests {
             &mut eq,
             &mut comp,
             &mut night_mode,
+            &mut spatializer,
+            &mut lufs_meter,
+            &mut active_sr,
+            &mut active_ch,
             &mut pan,
             &mut vol,
             &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
-            &resampler,
+            &mut resampler,
             &mut wsola,
             &clock,
             None,
@@ -9554,13 +10016,17 @@ mod tests {
             &mut eq,
             &mut comp,
             &mut night_mode,
+            &mut spatializer,
+            &mut lufs_meter,
+            &mut active_sr,
+            &mut active_ch,
             &mut pan,
             &mut vol,
             &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
-            &resampler,
+            &mut resampler,
             &mut wsola,
             &clock,
             None,
@@ -9576,13 +10042,17 @@ mod tests {
             &mut eq,
             &mut comp,
             &mut night_mode,
+            &mut spatializer,
+            &mut lufs_meter,
+            &mut active_sr,
+            &mut active_ch,
             &mut pan,
             &mut vol,
             &mut replay_gain,
             &mut muted,
             &mut speed,
             &mut delay_ms,
-            &resampler,
+            &mut resampler,
             &mut wsola,
             &clock,
             None,

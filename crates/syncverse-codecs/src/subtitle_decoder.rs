@@ -6,7 +6,7 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 use ffmpeg_next as ffmpeg;
-use syncverse_common::subtitles::{SubtitleBitmap, SubtitleCue, SubtitleTextSpan};
+use syncverse_common::subtitles::{SubtitleBitmap, SubtitleCue};
 use syncverse_common::time::MediaTime;
 use syncverse_demux::subtitles::style::{
     parse_ass_styled_text, parse_markup_styled_text, parse_srt_styled_text, parse_vtt_styled_text,
@@ -112,6 +112,35 @@ pub struct UniversalSubtitleDecoder {
     stream_time_base: ffmpeg::Rational,
     canvas_width: u32,
     canvas_height: u32,
+    ass_play_res: (u32, u32),
+}
+
+/// Parses `PlayResX` / `PlayResY` from an embedded ASS/SSA extradata header, defaulting to `(384, 288)`.
+fn parse_ass_play_res_from_extradata(extradata: &[u8]) -> (u32, u32) {
+    let mut rx = 384u32;
+    let mut ry = 288u32;
+    let text = String::from_utf8_lossy(extradata);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((key, val)) = trimmed.split_once(':') {
+            let key_l = key.trim().to_ascii_lowercase();
+            let val_trimmed = val.trim();
+            if key_l == "playresx" {
+                if let Ok(v) = val_trimmed.parse::<u32>() {
+                    if v > 0 {
+                        rx = v;
+                    }
+                }
+            } else if key_l == "playresy" {
+                if let Ok(v) = val_trimmed.parse::<u32>() {
+                    if v > 0 {
+                        ry = v;
+                    }
+                }
+            }
+        }
+    }
+    (rx, ry)
 }
 
 impl UniversalSubtitleDecoder {
@@ -139,6 +168,20 @@ impl UniversalSubtitleDecoder {
             stream_time_base
         } else {
             ffmpeg::Rational(1, 1000)
+        };
+
+        // Extract ASS PlayResX/PlayResY from extradata when present (defaults to 384x288).
+        // SAFETY: `params.as_ptr()` returns a valid non-null `AVCodecParameters` pointer; we check
+        // `extradata` non-null and `extradata_size > 0` before slicing.
+        let ass_play_res = unsafe {
+            let raw = params.as_ptr();
+            if !raw.is_null() && !(*raw).extradata.is_null() && (*raw).extradata_size > 0 {
+                let slice =
+                    std::slice::from_raw_parts((*raw).extradata, (*raw).extradata_size as usize);
+                parse_ass_play_res_from_extradata(slice)
+            } else {
+                (384, 288)
+            }
         };
 
         let opened = match ffmpeg::codec::context::Context::from_parameters(params.clone()) {
@@ -169,6 +212,7 @@ impl UniversalSubtitleDecoder {
                     stream_time_base: effective_tb,
                     canvas_width,
                     canvas_height,
+                    ass_play_res,
                 })
             }
             Err(e) => {
@@ -179,6 +223,7 @@ impl UniversalSubtitleDecoder {
                         stream_time_base: effective_tb,
                         canvas_width: 0,
                         canvas_height: 0,
+                        ass_play_res,
                     })
                 } else {
                     Err(CodecError::Decoder(format!(
@@ -232,6 +277,7 @@ impl UniversalSubtitleDecoder {
             stream_time_base: tb,
             canvas_width,
             canvas_height,
+            ass_play_res: (384, 288),
         }
     }
 
@@ -278,6 +324,7 @@ impl UniversalSubtitleDecoder {
                         duration_ms,
                         self.canvas_width,
                         self.canvas_height,
+                        self.ass_play_res,
                     ));
                 }
                 Ok(false) => {
@@ -309,6 +356,7 @@ impl UniversalSubtitleDecoder {
             data,
             pts_ms,
             duration_ms,
+            self.ass_play_res,
         ))
     }
 
@@ -344,31 +392,22 @@ fn ms_to_tb_ticks(
     (pts_ticks, dur_ticks)
 }
 
-/// Converts a [`StyledSubtitleText`] into a [`SubtitleCue`] with populated `style_spans` and `alignment`.
-fn styled_to_cue(start_ms: u64, end_ms: u64, styled: StyledSubtitleText) -> Option<SubtitleCue> {
-    let text = styled.plain_text();
-    if text.is_empty() {
-        return None;
-    }
-    let alignment = Some(styled.alignment.to_ass_an());
-    let style_spans: Vec<SubtitleTextSpan> = styled
-        .spans
-        .into_iter()
-        .map(|s| SubtitleTextSpan {
-            text: s.text,
-            bold: s.bold,
-            italic: s.italic,
-            underline: s.underline,
-            color_rgba: s.color_rgba,
-        })
-        .collect();
-    Some(SubtitleCue::new_styled(
+/// Converts a [`StyledSubtitleText`] into a [`SubtitleCue`] preserving `style_spans`,
+/// `rich_spans`, `alignment`, `position`, `move_anim`, `clip_rect`, and `fade_ms`.
+fn styled_to_cue(
+    start_ms: u64,
+    end_ms: u64,
+    styled: StyledSubtitleText,
+    play_res: (u32, u32),
+) -> Option<SubtitleCue> {
+    let rx = if play_res.0 > 0 { play_res.0 } else { 384 };
+    let ry = if play_res.1 > 0 { play_res.1 } else { 288 };
+    styled.into_cue_with_play_res(
         MediaTime::from_millis(start_ms),
         MediaTime::from_millis(end_ms),
-        text,
-        style_spans,
-        alignment,
-    ))
+        rx,
+        ry,
+    )
 }
 
 /// Decodes an MP4 `mov_text` / `tx3g` packet (`u16::from_be_bytes` length prefix + UTF-8 text,
@@ -398,7 +437,7 @@ fn decode_mov_text_packet(
     let dur = duration_ms
         .filter(|&d| d > 0)
         .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS);
-    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled) {
+    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled, (384, 288)) {
         Some(cue) => vec![DecodedSubtitleEvent::Cue(cue)],
         None => vec![DecodedSubtitleEvent::ClearActive { at_ms: pts_ms }],
     }
@@ -410,6 +449,7 @@ fn decode_text_packet_fallback(
     data: &[u8],
     pts_ms: u64,
     duration_ms: Option<u64>,
+    play_res: (u32, u32),
 ) -> Vec<DecodedSubtitleEvent> {
     if data.is_empty() {
         return Vec::new();
@@ -441,7 +481,7 @@ fn decode_text_packet_fallback(
     let dur = duration_ms
         .filter(|&d| d > 0)
         .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS);
-    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled) {
+    match styled_to_cue(pts_ms, pts_ms.saturating_add(dur), styled, play_res) {
         Some(cue) => vec![DecodedSubtitleEvent::Cue(cue)],
         None => Vec::new(),
     }
@@ -454,6 +494,7 @@ fn extract_events_from_avsubtitle(
     duration_ms: Option<u64>,
     canvas_width: u32,
     canvas_height: u32,
+    play_res: (u32, u32),
 ) -> Vec<DecodedSubtitleEvent> {
     let start_ms = pts_ms.saturating_add(sub.start() as u64);
     let rects = sub.rects();
@@ -496,7 +537,7 @@ fn extract_events_from_avsubtitle(
                                 .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS),
                         )
                     };
-                    if let Some(cue) = styled_to_cue(start_ms, end_ms, styled) {
+                    if let Some(cue) = styled_to_cue(start_ms, end_ms, styled, play_res) {
                         events.push(DecodedSubtitleEvent::Cue(cue));
                     }
                 }
@@ -537,7 +578,7 @@ fn extract_events_from_avsubtitle(
                                     .unwrap_or(DEFAULT_TEXT_CUE_DURATION_MS),
                             )
                         };
-                        if let Some(cue) = styled_to_cue(start_ms, end_ms, styled) {
+                        if let Some(cue) = styled_to_cue(start_ms, end_ms, styled, play_res) {
                             events.push(DecodedSubtitleEvent::Cue(cue));
                         }
                     }
@@ -784,6 +825,7 @@ mod tests {
             b"<c.yellow><b>Alert</b></c> normal",
             3_000,
             Some(1_500),
+            (384, 288),
         );
         assert_eq!(vtt_events.len(), 1);
         match &vtt_events[0] {
@@ -793,6 +835,30 @@ mod tests {
                 assert_eq!(cue.style_spans.len(), 2);
                 assert!(cue.style_spans[0].bold);
                 assert_eq!(cue.style_spans[0].color_rgba, Some([255, 255, 0, 255]));
+            }
+            other => panic!("expected Cue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_live_embedded_ass_preserves_move_clip_fade_and_rich_spans() {
+        let mut ass_dec = UniversalSubtitleDecoder::new_packet_parser("ass");
+        let ass_pkt = b"42,0,Default,,0,0,0,,{\\move(0,144,384,144,100,900)\\clip(38,28,345,259)\\fad(100,200)\\fs30\\alpha&H40&\\kf50}Sing{\\kf50}Along";
+        let events = ass_dec.decode_packet(ass_pkt, 2_000, Some(2_000)).unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DecodedSubtitleEvent::Cue(cue) => {
+                assert_eq!(cue.text, "SingAlong");
+                assert!(cue.move_anim.is_some(), "move_anim must be preserved");
+                assert!(cue.clip_rect.is_some(), "clip_rect must be preserved");
+                assert_eq!(cue.fade_ms, Some((100, 200)));
+                assert_eq!(cue.rich_spans.len(), 2);
+                assert!(cue.rich_spans[0].font_size_scale.unwrap_or(1.0) > 1.2);
+                assert_eq!(cue.rich_spans[0].alpha, Some(0xBF));
+                assert_eq!(cue.rich_spans[0].karaoke_start_ms, Some(0));
+                assert_eq!(cue.rich_spans[0].karaoke_duration_ms, Some(500));
+                assert!(cue.rich_spans[0].karaoke_fill);
+                assert_eq!(cue.rich_spans[1].karaoke_start_ms, Some(500));
             }
             other => panic!("expected Cue, got {other:?}"),
         }
@@ -863,7 +929,7 @@ mod tests {
     #[test]
     fn test_avsubtitle_zero_rect_emits_clear_active() {
         let sub = ffmpeg::Subtitle::new();
-        let events = extract_events_from_avsubtitle(&sub, 7_500, None, 1920, 1080);
+        let events = extract_events_from_avsubtitle(&sub, 7_500, None, 1920, 1080, (1920, 1080));
         assert_eq!(
             events,
             vec![DecodedSubtitleEvent::ClearActive { at_ms: 7_500 }]

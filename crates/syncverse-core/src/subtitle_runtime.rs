@@ -50,10 +50,30 @@ pub fn to_ui_subtitle_tracks(tracks: &[CommonSubtitleTrack]) -> Vec<UiSubtitleTr
 }
 
 /// Converts an in-tree [`CommonSubtitleCue`] into a UI [`UiSubtitleCue`], preserving
-/// inline `style_spans` (bold/italic/underline/RGBA color) and optional `\an1..9` `alignment`.
+/// inline `style_spans`, `rich_spans`, `alignment`, `position`, `move_anim`, `clip_rect`, and `fade_ms`.
 #[inline]
 pub fn to_ui_subtitle_cue(cue: &CommonSubtitleCue) -> UiSubtitleCue {
     UiSubtitleCue::from(cue)
+}
+
+/// Resolves all active text subtitle cues from `track` at `pts_ms` adjusted by `subtitle_delay_ms`,
+/// converting them into UI [`UiSubtitleCue`] entries ready for dual-subtitle overlay rendering.
+pub(crate) fn resolve_active_subtitle_cues(
+    track: Option<&CommonSubtitleTrack>,
+    pts_ms: u64,
+    subtitle_delay_ms: i64,
+) -> Vec<UiSubtitleCue> {
+    let Some(track) = track else {
+        return Vec::new();
+    };
+    let effective_pts_ms = (pts_ms as i64).saturating_sub(subtitle_delay_ms).max(0) as u64;
+    let effective_time = MediaTime::from_millis(effective_pts_ms);
+    track
+        .active_cues_at(effective_time)
+        .into_iter()
+        .filter(|cue| !cue.text.trim().is_empty())
+        .map(to_ui_subtitle_cue)
+        .collect()
 }
 
 /// Builds a [`UniversalSubtitleDecoder`] for each embedded subtitle stream in `track_infos`.

@@ -90,6 +90,10 @@ pub struct UpdateBannerInfo {
     pub release_url: String,
     /// Direct download URL for the target installer or binary.
     pub download_url: Option<String>,
+    /// Direct download URL for the release `SHA256SUMS.txt` manifest, if published.
+    pub checksums_url: Option<String>,
+    /// Resolved expected SHA-256 hex digest for the selected platform asset, if available.
+    pub expected_sha256: Option<String>,
 }
 
 /// Information for rendering the unpause gate blocked on-screen alert banner.
@@ -145,9 +149,11 @@ pub struct SyncverseApp {
     audio_track_index: usize,
     audio_tracks: Vec<String>,
     subtitle_track_index: Option<usize>,
+    secondary_subtitle_track_index: Option<usize>,
     subtitle_tracks: Vec<String>,
     subtitle_overlay: SubtitleOverlay,
     active_subtitle_cues: Vec<SubtitleCue>,
+    active_secondary_subtitle_cues: Vec<SubtitleCue>,
     subtitle_track_data: Vec<SubtitleTrack>,
     bitmap_subtitle_cues: BTreeMap<usize, Vec<(u64, SubtitleBitmapCue)>>,
     bitmap_cue_seq: u64,
@@ -161,6 +167,7 @@ pub struct SyncverseApp {
     reaction_system: crate::gui::reactions::ReactionSystem,
     idle_inhibitor: crate::gui::inhibit::IdleInhibitor,
     mpris_manager: crate::gui::mpris::MprisManager,
+    taskbar_progress: crate::gui::taskbar::TaskbarProgressController,
     loop_enabled: bool,
     cached_clipboard: Option<String>,
     last_sent_window_title: Option<String>,
@@ -255,9 +262,11 @@ impl Default for SyncverseApp {
             audio_track_index: 0,
             audio_tracks: Vec::new(),
             subtitle_track_index: None,
+            secondary_subtitle_track_index: None,
             subtitle_tracks: Vec::new(),
             subtitle_overlay: SubtitleOverlay::new(),
             active_subtitle_cues: Vec::new(),
+            active_secondary_subtitle_cues: Vec::new(),
             subtitle_track_data: Vec::new(),
             bitmap_subtitle_cues: BTreeMap::new(),
             bitmap_cue_seq: 0,
@@ -271,6 +280,7 @@ impl Default for SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx.clone()),
+            taskbar_progress: crate::gui::taskbar::TaskbarProgressController::noop(),
             loop_enabled: false,
             cached_clipboard: None,
             last_sent_window_title: None,
@@ -519,9 +529,11 @@ impl SyncverseApp {
             audio_track_index: 0,
             audio_tracks: Vec::new(),
             subtitle_track_index: None,
+            secondary_subtitle_track_index: None,
             subtitle_tracks: Vec::new(),
             subtitle_overlay: SubtitleOverlay::new(),
             active_subtitle_cues: Vec::new(),
+            active_secondary_subtitle_cues: Vec::new(),
             subtitle_track_data: Vec::new(),
             bitmap_subtitle_cues: BTreeMap::new(),
             bitmap_cue_seq: 0,
@@ -535,6 +547,7 @@ impl SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx.clone()),
+            taskbar_progress: crate::gui::taskbar::TaskbarProgressController::new(),
             loop_enabled: false,
             cached_clipboard: None,
             last_sent_window_title: None,
@@ -679,9 +692,11 @@ impl SyncverseApp {
             audio_track_index: 0,
             audio_tracks: Vec::new(),
             subtitle_track_index: None,
+            secondary_subtitle_track_index: None,
             subtitle_tracks: Vec::new(),
             subtitle_overlay: SubtitleOverlay::new(),
             active_subtitle_cues: Vec::new(),
+            active_secondary_subtitle_cues: Vec::new(),
             subtitle_track_data: Vec::new(),
             bitmap_subtitle_cues: BTreeMap::new(),
             bitmap_cue_seq: 0,
@@ -695,6 +710,7 @@ impl SyncverseApp {
             reaction_system: crate::gui::reactions::ReactionSystem::new(),
             idle_inhibitor: crate::gui::inhibit::IdleInhibitor::new(),
             mpris_manager: crate::gui::mpris::MprisManager::start(command_tx),
+            taskbar_progress: crate::gui::taskbar::TaskbarProgressController::noop(),
             loop_enabled: false,
             cached_clipboard: None,
             last_sent_window_title: None,
@@ -1693,6 +1709,39 @@ impl SyncverseApp {
         let _ = self.command_tx.send(PlayerCommand::SelectSubtitleTrack(track_idx));
     }
 
+    /// Selects the optional secondary (dual-subtitle) track by index (`None` for Off/Disabled).
+    pub fn select_secondary_subtitle_track(&mut self, track_idx: Option<usize>) {
+        self.secondary_subtitle_track_index = track_idx;
+        self.active_secondary_subtitle_cues.clear();
+        let _ = self
+            .command_tx
+            .send(PlayerCommand::SetSecondarySubtitleTrack(track_idx));
+    }
+
+    /// Returns the currently selected secondary (dual-subtitle) track index, if enabled.
+    #[inline]
+    pub fn secondary_subtitle_track_index(&self) -> Option<usize> {
+        self.secondary_subtitle_track_index
+    }
+
+    /// Returns a shared reference to the native taskbar/dock progress controller.
+    #[inline]
+    pub fn taskbar_progress(&self) -> &crate::gui::taskbar::TaskbarProgressController {
+        &self.taskbar_progress
+    }
+
+    /// Returns a shared reference to the About dialog.
+    #[inline]
+    pub fn about_dialog(&self) -> &AboutDialog {
+        &self.about_dialog
+    }
+
+    /// Returns a mutable reference to the About dialog.
+    #[inline]
+    pub fn about_dialog_mut(&mut self) -> &mut AboutDialog {
+        &mut self.about_dialog
+    }
+
     /// Invalidates the active subtitle lookup cache.
     pub fn invalidate_subtitle_cache(&self) {
         if let Ok(mut cache) = self.cached_subtitle.try_borrow_mut() {
@@ -2303,10 +2352,17 @@ impl SyncverseApp {
                     release_url,
                     download_url,
                 } => {
+                    let (prev_checksums, prev_sha) = self
+                        .update_info
+                        .as_ref()
+                        .map(|u| (u.checksums_url.clone(), u.expected_sha256.clone()))
+                        .unwrap_or((None, None));
                     self.update_info = Some(UpdateBannerInfo {
                         latest_version,
                         release_url,
                         download_url,
+                        checksums_url: prev_checksums,
+                        expected_sha256: prev_sha,
                     });
                     self.is_update_banner_dismissed = false;
                     self.update_status_toast = None;
@@ -2674,6 +2730,61 @@ impl SyncverseApp {
                         }
                     }
                     self.sidebar_state.shared_queue_items = items;
+                }
+                UiEvent::SecondarySubtitleTrackChanged(track_index) => {
+                    self.secondary_subtitle_track_index = track_index;
+                    if track_index.is_none() {
+                        self.active_secondary_subtitle_cues.clear();
+                    }
+                    ctx.request_repaint();
+                }
+                UiEvent::SecondarySubtitleCues(cues) => {
+                    self.active_secondary_subtitle_cues = cues;
+                    ctx.request_repaint();
+                }
+                UiEvent::AudioTelemetryUpdated {
+                    momentary_lufs,
+                    sample_peak_dbfs,
+                    sample_rate,
+                    channels,
+                } => {
+                    self.effects_dialog.update_audio_telemetry(
+                        momentary_lufs,
+                        sample_peak_dbfs,
+                        sample_rate,
+                        channels,
+                    );
+                    if self.effects_dialog.is_open {
+                        ctx.request_repaint();
+                    }
+                }
+                UiEvent::ClipExportProgress {
+                    percent,
+                    frame_accurate,
+                } => {
+                    self.controls_state.clip_export_progress =
+                        Some((percent.min(100), frame_accurate));
+                    ctx.request_repaint();
+                }
+                UiEvent::ClipExportFinished { .. } => {
+                    self.controls_state.clip_export_progress = None;
+                    ctx.request_repaint();
+                }
+                UiEvent::UpdateInfoDiscovered(info) => {
+                    if let Some(ref mut banner) = self.update_info {
+                        banner.checksums_url = info.checksums_url.clone();
+                        banner.expected_sha256 = info.expected_sha256.clone();
+                    } else {
+                        self.update_info = Some(UpdateBannerInfo {
+                            latest_version: info.latest_version.clone(),
+                            release_url: info.release_url.clone(),
+                            download_url: info.download_url.clone(),
+                            checksums_url: info.checksums_url.clone(),
+                            expected_sha256: info.expected_sha256.clone(),
+                        });
+                    }
+                    self.about_dialog.set_update_info(Some(info));
+                    ctx.request_repaint();
                 }
             }
         }
@@ -3715,6 +3826,43 @@ impl SyncverseApp {
             self.is_loading_file = None;
         }
 
+        // 7a. Update native OS taskbar / dock progress indicator (non-blocking, quantized & throttled)
+        {
+            use crate::gui::taskbar::TaskbarProgressState;
+            let dur_pts = snapshot.media_duration_pts;
+            let (tb_state, tb_progress) = if self.current_file.is_none() && dur_pts == 0 {
+                (TaskbarProgressState::Hidden, 0.0)
+            } else {
+                let ratio = if dur_pts > 0 {
+                    (snapshot.media_position_pts as f64 / dur_pts as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                match snapshot.playback_state {
+                    crate::snapshot::PLAYBACK_STATE_PLAYING => {
+                        if dur_pts > 0 {
+                            (TaskbarProgressState::Playing, ratio)
+                        } else {
+                            (TaskbarProgressState::Buffering, 0.0)
+                        }
+                    }
+                    crate::snapshot::PLAYBACK_STATE_PAUSED => {
+                        if dur_pts > 0 {
+                            (TaskbarProgressState::Paused, ratio)
+                        } else {
+                            (TaskbarProgressState::Hidden, 0.0)
+                        }
+                    }
+                    crate::snapshot::PLAYBACK_STATE_BUFFERING
+                    | crate::snapshot::PLAYBACK_STATE_SEEKING => {
+                        (TaskbarProgressState::Buffering, 0.0)
+                    }
+                    _ => (TaskbarProgressState::Hidden, 0.0),
+                }
+            };
+            self.taskbar_progress.update_at(tb_state, tb_progress, now);
+        }
+
         let content_w = ctx.content_rect().width();
         let banner_max_w = (content_w - 24.0).max(160.0);
 
@@ -3742,6 +3890,14 @@ impl SyncverseApp {
                                         egui::RichText::new(format!("(current: v{})", env!("CARGO_PKG_VERSION")))
                                             .small()
                                             .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    );
+                                }
+                                if update.checksums_url.is_some() || update.expected_sha256.is_some() {
+                                    ui.label(
+                                        egui::RichText::new("🔒 SHA-256 checksums published")
+                                            .small()
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(134, 239, 172)),
                                     );
                                 }
 
@@ -4918,6 +5074,20 @@ impl SyncverseApp {
                         ControlsBarAction::NextTrack => {
                             self.play_next_file(now);
                         }
+                        ControlsBarAction::ExportAbClip {
+                            start_ms,
+                            end_ms,
+                            frame_accurate,
+                        } => {
+                            let _ = self.command_tx.send(PlayerCommand::ExportSmartClip {
+                                start_ms,
+                                end_ms,
+                                frame_accurate,
+                            });
+                        }
+                        ControlsBarAction::CancelClipExport => {
+                            let _ = self.command_tx.send(PlayerCommand::CancelClipExport);
+                        }
                     }
                 }
             });
@@ -4947,6 +5117,7 @@ impl SyncverseApp {
                 let mut request_open_jump_time = false;
                 let mut request_select_audio_track: Option<usize> = None;
                 let mut request_select_subtitle_track: Option<Option<usize>> = None;
+                let mut request_select_secondary_subtitle_track: Option<Option<usize>> = None;
                 let mut request_toggle_stats = false;
                 let mut request_ctx_toggle_pause = false;
                 let mut request_ctx_stop = false;
@@ -5101,6 +5272,27 @@ impl SyncverseApp {
                                 request_select_subtitle_track = Some(Some(idx));
                             }
                         }
+                        ui.separator();
+                        ui.menu_button("Secondary Subtitle (Dual Sub)", |ui| {
+                            let sec_off = self.secondary_subtitle_track_index.is_none();
+                            let off_lbl = if sec_off { "✓ Off" } else { "Off" };
+                            if ui.selectable_label(sec_off, off_lbl).clicked() {
+                                ui.close();
+                                request_select_secondary_subtitle_track = Some(None);
+                            }
+                            for (idx, track) in self.subtitle_tracks.iter().enumerate() {
+                                let is_selected = self.secondary_subtitle_track_index == Some(idx);
+                                let lbl = if is_selected {
+                                    format!("✓ {track}")
+                                } else {
+                                    track.clone()
+                                };
+                                if ui.selectable_label(is_selected, lbl).clicked() {
+                                    ui.close();
+                                    request_select_secondary_subtitle_track = Some(Some(idx));
+                                }
+                            }
+                        });
                         ui.separator();
                         if ui.button("Subtitle Settings & Delay...").clicked() {
                             ui.close();
@@ -5283,6 +5475,27 @@ impl SyncverseApp {
                     self.osd_overlay.show_notification(msg, now);
                     ctx.request_repaint();
                 }
+                if let Some(sec_idx) = request_select_secondary_subtitle_track {
+                    self.select_secondary_subtitle_track(sec_idx);
+                    let msg = match sec_idx {
+                        Some(idx) => {
+                            let track_name = self
+                                .subtitle_tracks
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Track {}", idx + 1));
+                            format!(
+                                "Secondary Subtitles: [{}/{}] {}",
+                                idx + 1,
+                                self.subtitle_tracks.len(),
+                                track_name
+                            )
+                        }
+                        None => "Secondary Subtitles: Off".to_string(),
+                    };
+                    self.osd_overlay.show_notification(msg, now);
+                    ctx.request_repaint();
+                }
 
                 if let Some(ar) = menu_aspect_ratio {
                     self.apply_aspect_ratio(ar, true);
@@ -5357,8 +5570,9 @@ impl SyncverseApp {
                     let sub_pts_ms = self
                         .controls_state
                         .effective_position_ms(snapshot.media_position_pts / 1_000_000, now);
+                    let query_ms = (sub_pts_ms as i64).saturating_sub(self.subtitle_delay_ms);
+                    let mut has_animated_cue = false;
                     if let Some(track_idx) = self.subtitle_track_index {
-                        let query_ms = (sub_pts_ms as i64).saturating_sub(self.subtitle_delay_ms);
                         let cues = if track_idx < self.subtitle_track_data.len() {
                             &self.subtitle_track_data[track_idx].cues
                         } else {
@@ -5367,13 +5581,46 @@ impl SyncverseApp {
                         let styled_cues = find_active_cues(cues, query_ms);
                         if styled_cues.iter().any(|c| c.is_styled()) {
                             for cue in styled_cues {
-                                self.subtitle_overlay.render_cue(ui, video_rect, cue);
+                                if cue.is_animated() {
+                                    has_animated_cue = true;
+                                }
+                                self.subtitle_overlay
+                                    .render_cue_at(ui, video_rect, cue, query_ms);
                             }
                         } else if let Some(active_text) = self.current_active_subtitle(sub_pts_ms) {
                             self.subtitle_overlay.render(ui, video_rect, &active_text);
                         }
                     } else if let Some(active_text) = self.current_active_subtitle(sub_pts_ms) {
                         self.subtitle_overlay.render(ui, video_rect, &active_text);
+                    }
+
+                    // Dual Subtitle: render active secondary cues simultaneously in the top safe band.
+                    if let Some(sec_idx) = self.secondary_subtitle_track_index {
+                        if !self.active_secondary_subtitle_cues.is_empty() {
+                            let sec_refs: Vec<&SubtitleCue> =
+                                self.active_secondary_subtitle_cues.iter().collect();
+                            self.subtitle_overlay.render_secondary_cues(
+                                ui,
+                                video_rect,
+                                &sec_refs,
+                                query_ms,
+                            );
+                        } else if sec_idx < self.subtitle_track_data.len() {
+                            let sec_refs =
+                                find_active_cues(&self.subtitle_track_data[sec_idx].cues, query_ms);
+                            if !sec_refs.is_empty() {
+                                self.subtitle_overlay.render_secondary_cues(
+                                    ui,
+                                    video_rect,
+                                    &sec_refs,
+                                    query_ms,
+                                );
+                            }
+                        }
+                    }
+
+                    if has_animated_cue && snapshot.is_playing() {
+                        ctx.request_repaint();
                     }
                     if let Some((cache_key, bmp)) = self.current_active_bitmap_subtitle(sub_pts_ms) {
                         let norm_x = (bmp.canvas_width > 0)
@@ -5712,6 +5959,32 @@ impl SyncverseApp {
                 crate::gui::EffectsAction::AudioStereoPanChanged(pan) => {
                     let _ = self.command_tx.send(PlayerCommand::SetAudioStereoPan(pan));
                 }
+                crate::gui::EffectsAction::StereoWidthChanged(width) => {
+                    let _ = self.command_tx.send(PlayerCommand::SetStereoWidth(width));
+                }
+                crate::gui::EffectsAction::AudioOutputModeChanged(mode) => {
+                    let _ = self.command_tx.send(PlayerCommand::SetAudioOutputMode(mode));
+                    self.osd_overlay.show_notification(
+                        format!(
+                            "Audio Output: {}",
+                            crate::gui::effects_dialog::audio_output_mode_label(mode)
+                        ),
+                        now,
+                    );
+                }
+                crate::gui::EffectsAction::PreserveNativeSampleRateChanged(preserve) => {
+                    let _ = self
+                        .command_tx
+                        .send(PlayerCommand::SetPreserveNativeSampleRate(preserve));
+                    self.osd_overlay.show_notification(
+                        if preserve {
+                            "Hi-Res Audio: Preserving Native Sample Rate".to_string()
+                        } else {
+                            "Hi-Res Audio: Standard 48 kHz".to_string()
+                        },
+                        now,
+                    );
+                }
                 crate::gui::EffectsAction::NightModeChanged(enabled) => {
                     let _ = self.command_tx.send(PlayerCommand::SetNightMode(enabled));
                     self.osd_overlay.show_notification(
@@ -5870,6 +6143,49 @@ impl SyncverseApp {
                         format!("Subtitles: [{}/{}] {}", idx + 1, self.subtitle_tracks.len(), track_name)
                     }
                     None => "Subtitles: Off".to_string(),
+                };
+                self.osd_overlay.show_notification(msg, now);
+            }
+        });
+
+        ui.menu_button("Secondary Subtitle (Dual Sub)", |ui| {
+            let mut selected_sec: Option<Option<usize>> = None;
+            let is_off = self.secondary_subtitle_track_index.is_none();
+            let off_lbl = if is_off { "✓ Off" } else { "Off" };
+            if ui.selectable_label(is_off, off_lbl).clicked() {
+                ui.close();
+                selected_sec = Some(None);
+            }
+            for (idx, track_name) in self.subtitle_tracks.iter().enumerate() {
+                let is_selected = self.secondary_subtitle_track_index == Some(idx);
+                let display_label = if is_selected {
+                    format!("✓ Track {} - {}", idx + 1, track_name)
+                } else {
+                    format!("Track {} - {}", idx + 1, track_name)
+                };
+                if ui.selectable_label(is_selected, display_label).clicked() {
+                    ui.close();
+                    selected_sec = Some(Some(idx));
+                }
+            }
+            if let Some(target_sec) = selected_sec {
+                self.select_secondary_subtitle_track(target_sec);
+                ctx.request_repaint();
+                let msg = match target_sec {
+                    Some(idx) => {
+                        let track_name = self
+                            .subtitle_tracks
+                            .get(idx)
+                            .map(|s| s.as_str())
+                            .unwrap_or("Track");
+                        format!(
+                            "Secondary Subtitles: [{}/{}] {}",
+                            idx + 1,
+                            self.subtitle_tracks.len(),
+                            track_name
+                        )
+                    }
+                    None => "Secondary Subtitles: Off".to_string(),
                 };
                 self.osd_overlay.show_notification(msg, now);
             }

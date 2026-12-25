@@ -40,7 +40,10 @@ pub use h264::{
     extract_nal_units, parse_annex_b, parse_avcc, unescape_rbsp, AnnexBScanner, H264Decoder,
     NalHeader, NalUnitType, Pps, SliceHeader, SliceType, Sps,
 };
-pub use clip_export::{export_lossless_clip, ClipExportError, ClipExportResult};
+pub use clip_export::{
+    export_lossless_clip, export_smart_clip, ClipExportError, ClipExportMode, ClipExportOptions,
+    ClipExportResult,
+};
 pub use subtitle_decoder::{DecodedSubtitleEvent, UniversalSubtitleDecoder};
 pub use hwaccel::{
     DecoderBackend, HwDeviceContext, HwFallbackReason, HwdecConfig, HwdecPolicy, HwdecPolicyError,

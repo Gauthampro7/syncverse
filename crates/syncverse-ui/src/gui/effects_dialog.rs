@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, Vec2, Window};
-use syncverse_codecs::audio::{AudioEqualizerConfig, EqualizerPreset, BAND_FREQUENCIES};
+use syncverse_codecs::audio::{
+    AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, BAND_FREQUENCIES,
+};
 use crate::gui::video_effects::VideoColorAdjustments;
 
 /// Duration for displaying the subtle `"✓ Auto-enabled"` inline badge after dragging a slider.
@@ -79,6 +81,12 @@ pub enum EffectsAction {
     },
     /// Audio stereo panning updated [-1.0, 1.0].
     AudioStereoPanChanged(f32),
+    /// Mid/Side stereo spatializer width multiplier updated [0.0, 2.0].
+    StereoWidthChanged(f32),
+    /// Audio output channel layout mode updated (Stereo, Dialogue Boost, Surround Passthrough, Mono).
+    AudioOutputModeChanged(AudioOutputMode),
+    /// Native Hi-Res sample-rate preservation toggled.
+    PreserveNativeSampleRateChanged(bool),
     /// Late-night dialogue boost + dynamic range control DSP preset toggled.
     NightModeChanged(bool),
     /// Video picture color adjustments updated.
@@ -110,6 +118,20 @@ pub struct EffectsDialog {
     pub compressor_makeup_gain_db: f32,
     /// Stereo pan position [-1.0, 1.0].
     pub stereo_pan: f32,
+    /// Mid/Side stereo spatializer width multiplier `[0.0, 2.0]` (`1.0` = normal).
+    pub stereo_width: f32,
+    /// Active audio decoder output mode (Stereo, Dialogue Boost, Surround Passthrough, Mono).
+    pub audio_output_mode: AudioOutputMode,
+    /// Whether Hi-Res native sample-rate preservation is enabled (`true` = preserve native rate).
+    pub preserve_native_sample_rate: bool,
+    /// Live momentary loudness readout in LUFS (`-70.0..=0.0`).
+    pub momentary_lufs: f32,
+    /// Live sample peak readout in dBFS (`-120.0..=0.0`).
+    pub sample_peak_dbfs: f32,
+    /// Active audio output sample rate in Hz (e.g. `48_000`, `96_000`).
+    pub active_sample_rate: u32,
+    /// Active audio output channel count (e.g. `1`, `2`, `6`, `8`).
+    pub active_channels: u16,
     /// Active video picture adjustments.
     pub video_adjustments: VideoColorAdjustments,
     /// Whether any EQ band slider has been manually edited since the last preset selection.
@@ -135,12 +157,51 @@ impl Default for EffectsDialog {
             compressor_ratio: 3.5,
             compressor_makeup_gain_db: 2.0,
             stereo_pan: 0.0,
+            stereo_width: 1.0,
+            audio_output_mode: AudioOutputMode::Stereo,
+            preserve_native_sample_rate: false,
+            momentary_lufs: -70.0,
+            sample_peak_dbfs: -120.0,
+            active_sample_rate: 48_000,
+            active_channels: 2,
             video_adjustments: VideoColorAdjustments::default(),
             is_custom_preset: false,
             eq_auto_enabled_until: None,
             compressor_auto_enabled_until: None,
             video_auto_enabled_until: None,
         }
+    }
+}
+
+/// Formats an audio `(sample_rate, channels)` pair into a compact badge string
+/// (e.g., `"96 kHz • 5.1"`, `"48 kHz • Stereo"`, `"44.1 kHz • Mono"`).
+pub fn format_audio_format_badge(sample_rate: u32, channels: u16) -> String {
+    let sr_label = if sample_rate >= 1000 {
+        if sample_rate.is_multiple_of(1000) {
+            format!("{} kHz", sample_rate / 1000)
+        } else {
+            format!("{:.1} kHz", sample_rate as f32 / 1000.0)
+        }
+    } else {
+        format!("{sample_rate} Hz")
+    };
+    let ch_label = match channels {
+        1 => "Mono".to_string(),
+        2 => "Stereo".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{n}ch"),
+    };
+    format!("{sr_label} • {ch_label}")
+}
+
+/// Human-readable display label for an [`AudioOutputMode`].
+pub fn audio_output_mode_label(mode: AudioOutputMode) -> &'static str {
+    match mode {
+        AudioOutputMode::Stereo => "Stereo",
+        AudioOutputMode::StereoDialogueBoost => "Dialogue Boost (+3 dB)",
+        AudioOutputMode::SurroundPassthrough => "Surround Passthrough",
+        AudioOutputMode::Mono => "Mono",
     }
 }
 
@@ -161,7 +222,8 @@ impl EffectsDialog {
         self.is_open = false;
     }
 
-    /// Returns `true` if any audio effect (non-flat EQ, Night Mode DSP, compressor, or stereo pan) is active.
+    /// Returns `true` if any audio effect (non-flat EQ, Night Mode DSP, compressor, stereo pan,
+    /// stereo spatializer, non-default output mode, or Hi-Res preservation) is active.
     pub fn has_active_audio_effects(&self) -> bool {
         let eq_active = self.equalizer_config.enabled
             && (self.equalizer_config.pre_amp_db.abs() > 0.05
@@ -170,6 +232,27 @@ impl EffectsDialog {
             || self.night_mode_enabled
             || self.compressor_enabled
             || self.stereo_pan.abs() > 0.02
+            || (self.stereo_width - 1.0).abs() > 0.02
+            || self.audio_output_mode != AudioOutputMode::Stereo
+            || self.preserve_native_sample_rate
+    }
+
+    /// Updates live loudness and active audio format telemetry delivered from the audio worker.
+    pub fn update_audio_telemetry(
+        &mut self,
+        momentary_lufs: f32,
+        sample_peak_dbfs: f32,
+        sample_rate: u32,
+        channels: u16,
+    ) {
+        self.momentary_lufs = momentary_lufs.clamp(-70.0, 0.0);
+        self.sample_peak_dbfs = sample_peak_dbfs.clamp(-120.0, 0.0);
+        if sample_rate > 0 {
+            self.active_sample_rate = sample_rate;
+        }
+        if channels > 0 {
+            self.active_channels = channels;
+        }
     }
 
     /// Returns `true` if any audio or video effect is currently active and non-neutral.
@@ -602,6 +685,220 @@ impl EffectsDialog {
                                 });
                             });
                         });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+
+                        // 4. Spatializer, Output Channel Mode, and Hi-Res Sample-Rate Preservation
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 6))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(55, 65, 81)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Spatializer & Hi-Res Output")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.add_space(4.0);
+
+                                // Stereo Width slider (0% Mono -> 100% Normal -> 200% Wide)
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Stereo Width:")
+                                            .small()
+                                            .color(Color32::from_rgb(180, 180, 195)),
+                                    );
+                                    let width_resp = ui
+                                        .add(
+                                            Slider::new(&mut self.stereo_width, 0.0..=2.0)
+                                                .step_by(0.05)
+                                                .custom_formatter(|v, _| {
+                                                    let pct = (v * 100.0).round() as i32;
+                                                    if pct <= 0 {
+                                                        "0% Mono".to_string()
+                                                    } else if pct == 100 {
+                                                        "100% Normal".to_string()
+                                                    } else if pct >= 200 {
+                                                        "200% Wide".to_string()
+                                                    } else {
+                                                        format!("{pct}%")
+                                                    }
+                                                })
+                                                .custom_parser(|s| {
+                                                    s.split_whitespace()
+                                                        .next()
+                                                        .unwrap_or("")
+                                                        .trim_end_matches('%')
+                                                        .parse::<f64>()
+                                                        .ok()
+                                                        .map(|p| (p / 100.0).clamp(0.0, 2.0))
+                                                })
+                                                .text_color(Color32::WHITE),
+                                        )
+                                        .on_hover_text(
+                                            "Mid/Side stereo width: 0% collapses to Mono, 100% is bit-exact bypass, 200% widens stereo side energy.",
+                                        );
+                                    if width_resp.changed() {
+                                        actions.push(EffectsAction::StereoWidthChanged(
+                                            self.stereo_width,
+                                        ));
+                                    }
+                                    let is_custom_width = (self.stereo_width - 1.0).abs() > 0.005;
+                                    if ui
+                                        .add_enabled(
+                                            is_custom_width,
+                                            egui::Button::new("100%").small(),
+                                        )
+                                        .on_hover_text("Reset stereo width to 100% Normal")
+                                        .clicked()
+                                    {
+                                        self.stereo_width = 1.0;
+                                        actions.push(EffectsAction::StereoWidthChanged(1.0));
+                                    }
+                                });
+
+                                ui.add_space(4.0);
+
+                                // Output Mode ComboBox + Preserve Native Sample Rate (Hi-Res) checkbox
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Output Mode:")
+                                            .small()
+                                            .color(Color32::from_rgb(180, 180, 195)),
+                                    );
+                                    let all_modes = [
+                                        AudioOutputMode::Stereo,
+                                        AudioOutputMode::StereoDialogueBoost,
+                                        AudioOutputMode::SurroundPassthrough,
+                                        AudioOutputMode::Mono,
+                                    ];
+                                    ComboBox::from_id_salt("effects_audio_output_mode")
+                                        .selected_text(audio_output_mode_label(
+                                            self.audio_output_mode,
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for mode in all_modes {
+                                                let selected = self.audio_output_mode == mode;
+                                                if ui
+                                                    .selectable_label(
+                                                        selected,
+                                                        audio_output_mode_label(mode),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.audio_output_mode = mode;
+                                                    actions.push(
+                                                        EffectsAction::AudioOutputModeChanged(mode),
+                                                    );
+                                                }
+                                            }
+                                        });
+
+                                    let hires_resp = ui
+                                        .checkbox(
+                                            &mut self.preserve_native_sample_rate,
+                                            "Preserve Native Sample Rate (Hi-Res)",
+                                        )
+                                        .on_hover_text(
+                                            "Bypass 48 kHz resampling to preserve native 44.1 / 88.2 / 96 / 192 kHz Hi-Res audio streams.",
+                                        );
+                                    if hires_resp.changed() {
+                                        actions.push(
+                                            EffectsAction::PreserveNativeSampleRateChanged(
+                                                self.preserve_native_sample_rate,
+                                            ),
+                                        );
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // 5. Compact Live Loudness & Format HUD
+                                let format_badge = format_audio_format_badge(
+                                    self.active_sample_rate,
+                                    self.active_channels,
+                                );
+                                let lufs_clamped = self.momentary_lufs.clamp(-60.0, 0.0);
+                                let lufs_frac = ((lufs_clamped + 60.0) / 60.0).clamp(0.0, 1.0);
+                                let lufs_color = if self.momentary_lufs >= -6.0 {
+                                    Color32::from_rgb(248, 113, 113)
+                                } else if self.momentary_lufs >= -14.0 {
+                                    Color32::from_rgb(250, 204, 21)
+                                } else {
+                                    Color32::from_rgb(74, 222, 128)
+                                };
+                                let lufs_text = if self.momentary_lufs <= -69.5 {
+                                    "-∞ LUFS".to_string()
+                                } else {
+                                    format!("{:.1} LUFS", self.momentary_lufs)
+                                };
+                                let peak_text = if self.sample_peak_dbfs <= -119.5 {
+                                    "-∞ dBFS".to_string()
+                                } else {
+                                    format!("{:.1} dBFS", self.sample_peak_dbfs)
+                                };
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Loudness:")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(156, 163, 175)),
+                                    );
+                                    let bar_w = ui.available_width().clamp(64.0, 130.0);
+                                    let (bar_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(bar_w, 10.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    painter.rect_filled(
+                                        bar_rect,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(30, 41, 59),
+                                    );
+                                    if lufs_frac > 0.0 {
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            bar_rect.min,
+                                            Vec2::new(bar_rect.width() * lufs_frac, bar_rect.height()),
+                                        );
+                                        painter.rect_filled(
+                                            fill_rect,
+                                            CornerRadius::same(3),
+                                            lufs_color,
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(lufs_text)
+                                            .small()
+                                            .monospace()
+                                            .color(lufs_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("Peak {peak_text}"))
+                                            .small()
+                                            .monospace()
+                                            .color(Color32::from_rgb(180, 180, 195)),
+                                    );
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 28))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgb(56, 189, 248),
+                                        ))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format_badge)
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(186, 230, 253)),
+                                            );
+                                        });
+                                });
+                            });
                     }
 
                     EffectsTab::Video => {

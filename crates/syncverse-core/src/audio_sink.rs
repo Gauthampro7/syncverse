@@ -118,6 +118,19 @@ pub trait AudioSink: Send {
     fn switch_device(&mut self, _device_name: Option<&str>) -> Result<bool, AudioSinkError> {
         Ok(false)
     }
+
+    /// Reconfigures the sink's expected input PCM `(sample_rate, channels)` format live when
+    /// Hi-Res native sample-rate preservation or 5.1/7.1 surround mode changes the stream format.
+    ///
+    /// Preserves volume, mute, and pause states. Returns `Ok(true)` if the format changed and
+    /// was reconfigured, `Ok(false)` if unchanged or unsupported.
+    fn reconfigure_format(
+        &mut self,
+        _sample_rate: u32,
+        _channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        Ok(false)
+    }
 }
 
 /// Shared lock-free ring buffer and atomic control state between [`CpalAudioSink`] and its
@@ -551,6 +564,21 @@ impl CpalRingEngine {
                 for _ in 2..out_c {
                     out.push(0.0);
                 }
+            } else if in_c >= 6 && out_c == 2 {
+                // ITU-R BS.775 5.1 / 7.1 -> Stereo safety downmix when surround passthrough targets a stereo DAC
+                const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+                let mut left = frame[0] + frame[2] * INV_SQRT2 + frame[4] * INV_SQRT2;
+                let mut right = frame[1] + frame[2] * INV_SQRT2 + frame[5] * INV_SQRT2;
+                if in_c >= 8 {
+                    left += frame[6] * INV_SQRT2;
+                    right += frame[7] * INV_SQRT2;
+                }
+                // Normalize headroom gently to avoid clipping on dense surround mixes.
+                out.push(soft_clip_sample(left * 0.707_106_77));
+                out.push(soft_clip_sample(right * 0.707_106_77));
+            } else if in_c > 2 && out_c == 1 {
+                let sum: f32 = frame.iter().copied().sum();
+                out.push(soft_clip_sample(sum / (in_c as f32)));
             } else {
                 let copy_len = in_c.min(out_c);
                 out.extend_from_slice(&frame[..copy_len]);
@@ -1123,6 +1151,84 @@ impl CpalAudioSink {
         self.sample_format_label = sample_format_label;
         Ok(true)
     }
+
+    /// Reconfigures the active CPAL hardware stream and internal resampler/channel-adapter for a
+    /// new input `(sample_rate, channels)` format (e.g. 96 kHz Hi-Res FLAC or 5.1/7.1 surround).
+    pub fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(CoreError::Runtime(
+                "Audio sample rate and channel count must be > 0".into(),
+            ));
+        }
+        if self.engine.input_sample_rate == sample_rate && self.engine.input_channels == channels {
+            return Ok(false);
+        }
+
+        let target_dev = if self.device_name == "default" {
+            None
+        } else {
+            Some(self.device_name.as_str())
+        };
+        let device = Self::resolve_output_device(target_dev)
+            .or_else(|_| Self::resolve_output_device(None))?;
+
+        let resolved_name = device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| self.device_name.clone());
+
+        let (stream_config, sample_format, estimated_hw_frames) =
+            Self::negotiate_config(&device, sample_rate, channels)?;
+
+        let mut new_engine = CpalRingEngine::new(
+            sample_rate,
+            channels,
+            stream_config.sample_rate,
+            stream_config.channels,
+            estimated_hw_frames,
+        )?;
+
+        new_engine.shared.volume_bits.store(
+            self.engine.shared.volume_bits.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.muted.store(
+            self.engine.shared.muted.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        new_engine.shared.paused.store(
+            self.engine.shared.paused.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+
+        self.stream = None;
+
+        let (stream, actual_hw_frames) = Self::build_and_start_stream(
+            &device,
+            stream_config,
+            sample_format,
+            estimated_hw_frames,
+            Arc::clone(&new_engine.shared),
+        )?;
+        new_engine.hw_buffer_frames = actual_hw_frames;
+
+        let sample_format_label = match sample_format {
+            SampleFormat::F32 => "f32",
+            SampleFormat::I16 => "i16",
+            SampleFormat::U16 => "u16",
+            _ => "other",
+        };
+
+        self.engine = new_engine;
+        self.stream = Some(stream);
+        self.device_name = resolved_name;
+        self.sample_format_label = sample_format_label;
+        Ok(true)
+    }
 }
 
 impl AudioSink for CpalAudioSink {
@@ -1186,6 +1292,14 @@ impl AudioSink for CpalAudioSink {
 
     fn switch_device(&mut self, device_name: Option<&str>) -> Result<bool, AudioSinkError> {
         CpalAudioSink::switch_device(self, device_name)
+    }
+
+    fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        CpalAudioSink::reconfigure_format(self, sample_rate, channels)
     }
 }
 
@@ -1360,6 +1474,24 @@ impl AudioSink for PipeAudioSink {
     fn channels(&self) -> u16 {
         self.channels
     }
+
+    fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(CoreError::Runtime(
+                "Audio sample rate and channel count must be > 0".into(),
+            ));
+        }
+        if self.sample_rate == sample_rate && self.channels == channels {
+            return Ok(false);
+        }
+        let replacement = PipeAudioSink::with_config(sample_rate, channels)?;
+        *self = replacement;
+        Ok(true)
+    }
 }
 
 impl Drop for PipeAudioSink {
@@ -1421,6 +1553,22 @@ impl AudioSink for NullAudioSink {
 
     fn channels(&self) -> u16 {
         self.channels
+    }
+
+    fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        if sample_rate == 0 || channels == 0 {
+            return Ok(false);
+        }
+        if self.sample_rate == sample_rate && self.channels == channels {
+            return Ok(false);
+        }
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        Ok(true)
     }
 }
 
@@ -1599,6 +1747,18 @@ impl AudioSink for AutoAudioSink {
             Self::Pipe(_) | Self::Null(_) => Ok(false),
         }
     }
+
+    fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        match self {
+            Self::Cpal(c) => c.reconfigure_format(sample_rate, channels),
+            Self::Pipe(p) => p.reconfigure_format(sample_rate, channels),
+            Self::Null(n) => n.reconfigure_format(sample_rate, channels),
+        }
+    }
 }
 
 /// Enumerates the human-readable names of available CPAL audio output devices on the host.
@@ -1694,6 +1854,22 @@ impl AudioSink for MockAudioSink {
 
     fn channels(&self) -> u16 {
         self.channels
+    }
+
+    fn reconfigure_format(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<bool, AudioSinkError> {
+        if sample_rate == 0 || channels == 0 {
+            return Ok(false);
+        }
+        if self.sample_rate == sample_rate && self.channels == channels {
+            return Ok(false);
+        }
+        self.sample_rate = sample_rate;
+        self.channels = channels;
+        Ok(true)
     }
 }
 

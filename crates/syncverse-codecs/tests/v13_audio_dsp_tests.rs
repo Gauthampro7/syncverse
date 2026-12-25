@@ -6,8 +6,9 @@
 //!   `SurroundPassthrough`, `Mono`) and native Hi-Res sample-rate preservation (e.g., 96 kHz)
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ffmpeg_next::codec::Id;
 use ffmpeg_next::format::sample::Type;
@@ -20,16 +21,30 @@ use syncverse_codecs::{
 
 struct CountingAllocator;
 
-static TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Fast global count of active tracking scopes so non-tracked threads never touch TLS in `alloc`.
+static ACTIVE_TRACKERS: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: Delegates directly to `std::alloc::System` while counting allocation calls when
-// tracking is enabled in the single-threaded zero-allocation verification test.
+thread_local! {
+    static TRACKING_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn record_if_tracked() {
+    if ACTIVE_TRACKERS.load(Ordering::Relaxed) != 0 {
+        let _ = TRACKING_THIS_THREAD.try_with(|flag| {
+            if flag.get() {
+                let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            }
+        });
+    }
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while counting allocation calls exclusively
+// on the thread currently inside `assert_zero_allocs` (immune to parallel `#[test]` threads).
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_if_tracked();
         // SAFETY: Forwards exact layout to System allocator.
         unsafe { System.alloc(layout) }
     }
@@ -40,9 +55,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_if_tracked();
         // SAFETY: Forwards exact arguments to System allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -52,11 +65,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 fn assert_zero_allocs<F: FnOnce()>(label: &str, f: F) {
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
-    TRACKING_ENABLED.store(true, Ordering::SeqCst);
+    // Warm up thread-local storage before enabling allocation tracking.
+    THREAD_ALLOC_CALLS.with(|c| c.set(0));
+    TRACKING_THIS_THREAD.with(|flag| flag.set(true));
+    ACTIVE_TRACKERS.fetch_add(1, Ordering::SeqCst);
     f();
-    TRACKING_ENABLED.store(false, Ordering::SeqCst);
-    let count = ALLOC_CALLS.load(Ordering::SeqCst);
+    ACTIVE_TRACKERS.fetch_sub(1, Ordering::SeqCst);
+    TRACKING_THIS_THREAD.with(|flag| flag.set(false));
+    let count = THREAD_ALLOC_CALLS.with(|c| c.get());
     assert_eq!(
         count, 0,
         "hot path `{label}` performed {count} heap allocation(s); expected 0"

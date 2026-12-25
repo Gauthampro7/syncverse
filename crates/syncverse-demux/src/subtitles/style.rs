@@ -251,6 +251,7 @@ impl StyledSubtitleText {
             .with_position(position)
             .with_move_anim(move_anim)
             .with_clip_rect(clip_rect)
+            .with_fade_ms(self.fade_ms)
             .with_rich_spans(self.spans),
         )
     }

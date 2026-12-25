@@ -608,10 +608,11 @@ pub fn spawn_update_check(
             match check_for_updates(current_version) {
                 Ok(Some(info)) => {
                     let _ = event_tx.send(crate::event::UiEvent::UpdateAvailable {
-                        latest_version: info.latest_version,
-                        release_url: info.release_url,
-                        download_url: info.download_url,
+                        latest_version: info.latest_version.clone(),
+                        release_url: info.release_url.clone(),
+                        download_url: info.download_url.clone(),
                     });
+                    let _ = event_tx.send(crate::event::UiEvent::UpdateInfoDiscovered(info));
                 }
                 Ok(None) => {
                     let _ = event_tx.send(crate::event::UiEvent::UpdateChecked {

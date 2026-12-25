@@ -221,6 +221,7 @@ impl PlayerCoordinator {
             | PlayerCommand::SetAudioDelay(_)
             | PlayerCommand::AdjustAudioDelay(_)
             | PlayerCommand::SelectSubtitleTrack(_)
+            | PlayerCommand::SetSecondarySubtitleTrack(_)
             | PlayerCommand::CycleSubtitleTrack
             | PlayerCommand::SetSubtitleDelay(_)
             | PlayerCommand::AdjustSubtitleDelay(_)
@@ -247,6 +248,11 @@ impl PlayerCoordinator {
             | PlayerCommand::SetHwdecMode(_)
             | PlayerCommand::SetAudioOutputDevice(_)
             | PlayerCommand::SetReplayGainMode(_)
+            | PlayerCommand::SetAudioOutputMode(_)
+            | PlayerCommand::SetPreserveNativeSampleRate(_)
+            | PlayerCommand::SetStereoWidth(_)
+            | PlayerCommand::ExportSmartClip { .. }
+            | PlayerCommand::CancelClipExport
             | PlayerCommand::SetRelayAddr(_)
             | PlayerCommand::SyncSharedPlaylist { .. } => {
                 // Handled in watch-party networking integration / playback runtime

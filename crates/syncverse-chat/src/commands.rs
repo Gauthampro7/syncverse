@@ -210,13 +210,17 @@ impl SlashCommandParser {
                 Ok(ParsedSlashCommand::Bookmark { label, pts_ms })
             }
             "clip" => {
-                let start_arg = parts
+                let raw_tokens: Vec<&str> = parts
+                    .filter(|tok| !tok.eq_ignore_ascii_case("--accurate"))
+                    .collect();
+                let mut filtered = raw_tokens.into_iter();
+                let start_arg = filtered
                     .next()
                     .ok_or_else(|| ChatError::InvalidCommand("/clip requires start and end times".into()))?;
-                let end_arg = parts
+                let end_arg = filtered
                     .next()
                     .ok_or_else(|| ChatError::InvalidCommand("/clip requires an end time".into()))?;
-                let rest: Vec<&str> = parts.collect();
+                let rest: Vec<&str> = filtered.collect();
                 let label = if rest.is_empty() {
                     None
                 } else {
@@ -401,6 +405,23 @@ impl SlashCommandParser {
             ))),
         }
     }
+}
+
+/// Returns `true` if `input` is a `/clip` slash command specifying the `--accurate`
+/// frame-accurate re-encode flag.
+pub fn parse_clip_frame_accurate(input: &str) -> bool {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    let mut parts = trimmed[1..].split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return false;
+    };
+    if !cmd.eq_ignore_ascii_case("clip") {
+        return false;
+    }
+    parts.any(|tok| tok.eq_ignore_ascii_case("--accurate"))
 }
 
 /// Scope of a `/clear` command log rotation / compaction operation.

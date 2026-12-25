@@ -281,6 +281,39 @@ pub enum UiEvent {
     ///
     /// Each tuple is `(title, duration_ms, found_locally)`.
     SharedPlaylistUpdated(Vec<(String, u64, bool)>),
+    /// Active secondary (dual-subtitle) track selection changed (`None` disables dual subtitles).
+    SecondarySubtitleTrackChanged(Option<usize>),
+    /// Active secondary subtitle cues resolved at the current playback position for top-band rendering.
+    SecondarySubtitleCues(Vec<crate::gui::subtitle_overlay::SubtitleCue>),
+    /// Live ITU-R BS.1770 momentary loudness, sample peak, and active output audio format telemetry (~10 Hz).
+    AudioTelemetryUpdated {
+        /// Momentary loudness in LUFS (`-70.0..=0.0`).
+        momentary_lufs: f32,
+        /// Observed sample peak in dBFS (`-120.0..=0.0`).
+        sample_peak_dbfs: f32,
+        /// Active audio sample rate in Hz (e.g. `48_000`, `96_000`).
+        sample_rate: u32,
+        /// Active audio channel count (e.g. `1`, `2`, `6`, `8`).
+        channels: u16,
+    },
+    /// Monotonic progress update (`0..=100`) emitted during a background smart clip export.
+    ClipExportProgress {
+        /// Completion percentage in `0..=100`.
+        percent: u8,
+        /// Whether the running export is using frame-accurate re-encoding (`true`) or lossless remux (`false`).
+        frame_accurate: bool,
+    },
+    /// Completion, cancellation, or failure notice for a background smart clip export.
+    ClipExportFinished {
+        /// Output clip file path when export succeeded.
+        output_path: Option<String>,
+        /// Error message when export failed.
+        error: Option<String>,
+        /// `true` if the export was cooperatively cancelled by the user.
+        cancelled: bool,
+    },
+    /// Complete remote update metadata including optional `SHA256SUMS.txt` manifest URL and digest.
+    UpdateInfoDiscovered(crate::gui::updater::UpdateInfo),
 }
 
 #[cfg(test)]

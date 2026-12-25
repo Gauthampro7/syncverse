@@ -87,6 +87,8 @@ pub enum PlayerCommand {
     AdjustAudioDelay(i64),
     /// Select active subtitle track by index (`None` disables subtitles).
     SelectSubtitleTrack(Option<usize>),
+    /// Select optional secondary subtitle track by index for dual-subtitle playback (`None` disables).
+    SetSecondarySubtitleTrack(Option<usize>),
     /// Cycle to the next discovered subtitle track (including Off).
     CycleSubtitleTrack,
     /// Set presentation subtitle delay in milliseconds.
@@ -133,6 +135,23 @@ pub enum PlayerCommand {
     SetAudioOutputDevice(Option<String>),
     /// Set ReplayGain loudness normalization mode (`"off"`, `"track"`, or `"album"`).
     SetReplayGainMode(String),
+    /// Set audio decoder output channel mode (Stereo, Dialogue Boost, Surround Passthrough, Mono).
+    SetAudioOutputMode(syncverse_codecs::AudioOutputMode),
+    /// Enable or disable native Hi-Res sample-rate preservation (`true` = preserve native rate, `false` = 48 kHz).
+    SetPreserveNativeSampleRate(bool),
+    /// Set Mid/Side stereo spatializer width multiplier in `[0.0, 2.0]` (`1.0` = normal bypass).
+    SetStereoWidth(f32),
+    /// Export a smart media clip `[start_ms, end_ms]` asynchronously in lossless or frame-accurate mode.
+    ExportSmartClip {
+        /// Clip start timestamp in milliseconds.
+        start_ms: u64,
+        /// Clip end timestamp in milliseconds.
+        end_ms: u64,
+        /// If `true`, performs exact frame-accurate decode/trim/re-encode; if `false`, lossless keyframe remux.
+        frame_accurate: bool,
+    },
+    /// Cooperatively cancel any currently running background clip export.
+    CancelClipExport,
     /// Configures or clears the optional `SVREL1` UDP relay server address (`host:port`) for
     /// watch-party CGNAT / Symmetric NAT traversal. Emitted prior to `HostParty` or `ConnectParty`.
     SetRelayAddr(Option<String>),

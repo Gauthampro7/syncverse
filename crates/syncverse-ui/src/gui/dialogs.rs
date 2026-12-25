@@ -1409,17 +1409,33 @@ impl ShortcutsDialog {
     }
 }
 
-/// Modal dialog displaying architecture, version, and invariants.
+/// Modal dialog displaying architecture, version, optional update checksum metadata, and invariants.
 #[derive(Debug, Default, Clone)]
 pub struct AboutDialog {
     /// Whether the about modal is open.
     pub is_open: bool,
+    /// Optional discovered remote update metadata (used to surface SHA-256 checksum verification status).
+    pub update_info: Option<crate::gui::updater::UpdateInfo>,
 }
 
 impl AboutDialog {
     /// Opens the about modal.
     pub fn open(&mut self) {
         self.is_open = true;
+    }
+
+    /// Updates the discovered remote [`crate::gui::updater::UpdateInfo`] displayed in the dialog.
+    pub fn set_update_info(&mut self, info: Option<crate::gui::updater::UpdateInfo>) {
+        self.update_info = info;
+    }
+
+    /// Returns `true` when the discovered update includes a published `SHA256SUMS.txt` manifest or
+    /// resolved expected SHA-256 digest.
+    #[inline]
+    pub fn has_published_sha256(&self) -> bool {
+        self.update_info
+            .as_ref()
+            .is_some_and(|info| info.checksums_url.is_some() || info.expected_sha256.is_some())
     }
 
     /// Renders the About Syncverse modal dialog.
@@ -1448,6 +1464,48 @@ impl AboutDialog {
                     ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(Color32::from_rgb(96, 165, 250)));
                 });
                 ui.label(RichText::new("Pure-Rust Standalone Media Player & High-Precision Watch Party Engine").italics().color(Color32::from_rgb(156, 163, 175)));
+
+                if let Some(ref info) = self.update_info {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(14, 165, 233, 22))
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("🚀 Update Available: v{}", info.latest_version))
+                                        .strong()
+                                        .color(Color32::from_rgb(125, 211, 252)),
+                                );
+                                if info.checksums_url.is_some() || info.expected_sha256.is_some() {
+                                    let tip = if let Some(ref sha) = info.expected_sha256 {
+                                        format!("Expected SHA-256: {sha}")
+                                    } else if let Some(ref url) = info.checksums_url {
+                                        format!("Published checksums manifest: {url}")
+                                    } else {
+                                        "Release publishes SHA-256 integrity checksums".to_string()
+                                    };
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 28))
+                                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(74, 222, 128)))
+                                        .corner_radius(egui::CornerRadius::same(4))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("🔒 SHA-256 checksums published")
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(134, 239, 172)),
+                                            )
+                                            .on_hover_text(tip);
+                                        });
+                                }
+                            });
+                        });
+                }
+
                 ui.separator();
 
                 ui.label("• Standalone Architecture: Universal container demuxing (MKV, MP4, WebM, AVI, MOV, TS, FLV) and bitstream decoding (HEVC 10-bit, H.264, VP9, AV1; DTS-HD MA, AAC, Opus, FLAC, AC3) running entirely inside its own process space without external player wrappers.");

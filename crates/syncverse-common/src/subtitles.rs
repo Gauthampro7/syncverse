@@ -278,6 +278,8 @@ pub struct SubtitleCue {
     /// Optional rectangular clipping region `[x1, y1, x2, y2]` (`\clip(x1,y1,x2,y2)`)
     /// in normalized `[0.0, 1.0]` PlayRes coordinates.
     pub clip_rect: Option<[f32; 4]>,
+    /// Optional ASS `\fad(fade_in_ms, fade_out_ms)` fade timings in milliseconds.
+    pub fade_ms: Option<(u32, u32)>,
     /// Extended inline style spans carrying v1.3.0 ASS typesetting attributes (`font_size_scale`,
     /// `alpha`, and karaoke sweep timings).
     pub rich_spans: Vec<SubtitleStyleSpan>,
@@ -298,6 +300,7 @@ impl PartialEq for SubtitleCue {
             && self.move_anim == other.move_anim
             && self.clip_rect.map(|r| r.map(canonical_f32_bits))
                 == other.clip_rect.map(|r| r.map(canonical_f32_bits))
+            && self.fade_ms == other.fade_ms
             && self.rich_spans == other.rich_spans
     }
 }
@@ -319,6 +322,7 @@ impl Hash for SubtitleCue {
         self.clip_rect
             .map(|r| r.map(canonical_f32_bits))
             .hash(state);
+        self.fade_ms.hash(state);
         self.rich_spans.hash(state);
     }
 }
@@ -336,6 +340,7 @@ impl SubtitleCue {
             position: None,
             move_anim: None,
             clip_rect: None,
+            fade_ms: None,
             rich_spans: Vec::new(),
         }
     }
@@ -358,6 +363,7 @@ impl SubtitleCue {
             position: None,
             move_anim: None,
             clip_rect: None,
+            fade_ms: None,
             rich_spans: Vec::new(),
         }
     }
@@ -374,6 +380,7 @@ impl SubtitleCue {
             position: None,
             move_anim: None,
             clip_rect: None,
+            fade_ms: None,
             rich_spans: Vec::new(),
         }
     }
@@ -408,10 +415,36 @@ impl SubtitleCue {
         self
     }
 
+    /// Builder method attaching optional ASS `\fad(fade_in_ms, fade_out_ms)` fade timings.
+    pub fn with_fade_ms(mut self, fade_ms: Option<(u32, u32)>) -> Self {
+        self.fade_ms = fade_ms;
+        self
+    }
+
     /// Builder method attaching extended [`SubtitleStyleSpan`]s to this cue.
     pub fn with_rich_spans(mut self, rich_spans: Vec<SubtitleStyleSpan>) -> Self {
         self.rich_spans = rich_spans;
         self
+    }
+
+    /// Evaluates the normalized opacity multiplier (`0.0..=1.0`) for `\fad(fade_in_ms, fade_out_ms)`
+    /// at `elapsed_ms` after this cue's start timestamp.
+    pub fn fade_alpha_at(&self, elapsed_ms: u64) -> f32 {
+        let Some((fade_in, fade_out)) = self.fade_ms else {
+            return 1.0;
+        };
+        let duration_ms = self.duration_ms();
+        let mut alpha = 1.0f32;
+        if fade_in > 0 && elapsed_ms < u64::from(fade_in) {
+            alpha = alpha.min(elapsed_ms as f32 / fade_in as f32);
+        }
+        if fade_out > 0 && duration_ms > 0 {
+            let remaining = duration_ms.saturating_sub(elapsed_ms);
+            if remaining < u64::from(fade_out) {
+                alpha = alpha.min(remaining as f32 / fade_out as f32);
+            }
+        }
+        alpha.clamp(0.0, 1.0)
     }
 
     /// Evaluates the effective normalized `[0.0, 1.0]` screen position at `elapsed_ms` after

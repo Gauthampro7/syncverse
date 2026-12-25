@@ -1084,6 +1084,17 @@ impl UniversalDemuxer {
     /// subtitle track is selected. Clears `peeked_packet` if it belonged to a newly discarded
     /// subtitle stream.
     pub fn set_active_subtitle_track(&mut self, subtitle_id: Option<u64>) {
+        self.set_active_subtitle_tracks(subtitle_id, None);
+    }
+
+    /// Selects up to two active embedded subtitle tracks (`primary_id` and `secondary_id` for
+    /// dual-subtitle playback) while discarding all other embedded subtitle streams via
+    /// `AVDISCARD_ALL`, without altering active video or audio streams.
+    pub fn set_active_subtitle_tracks(
+        &mut self,
+        primary_id: Option<u64>,
+        secondary_id: Option<u64>,
+    ) {
         let Some(ictx) = self.ictx.as_mut() else {
             return;
         };
@@ -1112,7 +1123,8 @@ impl UniversalDemuxer {
                     continue;
                 }
                 let stream_id = (*stream_ptr).index as u64;
-                let discard = if Some(stream_id) == subtitle_id {
+                let keep = Some(stream_id) == primary_id || Some(stream_id) == secondary_id;
+                let discard = if keep {
                     ffmpeg::ffi::AVDiscard::AVDISCARD_DEFAULT
                 } else {
                     discarded_subtitles.push(stream_id);

@@ -3,6 +3,54 @@
 use egui::{
     pos2, vec2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Ui, Vec2,
 };
+pub use syncverse_common::subtitles::{SubtitleMove, SubtitleStyleSpan};
+
+/// Canonical bit pattern helper for `f32` comparisons so `SubtitleCue` satisfies `Eq`.
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Crisp gold/amber karaoke highlight tint applied to active/sung `\k`/`\kf`/`\ko` syllables.
+pub const KARAOKE_HIGHLIGHT_RGB: [u8; 3] = [255, 215, 64];
+
+/// Scales a [`Color32`]'s alpha channel by `multiplier` in `[0.0, 1.0]`.
+#[inline]
+fn scale_color_alpha(color: Color32, multiplier: f32) -> Color32 {
+    let m = multiplier.clamp(0.0, 1.0);
+    if (m - 1.0).abs() <= 1e-4 {
+        return color;
+    }
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    let new_a = ((a as f32) * m).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, new_a)
+}
+
+/// Linearly blends an RGBA base color toward the gold/amber karaoke highlight by `progress` in `[0.0, 1.0]`.
+#[inline]
+fn blend_karaoke_color(base: Color32, progress: f32) -> Color32 {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.001 {
+        return base;
+    }
+    let [r, g, b, a] = base.to_srgba_unmultiplied();
+    let nr = (r as f32 + (KARAOKE_HIGHLIGHT_RGB[0] as f32 - r as f32) * p)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let ng = (g as f32 + (KARAOKE_HIGHLIGHT_RGB[1] as f32 - g as f32) * p)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let nb = (b as f32 + (KARAOKE_HIGHLIGHT_RGB[2] as f32 - b as f32) * p)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(nr, ng, nb, a)
+}
 
 /// Inline styling attributes for a contiguous substring of a [`SubtitleCue`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,8 +89,8 @@ impl From<&syncverse_common::subtitles::SubtitleTextSpan> for StyledSpan {
     }
 }
 
-/// A timed subtitle cue representation for display timing and lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A timed subtitle cue representation for display timing, lookup, and ASS typesetting.
+#[derive(Debug, Clone)]
 pub struct SubtitleCue {
     /// Start presentation timestamp in milliseconds.
     pub start_ms: i64,
@@ -54,7 +102,38 @@ pub struct SubtitleCue {
     pub style_spans: Vec<StyledSpan>,
     /// Optional ASS numpad alignment (`1..=9`, where `2` is bottom-center and `8` is top-center).
     pub alignment: Option<u8>,
+    /// Optional explicit normalized `[0.0, 1.0]` screen position (`\pos(x, y)`).
+    pub position: Option<(f32, f32)>,
+    /// Optional linear motion animation (`\move(x1,y1,x2,y2[,t1,t2])`) in normalized coordinates.
+    pub move_anim: Option<SubtitleMove>,
+    /// Optional normalized rectangular clip region `[x1, y1, x2, y2]` (`\clip(x1,y1,x2,y2)`).
+    pub clip_rect: Option<[f32; 4]>,
+    /// Optional ASS `\fad(fade_in_ms, fade_out_ms)` fade timings in milliseconds.
+    pub fade_ms: Option<(u32, u32)>,
+    /// Extended inline style spans carrying `\fs` scaling, per-span `\alpha`, and karaoke timing.
+    pub rich_spans: Vec<SubtitleStyleSpan>,
 }
+
+impl PartialEq for SubtitleCue {
+    fn eq(&self, other: &Self) -> bool {
+        self.start_ms == other.start_ms
+            && self.end_ms == other.end_ms
+            && self.text == other.text
+            && self.style_spans == other.style_spans
+            && self.alignment == other.alignment
+            && self.position.map(|(x, y)| (canonical_f32_bits(x), canonical_f32_bits(y)))
+                == other
+                    .position
+                    .map(|(x, y)| (canonical_f32_bits(x), canonical_f32_bits(y)))
+            && self.move_anim == other.move_anim
+            && self.clip_rect.map(|r| r.map(canonical_f32_bits))
+                == other.clip_rect.map(|r| r.map(canonical_f32_bits))
+            && self.fade_ms == other.fade_ms
+            && self.rich_spans == other.rich_spans
+    }
+}
+
+impl Eq for SubtitleCue {}
 
 impl SubtitleCue {
     /// Creates a new `SubtitleCue` with start and end timestamps in milliseconds.
@@ -65,6 +144,11 @@ impl SubtitleCue {
             text: text.into(),
             style_spans: Vec::new(),
             alignment: None,
+            position: None,
+            move_anim: None,
+            clip_rect: None,
+            fade_ms: None,
+            rich_spans: Vec::new(),
         }
     }
 
@@ -80,10 +164,87 @@ impl SubtitleCue {
         self
     }
 
-    /// Returns `true` if the cue carries rich styling or non-default alignment.
+    /// Sets an explicit normalized `[0.0, 1.0]` screen position (`\pos`).
+    pub fn with_position(mut self, position: Option<(f32, f32)>) -> Self {
+        self.position = position;
+        self
+    }
+
+    /// Sets a normalized linear motion animation (`\move`).
+    pub fn with_move_anim(mut self, move_anim: Option<SubtitleMove>) -> Self {
+        self.move_anim = move_anim;
+        self
+    }
+
+    /// Sets a normalized rectangular clip region (`\clip`).
+    pub fn with_clip_rect(mut self, clip_rect: Option<[f32; 4]>) -> Self {
+        self.clip_rect = clip_rect;
+        self
+    }
+
+    /// Sets ASS `\fad(fade_in_ms, fade_out_ms)` fade timings in milliseconds.
+    pub fn with_fade_ms(mut self, fade_ms: Option<(u32, u32)>) -> Self {
+        self.fade_ms = fade_ms;
+        self
+    }
+
+    /// Sets extended ASS [`SubtitleStyleSpan`]s (`\fs`, `\alpha`, karaoke).
+    pub fn with_rich_spans(mut self, rich_spans: Vec<SubtitleStyleSpan>) -> Self {
+        self.rich_spans = rich_spans;
+        self
+    }
+
+    /// Evaluates the effective normalized `[0.0, 1.0]` screen position at `elapsed_ms` after
+    /// `start_ms` (`\move` interpolation if present, else `\pos`).
+    pub fn effective_position_at(&self, elapsed_ms: u64) -> Option<(f32, f32)> {
+        if let Some(mv) = self.move_anim {
+            Some(mv.position_at(elapsed_ms, self.duration_ms() as u64))
+        } else {
+            self.position
+        }
+    }
+
+    /// Evaluates the normalized opacity multiplier (`0.0..=1.0`) for `\fad(fade_in, fade_out)`
+    /// at `elapsed_ms` after `start_ms`.
+    pub fn fade_alpha_at(&self, elapsed_ms: u64) -> f32 {
+        let Some((fade_in, fade_out)) = self.fade_ms else {
+            return 1.0;
+        };
+        let duration_ms = self.duration_ms() as u64;
+        let mut alpha = 1.0f32;
+        if fade_in > 0 && elapsed_ms < u64::from(fade_in) {
+            alpha = alpha.min(elapsed_ms as f32 / fade_in as f32);
+        }
+        if fade_out > 0 && duration_ms > 0 {
+            let remaining = duration_ms.saturating_sub(elapsed_ms);
+            if remaining < u64::from(fade_out) {
+                alpha = alpha.min(remaining as f32 / fade_out as f32);
+            }
+        }
+        alpha.clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` if this cue carries time-varying ASS animations (`\move`, `\fad`, or karaoke).
+    #[inline]
+    pub fn is_animated(&self) -> bool {
+        self.move_anim.is_some()
+            || self.fade_ms.is_some()
+            || self
+                .rich_spans
+                .iter()
+                .any(|s| s.karaoke_start_ms.is_some() && s.karaoke_duration_ms.is_some())
+    }
+
+    /// Returns `true` if the cue carries rich styling, positioning, clipping, fade, or alignment.
     #[inline]
     pub fn is_styled(&self) -> bool {
-        !self.style_spans.is_empty() || self.alignment.is_some()
+        !self.style_spans.is_empty()
+            || !self.rich_spans.is_empty()
+            || self.alignment.is_some()
+            || self.position.is_some()
+            || self.move_anim.is_some()
+            || self.clip_rect.is_some()
+            || self.fade_ms.is_some()
     }
 
     /// Returns `true` if the cue is active at the specified presentation timestamp in milliseconds.
@@ -107,6 +268,11 @@ impl From<&syncverse_common::subtitles::SubtitleCue> for SubtitleCue {
             text: cue.text.clone(),
             style_spans: cue.style_spans.iter().map(StyledSpan::from).collect(),
             alignment: cue.alignment,
+            position: cue.position,
+            move_anim: cue.move_anim,
+            clip_rect: cue.clip_rect,
+            fade_ms: cue.fade_ms,
+            rich_spans: cue.rich_spans.clone(),
         }
     }
 }
@@ -773,33 +939,65 @@ impl SubtitleOverlay {
     }
 
     /// Renders a [`SubtitleCue`] anchored inside `video_rect`, supporting inline
-    /// [`StyledSpan`] formatting (bold/italic/underline/color) via [`egui::text::LayoutJob`]
-    /// and 9-point ASS numpad alignment (`\an1..9`). Falls back cleanly to plain-text
-    /// [`Self::render`] when the cue carries no style spans or explicit alignment.
+    /// [`StyledSpan`] / [`SubtitleStyleSpan`] formatting, ASS `\an1..9` alignment, `\pos`,
+    /// `\move`, `\clip`, `\fad`, and karaoke highlight sweeps evaluated at `cue.start_ms`.
     pub fn render_cue(&self, ui: &mut Ui, video_rect: Rect, cue: &SubtitleCue) -> Option<Rect> {
+        self.render_cue_at(ui, video_rect, cue, cue.start_ms)
+    }
+
+    /// Renders a [`SubtitleCue`] anchored inside `video_rect` at playback timestamp `pts_ms`
+    /// so `\move`, `\fad`, and karaoke `\k`/`\kf`/`\ko` animations progress smoothly per frame.
+    pub fn render_cue_at(
+        &self,
+        ui: &mut Ui,
+        video_rect: Rect,
+        cue: &SubtitleCue,
+        pts_ms: i64,
+    ) -> Option<Rect> {
         if self.config.render_outside_video {
-            self.render_cue_with_painter(ui.painter(), video_rect, cue)
+            self.render_cue_with_painter_at(ui.painter(), video_rect, cue, pts_ms)
         } else {
             if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
                 return None;
             }
             let clipped = ui.painter_at(video_rect);
-            self.render_cue_with_painter(&clipped, video_rect, cue)
+            self.render_cue_with_painter_at(&clipped, video_rect, cue, pts_ms)
         }
     }
 
-    /// Renders a [`SubtitleCue`] using an `egui::Painter`, applying inline styling and
-    /// 9-point ASS numpad positioning (`\an1..9`) clamped strictly inside `video_rect`.
+    /// Renders a [`SubtitleCue`] using an `egui::Painter` evaluated at `cue.start_ms`.
     pub fn render_cue_with_painter(
         &self,
         painter: &Painter,
         video_rect: Rect,
         cue: &SubtitleCue,
     ) -> Option<Rect> {
+        self.render_cue_with_painter_at(painter, video_rect, cue, cue.start_ms)
+    }
+
+    /// Renders a [`SubtitleCue`] using an `egui::Painter` evaluated at `pts_ms`, applying:
+    /// - `\move(x1,y1,x2,y2[,t1,t2])` and `\pos(x,y)` via [`SubtitleCue::effective_position_at`]
+    /// - `\clip(x1,y1,x2,y2)` via [`Painter::with_clip_rect`]
+    /// - `\fad(in,out)` fade opacity multiplication
+    /// - [`SubtitleStyleSpan`] per-span `font_size_scale`, `alpha`, and gold/amber karaoke highlight tint
+    /// - 9-point ASS numpad positioning (`\an1..9`) clamped strictly inside `video_rect`.
+    pub fn render_cue_with_painter_at(
+        &self,
+        painter: &Painter,
+        video_rect: Rect,
+        cue: &SubtitleCue,
+        pts_ms: i64,
+    ) -> Option<Rect> {
         if !cue.is_styled() {
             return self.render_with_painter(painter, video_rect, &cue.text);
         }
         if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return None;
+        }
+
+        let elapsed_ms = pts_ms.saturating_sub(cue.start_ms).max(0) as u64;
+        let fade_alpha = cue.fade_alpha_at(elapsed_ms);
+        if fade_alpha <= 0.001 {
             return None;
         }
 
@@ -812,16 +1010,57 @@ impl SubtitleOverlay {
         job.wrap.max_width = max_wrap_width;
 
         let mut has_visible_text = false;
-        if cue.style_spans.is_empty() {
+        if !cue.rich_spans.is_empty() {
+            for span in &cue.rich_spans {
+                if span.text.is_empty() {
+                    continue;
+                }
+                if !span.text.trim().is_empty() {
+                    has_visible_text = true;
+                }
+                let base_color = match span.color_rgba {
+                    Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
+                    None => self.config.text_color,
+                };
+                let karaoke_color = match span.karaoke_progress_at(elapsed_ms) {
+                    Some(prog) if prog > 0.0 => blend_karaoke_color(base_color, prog),
+                    _ => base_color,
+                };
+                let span_alpha = span.alpha.map(|a| a as f32 / 255.0).unwrap_or(1.0);
+                let span_color = scale_color_alpha(karaoke_color, span_alpha * fade_alpha);
+
+                let scale = span.font_size_scale.unwrap_or(1.0).clamp(0.25, 4.0);
+                let bold_mul = if span.bold { 1.04 } else { 1.0 };
+                let span_font_size =
+                    (font_size * scale * bold_mul).clamp(8.0, self.config.max_font_size * 2.5);
+
+                job.append(
+                    &span.text,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(span_font_size),
+                        color: span_color,
+                        italics: span.italic,
+                        underline: if span.underline {
+                            Stroke::new(1.0, span_color)
+                        } else {
+                            Stroke::NONE
+                        },
+                        ..Default::default()
+                    },
+                );
+            }
+        } else if cue.style_spans.is_empty() {
             let trimmed = cue.text.trim();
             if !trimmed.is_empty() {
                 has_visible_text = true;
+                let faded = scale_color_alpha(self.config.text_color, fade_alpha);
                 job.append(
                     trimmed,
                     0.0,
                     egui::TextFormat {
                         font_id: FontId::proportional(font_size),
-                        color: self.config.text_color,
+                        color: faded,
                         ..Default::default()
                     },
                 );
@@ -834,10 +1073,11 @@ impl SubtitleOverlay {
                 if !span.text.trim().is_empty() {
                     has_visible_text = true;
                 }
-                let span_color = match span.color {
+                let base_color = match span.color {
                     Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
                     None => self.config.text_color,
                 };
+                let span_color = scale_color_alpha(base_color, fade_alpha);
                 let span_font_size = if span.bold {
                     (font_size * 1.04).min(self.config.max_font_size + 2.0)
                 } else {
@@ -877,21 +1117,38 @@ impl SubtitleOverlay {
         //   4 (mid-left)    5 (mid-center)    6 (mid-right)
         //   1 (bot-left)    2 (bot-center)    3 (bot-right)
         let alignment = cue.alignment.unwrap_or(2);
-        let (desired_min_x, desired_min_y) = match alignment {
-            1 => (video_rect.left() + pad_x, video_rect.bottom() - pad_y - pill_size.y),
-            3 => (video_rect.right() - pad_x - pill_size.x, video_rect.bottom() - pad_y - pill_size.y),
-            4 => (video_rect.left() + pad_x, video_rect.center().y - pill_size.y * 0.5),
-            5 => (video_rect.center().x - pill_size.x * 0.5, video_rect.center().y - pill_size.y * 0.5),
-            6 => (video_rect.right() - pad_x - pill_size.x, video_rect.center().y - pill_size.y * 0.5),
-            7 => (video_rect.left() + pad_x, video_rect.top() + pad_y),
-            8 => (video_rect.center().x - pill_size.x * 0.5, video_rect.top() + pad_y),
-            9 => (video_rect.right() - pad_x - pill_size.x, video_rect.top() + pad_y),
-            _ => (video_rect.center().x - pill_size.x * 0.5, video_rect.bottom() - pad_y - pill_size.y),
-        };
+        let (desired_min_x, desired_min_y) =
+            if let Some((nx, ny)) = cue.effective_position_at(elapsed_ms) {
+                let anchor_x = video_rect.left() + nx.clamp(0.0, 1.0) * video_rect.width();
+                let anchor_y = video_rect.top() + ny.clamp(0.0, 1.0) * video_rect.height();
+                let min_x = match alignment {
+                    1 | 4 | 7 => anchor_x,
+                    3 | 6 | 9 => anchor_x - pill_size.x,
+                    _ => anchor_x - pill_size.x * 0.5,
+                };
+                let min_y = match alignment {
+                    7..=9 => anchor_y,
+                    4..=6 => anchor_y - pill_size.y * 0.5,
+                    _ => anchor_y - pill_size.y,
+                };
+                (min_x, min_y)
+            } else {
+                match alignment {
+                    1 => (video_rect.left() + pad_x, video_rect.bottom() - pad_y - pill_size.y),
+                    3 => (video_rect.right() - pad_x - pill_size.x, video_rect.bottom() - pad_y - pill_size.y),
+                    4 => (video_rect.left() + pad_x, video_rect.center().y - pill_size.y * 0.5),
+                    5 => (video_rect.center().x - pill_size.x * 0.5, video_rect.center().y - pill_size.y * 0.5),
+                    6 => (video_rect.right() - pad_x - pill_size.x, video_rect.center().y - pill_size.y * 0.5),
+                    7 => (video_rect.left() + pad_x, video_rect.top() + pad_y),
+                    8 => (video_rect.center().x - pill_size.x * 0.5, video_rect.top() + pad_y),
+                    9 => (video_rect.right() - pad_x - pill_size.x, video_rect.top() + pad_y),
+                    _ => (video_rect.center().x - pill_size.x * 0.5, video_rect.bottom() - pad_y - pill_size.y),
+                }
+            };
         let desired_max_x = desired_min_x + pill_size.x;
         let desired_max_y = desired_min_y + pill_size.y;
 
-        let (pill_rect, clipped_painter) = if self.config.render_outside_video {
+        let (pill_rect, mut clipped_painter) = if self.config.render_outside_video {
             let r = Rect::from_min_max(
                 pos2(desired_min_x.round(), desired_min_y.round()),
                 pos2(desired_max_x.round(), desired_max_y.round()),
@@ -916,19 +1173,40 @@ impl SubtitleOverlay {
             (r, painter.with_clip_rect(video_rect))
         };
 
+        // Apply optional ASS `\clip(x1, y1, x2, y2)` normalized to `video_rect`.
+        let mut effective_rect = pill_rect;
+        if let Some([cx1, cy1, cx2, cy2]) = cue.clip_rect {
+            let nx1 = cx1.min(cx2).clamp(0.0, 1.0);
+            let ny1 = cy1.min(cy2).clamp(0.0, 1.0);
+            let nx2 = cx1.max(cx2).clamp(0.0, 1.0);
+            let ny2 = cy1.max(cy2).clamp(0.0, 1.0);
+            let clip_screen = Rect::from_min_max(
+                pos2(
+                    video_rect.left() + nx1 * video_rect.width(),
+                    video_rect.top() + ny1 * video_rect.height(),
+                ),
+                pos2(
+                    video_rect.left() + nx2 * video_rect.width(),
+                    video_rect.top() + ny2 * video_rect.height(),
+                ),
+            )
+            .intersect(clipped_painter.clip_rect());
+            if clip_screen.width() <= 0.0 || clip_screen.height() <= 0.0 {
+                return None;
+            }
+            clipped_painter = clipped_painter.with_clip_rect(clip_screen);
+            effective_rect = pill_rect.intersect(clip_screen);
+        }
+
         let corner_radius = CornerRadius::same(self.config.pill_corner_radius);
-        clipped_painter.rect_filled(
-            pill_rect,
-            corner_radius,
-            self.config.pill_background_color,
-        );
+        let bg_color = scale_color_alpha(self.config.pill_background_color, fade_alpha);
+        clipped_painter.rect_filled(pill_rect, corner_radius, bg_color);
         if self.config.border_stroke != Stroke::NONE {
-            clipped_painter.rect_stroke(
-                pill_rect,
-                corner_radius,
-                self.config.border_stroke,
-                StrokeKind::Inside,
+            let border = Stroke::new(
+                self.config.border_stroke.width,
+                scale_color_alpha(self.config.border_stroke.color, fade_alpha),
             );
+            clipped_painter.rect_stroke(pill_rect, corner_radius, border, StrokeKind::Inside);
         }
 
         let text_pos = pos2(
@@ -940,10 +1218,12 @@ impl SubtitleOverlay {
                 .round(),
         );
 
+        let shadow_color = scale_color_alpha(self.config.text_shadow_color, fade_alpha);
         if self.config.enable_shadow {
             let mut shadow_job = job;
             for section in &mut shadow_job.sections {
-                section.format.color = self.config.text_shadow_color;
+                let sec_alpha = section.format.color.a() as f32 / 255.0;
+                section.format.color = scale_color_alpha(self.config.text_shadow_color, sec_alpha);
                 section.format.underline = Stroke::NONE;
             }
             let shadow_galley = clipped_painter.layout_job(shadow_job);
@@ -955,17 +1235,188 @@ impl SubtitleOverlay {
                 vec2(1.5, 1.5),
             ];
             for offset in OUTLINE_OFFSETS {
-                clipped_painter.galley(
-                    text_pos + offset,
-                    shadow_galley.clone(),
-                    self.config.text_shadow_color,
-                );
+                clipped_painter.galley(text_pos + offset, shadow_galley.clone(), shadow_color);
             }
         }
 
-        clipped_painter.galley(text_pos, galley, self.config.text_color);
+        clipped_painter.galley(
+            text_pos,
+            galley,
+            scale_color_alpha(self.config.text_color, fade_alpha),
+        );
+
+        Some(effective_rect)
+    }
+
+    /// Renders optional secondary (dual-subtitle) cues simultaneously in the **top safe band**
+    /// of `video_rect` at `0.85x` relative font scale with a subtle cool sky-tint distinction so
+    /// primary bottom subtitles and secondary top subtitles never overlap.
+    pub fn render_secondary_cues(
+        &self,
+        ui: &mut Ui,
+        video_rect: Rect,
+        cues: &[&SubtitleCue],
+        pts_ms: i64,
+    ) -> Option<Rect> {
+        if cues.is_empty() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return None;
+        }
+        let clipped = if self.config.render_outside_video {
+            ui.painter().clone()
+        } else {
+            ui.painter_at(video_rect)
+        };
+        self.render_secondary_with_painter(&clipped, video_rect, cues, pts_ms)
+    }
+
+    /// Renders secondary (dual-subtitle) cues into the top safe band using an `egui::Painter`.
+    pub fn render_secondary_with_painter(
+        &self,
+        painter: &Painter,
+        video_rect: Rect,
+        cues: &[&SubtitleCue],
+        pts_ms: i64,
+    ) -> Option<Rect> {
+        if cues.is_empty() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return None;
+        }
+
+        let mut combined_lines = Vec::with_capacity(cues.len());
+        let mut combined_fade = 1.0f32;
+        for cue in cues {
+            let trimmed = cue.text.trim();
+            if !trimmed.is_empty() {
+                let elapsed_ms = pts_ms.saturating_sub(cue.start_ms).max(0) as u64;
+                combined_fade = combined_fade.min(cue.fade_alpha_at(elapsed_ms));
+                combined_lines.push(trimmed);
+            }
+        }
+        if combined_lines.is_empty() || combined_fade <= 0.001 {
+            return None;
+        }
+
+        let combined_text = combined_lines.join("\n");
+        let font_size = (self.compute_font_size(video_rect.height()) * 0.85).max(11.0);
+        let secondary_padding = vec2(
+            (self.config.pill_padding.x * 0.85).max(8.0),
+            (self.config.pill_padding.y * 0.8).max(4.0),
+        );
+        let max_wrap_width = (video_rect.width() * self.config.max_width_ratio
+            - secondary_padding.x * 2.0)
+            .max(40.0);
+
+        // Subtle cool-sky tint distinguishes secondary dual-subtitle track from primary bottom track.
+        let secondary_text_color =
+            scale_color_alpha(Color32::from_rgb(224, 242, 254), combined_fade);
+        let secondary_bg_color = scale_color_alpha(
+            Color32::from_rgba_unmultiplied(15, 23, 42, 185),
+            combined_fade,
+        );
+        let secondary_border = Stroke::new(
+            1.0,
+            scale_color_alpha(Color32::from_rgba_unmultiplied(125, 211, 252, 90), combined_fade),
+        );
+
+        let galley = painter.layout(
+            combined_text,
+            FontId::proportional(font_size),
+            secondary_text_color,
+            max_wrap_width,
+        );
+        let text_size = galley.size();
+        let pill_size = text_size + secondary_padding * 2.0;
+
+        let top_pad = (video_rect.height() * self.config.bottom_padding_ratio).max(6.0);
+        // Clamp strictly within the upper half of `video_rect` so secondary cues never collide with bottom primary cues.
+        let top_band = Rect::from_min_max(
+            video_rect.min,
+            pos2(video_rect.right(), video_rect.top() + video_rect.height() * 0.48),
+        );
+        let desired_min_x = video_rect.center().x - pill_size.x * 0.5;
+        let desired_max_x = video_rect.center().x + pill_size.x * 0.5;
+        let desired_min_y = video_rect.top() + top_pad;
+        let desired_max_y = desired_min_y + pill_size.y;
+
+        let r_min_x = desired_min_x.round().max(top_band.left());
+        let r_max_x = desired_max_x.round().min(top_band.right());
+        let r_min_y = desired_min_y.round().max(top_band.top());
+        let r_max_y = desired_max_y.round().min(top_band.bottom());
+        if r_min_x >= r_max_x || r_min_y >= r_max_y {
+            return None;
+        }
+        let pill_rect = Rect::from_min_max(pos2(r_min_x, r_min_y), pos2(r_max_x, r_max_y))
+            .intersect(top_band);
+        if pill_rect.width() <= 0.0 || pill_rect.height() <= 0.0 {
+            return None;
+        }
+
+        let clipped_painter = painter.with_clip_rect(top_band);
+        let corner_radius = CornerRadius::same(self.config.pill_corner_radius);
+        clipped_painter.rect_filled(pill_rect, corner_radius, secondary_bg_color);
+        clipped_painter.rect_stroke(pill_rect, corner_radius, secondary_border, StrokeKind::Inside);
+
+        let text_pos = pos2(
+            (pill_rect.center().x - text_size.x * 0.5)
+                .max(pill_rect.left())
+                .round(),
+            (pill_rect.center().y - text_size.y * 0.5)
+                .max(pill_rect.top())
+                .round(),
+        );
+
+        if self.config.enable_shadow {
+            let shadow = scale_color_alpha(self.config.text_shadow_color, combined_fade);
+            const OUTLINE_OFFSETS: [Vec2; 5] = [
+                vec2(-1.0, 0.0),
+                vec2(1.0, 0.0),
+                vec2(0.0, -1.0),
+                vec2(0.0, 1.0),
+                vec2(1.2, 1.2),
+            ];
+            for offset in OUTLINE_OFFSETS {
+                clipped_painter.galley(text_pos + offset, galley.clone(), shadow);
+            }
+        }
+        clipped_painter.galley(text_pos, galley, secondary_text_color);
 
         Some(pill_rect)
+    }
+
+    /// Convenience helper rendering primary bottom cues and optional secondary top-band cues
+    /// simultaneously inside `video_rect`, returning `(primary_rect, secondary_rect)`.
+    pub fn render_dual_cues(
+        &self,
+        ui: &mut Ui,
+        video_rect: Rect,
+        primary_cues: &[&SubtitleCue],
+        secondary_cues: &[&SubtitleCue],
+        pts_ms: i64,
+    ) -> (Option<Rect>, Option<Rect>) {
+        let mut primary_rect: Option<Rect> = None;
+        if !primary_cues.is_empty() {
+            if primary_cues.iter().any(|c| c.is_styled()) {
+                for cue in primary_cues {
+                    if let Some(r) = self.render_cue_at(ui, video_rect, cue, pts_ms) {
+                        primary_rect = Some(match primary_rect {
+                            Some(acc) => acc.union(r),
+                            None => r,
+                        });
+                    }
+                }
+            } else {
+                let text = primary_cues
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    primary_rect = self.render(ui, video_rect, &text);
+                }
+            }
+        }
+        let secondary_rect = self.render_secondary_cues(ui, video_rect, secondary_cues, pts_ms);
+        (primary_rect, secondary_rect)
     }
 }
 

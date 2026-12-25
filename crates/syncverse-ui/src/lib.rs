@@ -15,6 +15,9 @@ pub mod scrubber;
 pub mod snapshot;
 pub mod terminal;
 
+/// Re-exported `egui` crate for headless UI rendering and cross-crate integration tests.
+pub use egui;
+
 pub use command::PlayerCommand;
 pub use debouncer::SeekDebouncer;
 pub use error::UiError;
