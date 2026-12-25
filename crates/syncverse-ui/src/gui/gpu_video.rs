@@ -13,7 +13,7 @@ use syncverse_codecs::{
     VideoFrameRGBA, VideoTransferFunction,
 };
 
-use crate::gui::video_effects::VideoColorAdjustments;
+use crate::gui::video_effects::{VideoColorAdjustments, VideoScalingFilter};
 
 /// Pixel format discriminant for 8-bit tri-planar YUV 4:2:0 (`I420`).
 pub const SHADER_PIXEL_FORMAT_I420: u32 = 0;
@@ -24,6 +24,11 @@ pub const SHADER_PIXEL_FORMAT_P010LE: u32 = 2;
 /// Pixel format discriminant for 10-bit MSB-aligned bi-planar `P010LE` using hardware-filtered
 /// `R16Unorm` / `Rg16Unorm` textures (`wgpu::Features::TEXTURE_FORMAT_16BIT_NORM`).
 pub const SHADER_PIXEL_FORMAT_P010LE_NATIVE16: u32 = 3;
+
+/// Scaling filter discriminant for default hardware single-tap bilinear sampling.
+pub const SHADER_SCALING_FILTER_BILINEAR: u32 = 0;
+/// Scaling filter discriminant for 5-tap optimized bilinear-fetched Catmull-Rom bicubic sampling.
+pub const SHADER_SCALING_FILTER_BICUBIC_CATMULL_ROM: u32 = 1;
 
 /// Color space discriminant for ITU-R BT.601.
 pub const SHADER_COLOR_SPACE_BT601: u32 = 0;
@@ -166,10 +171,10 @@ impl ToneMapOperator {
 }
 
 /// WGSL vertex + fragment shader performing planar YUV (`I420`/`NV12`/`P010LE` packed & native
-/// `R16Unorm`/`Rg16Unorm`) → RGB conversion with BT.601/BT.709/BT.2020 matrices, limited/full
-/// range scaling, single-pass FidelityFX CAS luma sharpening + 4-tap stochastic debanding +
-/// triangular dither, PQ/HLG HDR-to-SDR tone-mapping (BT.2390 maxRGB, Hable & Reinhard), and
-/// GPU color adjustments.
+/// `R16Unorm`/`Rg16Unorm`) → RGB conversion with optional single-pass 5-tap Catmull-Rom bicubic
+/// luma upscaling, BT.601/BT.709/BT.2020 matrices, limited/full range scaling, single-pass
+/// FidelityFX CAS luma sharpening + 4-tap stochastic debanding + triangular dither, PQ/HLG
+/// HDR-to-SDR tone-mapping (BT.2390 maxRGB, Hable & Reinhard), and GPU color adjustments.
 pub const GPU_VIDEO_WGSL: &str = r#"
 struct VideoUniforms {
     // x: pixel_format (0=I420, 1=NV12, 2=P010LE_PACKED, 3=P010LE_NATIVE16)
@@ -188,7 +193,7 @@ struct VideoUniforms {
     tex_uv_scale: vec4<f32>,
     // x: width, y: height, z: chroma_width, w: chroma_height
     frame_dims: vec4<f32>,
-    // x: sharpness (0..1), y: deband_threshold (0..1), z: deband_grain (0..1), w: reserved
+    // x: sharpness (0..1), y: deband_threshold (0..1), z: deband_grain (0..1), w: scaling_filter (0=Bilinear, 1=BicubicCatmullRom)
     post_params: vec4<f32>,
 };
 
@@ -283,6 +288,57 @@ fn sample_p010_uv(uv: vec2<f32>) -> vec2<f32> {
     let c11 = vec2<f32>(decode_u16_le(s11.x, s11.y), decode_u16_le(s11.z, s11.w));
 
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+// Optimized 5-tap bilinear-fetched Catmull-Rom bicubic luma sampler (Jimenez / MJP).
+// Uses 5 hardware bilinear taps (center + N/S/E/W cross) instead of 16 point taps,
+// normalizes out the 4 dropped corner weights for exact flat-field reproduction, and
+// clamps overshoot to [0.0, 1.0] to prevent negative ringing on sharp edges / HDR PQ.
+fn sample_bicubic_catmull_rom(
+    tex: texture_2d<f32>,
+    samp: sampler,
+    uv: vec2<f32>,
+    tex_size: vec2<f32>,
+) -> f32 {
+    let size = max(tex_size, vec2<f32>(1.0, 1.0));
+    let inv_size = vec2<f32>(1.0) / size;
+
+    let sample_pos = uv * size;
+    let tex_pos1 = floor(sample_pos - vec2<f32>(0.5)) + vec2<f32>(0.5);
+    let f = sample_pos - tex_pos1;
+
+    let f2 = f * f;
+    let f3 = f2 * f;
+
+    // 1D Catmull-Rom spline basis weights (B = 0, C = 0.5)
+    let w0 = f2 - 0.5 * (f3 + f);
+    let w1 = 1.5 * f3 - 2.5 * f2 + vec2<f32>(1.0);
+    let w3 = 0.5 * (f3 - f2);
+    let w2 = vec2<f32>(1.0) - w0 - w1 - w3;
+
+    // Fold the two positive central taps (w1, w2) into a single hardware bilinear fetch
+    let w12 = w1 + w2;
+    let offset12 = w2 / max(w12, vec2<f32>(1e-5));
+
+    let tex_pos0 = (tex_pos1 - vec2<f32>(1.0)) * inv_size;
+    let tex_pos3 = (tex_pos1 + vec2<f32>(2.0)) * inv_size;
+    let tex_pos12 = (tex_pos1 + offset12) * inv_size;
+
+    let wt_top = w12.x * w0.y;
+    let wt_left = w0.x * w12.y;
+    let wt_center = w12.x * w12.y;
+    let wt_right = w3.x * w12.y;
+    let wt_bottom = w12.x * w3.y;
+
+    var result: f32 = 0.0;
+    result += textureSampleLevel(tex, samp, vec2<f32>(tex_pos12.x, tex_pos0.y), 0.0).x * wt_top;
+    result += textureSampleLevel(tex, samp, vec2<f32>(tex_pos0.x, tex_pos12.y), 0.0).x * wt_left;
+    result += textureSampleLevel(tex, samp, vec2<f32>(tex_pos12.x, tex_pos12.y), 0.0).x * wt_center;
+    result += textureSampleLevel(tex, samp, vec2<f32>(tex_pos3.x, tex_pos12.y), 0.0).x * wt_right;
+    result += textureSampleLevel(tex, samp, vec2<f32>(tex_pos12.x, tex_pos3.y), 0.0).x * wt_bottom;
+
+    let weight_sum = wt_top + wt_left + wt_center + wt_right + wt_bottom;
+    return clamp(result / max(weight_sum, 1e-5), 0.0, 1.0);
 }
 
 fn sample_y_at(uv: vec2<f32>, fmt: u32) -> f32 {
@@ -458,15 +514,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var cb_raw: f32 = 0.5;
     var cr_raw: f32 = 0.5;
 
+    let scaling_filter = u32(max(u.post_params.w, 0.0) + 0.5);
     let fmt = u.color_params.x;
     if (fmt == 0u) {
         // I420 (8-bit tri-planar)
-        y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        if (scaling_filter == 1u) {
+            y_raw = sample_bicubic_catmull_rom(tex_y, video_sampler, y_uv, u.frame_dims.xy);
+        } else {
+            y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        }
         cb_raw = textureSample(tex_uv, video_sampler, c_uv).x;
         cr_raw = textureSample(tex_v, video_sampler, c_uv).x;
     } else if (fmt == 1u || fmt == 3u) {
         // NV12 (R8Unorm/Rg8Unorm) or P010LE native 16-bit (R16Unorm/Rg16Unorm) hardware-filtered
-        y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        if (scaling_filter == 1u) {
+            y_raw = sample_bicubic_catmull_rom(tex_y, video_sampler, y_uv, u.frame_dims.xy);
+        } else {
+            y_raw = textureSample(tex_y, video_sampler, y_uv).x;
+        }
         let uv_sample = textureSample(tex_uv, video_sampler, c_uv).xy;
         cb_raw = uv_sample.x;
         cr_raw = uv_sample.y;
@@ -644,7 +709,7 @@ pub struct VideoShaderUniforms {
     pub tex_uv_scale: [f32; 4],
     /// `[width, height, chroma_width, chroma_height]`.
     pub frame_dims: [f32; 4],
-    /// `[sharpness, deband_threshold, deband_grain, reserved]`.
+    /// `[sharpness, deband_threshold, deband_grain, scaling_filter]`.
     pub post_params: [f32; 4],
 }
 
@@ -731,7 +796,7 @@ impl VideoShaderUniforms {
                     adjustments.sharpness.clamp(0.0, 1.0),
                     adjustments.deband_threshold.clamp(0.0, 1.0),
                     adjustments.deband_grain.clamp(0.0, 1.0),
-                    0.0,
+                    adjustments.scaling_filter.as_shader_f32(),
                 ],
             )
         } else {
@@ -780,6 +845,16 @@ impl VideoShaderUniforms {
     #[inline]
     pub const fn rotation_degrees(&self) -> i32 {
         (((self.color_params[2] >> 8) & 3) * 90) as i32
+    }
+
+    /// Returns the packed GPU scaling filter mode (`Bilinear` or `BicubicCatmullRom`).
+    #[inline]
+    pub fn scaling_filter(&self) -> VideoScalingFilter {
+        if self.post_params[3] > 0.5 {
+            VideoScalingFilter::BicubicCatmullRom
+        } else {
+            VideoScalingFilter::Bilinear
+        }
     }
 
     /// Serializes the uniform struct into little-endian bytes conforming to WGSL std140 layout
@@ -1413,6 +1488,107 @@ pub fn cas_luma_5tap(
     (((north + west + east + south) * w + center) * rcp_weight).clamp(0.0, 1.0)
 }
 
+#[inline]
+fn sample_bilinear_clamp_cpu(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+) -> f32 {
+    if width == 0 || height == 0 || plane.len() < width * height {
+        return 0.0;
+    }
+    let x = (u * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+    let y = (v * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(width - 1);
+    let y1 = (y0 + 1).min(height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+
+    let s00 = plane[y0 * width + x0];
+    let s10 = plane[y0 * width + x1];
+    let s01 = plane[y1 * width + x0];
+    let s11 = plane[y1 * width + x1];
+
+    let top = s00 + (s10 - s00) * fx;
+    let bot = s01 + (s11 - s01) * fx;
+    top + (bot - top) * fy
+}
+
+/// Evaluates the 5-tap optimized bilinear-fetched Catmull-Rom bicubic filter on a normalized
+/// `[0.0, 1.0]` 2D luma plane, matching [`GPU_VIDEO_WGSL`]'s `sample_bicubic_catmull_rom`.
+///
+/// Reproduces constant flat fields identically via 5-tap weight normalization and clamps
+/// ringing overshoot to `[0.0, 1.0]` to protect sharp edges and HDR PQ signals.
+pub fn sample_bicubic_catmull_rom_cpu(
+    plane: &[f32],
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+) -> f32 {
+    if width == 0 || height == 0 || plane.len() < width * height {
+        return 0.0;
+    }
+    let size_x = (width as f32).max(1.0);
+    let size_y = (height as f32).max(1.0);
+    let inv_x = 1.0 / size_x;
+    let inv_y = 1.0 / size_y;
+
+    let sample_x = u * size_x;
+    let sample_y = v * size_y;
+    let tex_pos1_x = (sample_x - 0.5).floor() + 0.5;
+    let tex_pos1_y = (sample_y - 0.5).floor() + 0.5;
+    let fx = sample_x - tex_pos1_x;
+    let fy = sample_y - tex_pos1_y;
+
+    let fx2 = fx * fx;
+    let fx3 = fx2 * fx;
+    let fy2 = fy * fy;
+    let fy3 = fy2 * fy;
+
+    let w0x = fx2 - 0.5 * (fx3 + fx);
+    let w1x = 1.5 * fx3 - 2.5 * fx2 + 1.0;
+    let w3x = 0.5 * (fx3 - fx2);
+    let w2x = 1.0 - w0x - w1x - w3x;
+
+    let w0y = fy2 - 0.5 * (fy3 + fy);
+    let w1y = 1.5 * fy3 - 2.5 * fy2 + 1.0;
+    let w3y = 0.5 * (fy3 - fy2);
+    let w2y = 1.0 - w0y - w1y - w3y;
+
+    let w12x = w1x + w2x;
+    let w12y = w1y + w2y;
+    let offset12x = w2x / w12x.max(1e-5);
+    let offset12y = w2y / w12y.max(1e-5);
+
+    let tex_pos0_x = (tex_pos1_x - 1.0) * inv_x;
+    let tex_pos0_y = (tex_pos1_y - 1.0) * inv_y;
+    let tex_pos3_x = (tex_pos1_x + 2.0) * inv_x;
+    let tex_pos3_y = (tex_pos1_y + 2.0) * inv_y;
+    let tex_pos12_x = (tex_pos1_x + offset12x) * inv_x;
+    let tex_pos12_y = (tex_pos1_y + offset12y) * inv_y;
+
+    let wt_top = w12x * w0y;
+    let wt_left = w0x * w12y;
+    let wt_center = w12x * w12y;
+    let wt_right = w3x * w12y;
+    let wt_bottom = w12x * w3y;
+
+    let mut result = 0.0f32;
+    result += sample_bilinear_clamp_cpu(plane, width, height, tex_pos12_x, tex_pos0_y) * wt_top;
+    result += sample_bilinear_clamp_cpu(plane, width, height, tex_pos0_x, tex_pos12_y) * wt_left;
+    result += sample_bilinear_clamp_cpu(plane, width, height, tex_pos12_x, tex_pos12_y) * wt_center;
+    result += sample_bilinear_clamp_cpu(plane, width, height, tex_pos3_x, tex_pos12_y) * wt_right;
+    result += sample_bilinear_clamp_cpu(plane, width, height, tex_pos12_x, tex_pos3_y) * wt_bottom;
+
+    let weight_sum = wt_top + wt_left + wt_center + wt_right + wt_bottom;
+    (result / weight_sum.max(1e-5)).clamp(0.0, 1.0)
+}
+
 /// Evaluates the ARIB STD-B67 / BT.2100 HLG inverse OETF, returning normalized scene-referred linear light (`[0.0, 1.0]`).
 pub fn hlg_inverse_oetf(v: f32) -> f32 {
     const A: f32 = 0.178_832_77;
@@ -1720,6 +1896,7 @@ struct FallbackCacheKey {
     sharpness_bits: u32,
     deband_threshold_bits: u32,
     deband_grain_bits: u32,
+    scaling_filter: VideoScalingFilter,
 }
 
 impl FallbackCacheKey {
@@ -1750,6 +1927,7 @@ impl FallbackCacheKey {
             sharpness_bits: adjustments.sharpness.to_bits(),
             deband_threshold_bits: adjustments.deband_threshold.to_bits(),
             deband_grain_bits: adjustments.deband_grain.to_bits(),
+            scaling_filter: adjustments.scaling_filter,
         }
     }
 }
@@ -1993,6 +2171,7 @@ mod tests {
             sharpness: 0.65,
             deband_threshold: 0.4,
             deband_grain: 0.2,
+            scaling_filter: VideoScalingFilter::Bilinear,
         };
 
         let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
@@ -2274,6 +2453,7 @@ mod tests {
             sharpness: 0.5,
             deband_threshold: 0.3,
             deband_grain: 0.1,
+            scaling_filter: VideoScalingFilter::Bilinear,
         };
 
         for (input_deg, expected_deg) in [(0, 0), (90, 90), (180, 180), (270, 270), (-90, 270)] {
@@ -2308,6 +2488,7 @@ mod tests {
             sharpness: 0.9,
             deband_threshold: 0.8,
             deband_grain: 0.7,
+            scaling_filter: VideoScalingFilter::BicubicCatmullRom,
         };
         let u_neutral = VideoShaderUniforms::from_frame_with_rotation(
             &frame,
@@ -2375,7 +2556,7 @@ mod tests {
         }
         assert!(presenter.has_fallback_texture());
 
-        // 2. Changing color adjustments invalidates CPU fallback cache and re-converts
+        // 2. Changing color adjustments or scaling filter invalidates CPU fallback cache and re-converts
         let prev_key = presenter.last_fallback_key;
         let bright = VideoColorAdjustments {
             enabled: true,
@@ -2384,6 +2565,17 @@ mod tests {
         };
         presenter.prepare_fallback_texture(&ctx, &arc_frame, bright);
         assert_ne!(presenter.last_fallback_key, prev_key);
+
+        let key_before_scaler = presenter.last_fallback_key;
+        let bicubic = VideoColorAdjustments {
+            scaling_filter: VideoScalingFilter::BicubicCatmullRom,
+            ..bright
+        };
+        presenter.prepare_fallback_texture(&ctx, &arc_frame, bicubic);
+        assert_ne!(
+            presenter.last_fallback_key, key_before_scaler,
+            "Switching scaling_filter must invalidate FallbackCacheKey"
+        );
 
         // 3. wgpu path emits PaintCallback and performs zero CPU fallback conversion
         let mut gpu_presenter = GpuVideoPresenter::new(true);
