@@ -14,6 +14,7 @@ pub mod playback_runtime;
 pub mod resume;
 mod subtitle_runtime;
 mod sync_runtime;
+pub mod sync_worker;
 
 pub use aggregator::{SubsystemMetrics, TelemetryAggregator};
 pub use audio_sink::{
