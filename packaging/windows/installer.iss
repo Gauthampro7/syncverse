@@ -5,7 +5,7 @@
 
 #define MyAppName "Syncverse"
 #ifndef MyAppVersion
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #endif
 #define MyAppPublisher "Syncverse Project"
 #define MyAppURL "https://github.com/Gauthampro7/syncverse"

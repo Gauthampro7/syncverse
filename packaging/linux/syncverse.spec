@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        1.3.0
+Version:        1.4.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Sat Dec 26 2026 Gautham - 1.4.0-1
+- v1.4.0 release: GPU Catmull-Rom bicubic upscaling, Shift+I Stats for Nerds HUD, Win32 native global media keys, HWDec diagnostics (--diagnose), and fuzz/bench hardening
+
 * Sat Dec 26 2026 Gautham - 1.3.0-1
 - v1.3.0 release: dual subtitles with ASS typesetting, Hi-Res/surround audio DSP & LUFS metering, frame-accurate smart clip export, native taskbar/dock progress, SHA-256 verified updater, and Flatpak/AppStream/AppImage packaging
 
