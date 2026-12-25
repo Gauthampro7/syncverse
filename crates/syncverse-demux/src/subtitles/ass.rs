@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use syncverse_common::subtitles::SubtitleCue;
+use syncverse_common::subtitles::{SubtitleCue, SubtitleMove};
 use syncverse_common::time::MediaTime;
 
 use crate::subtitles::style::{
@@ -10,6 +10,18 @@ use crate::subtitles::style::{
     SubtitleAlignment,
 };
 use crate::subtitles::SubtitleParseError;
+
+/// Canonical bit pattern helper for `f32` equality on `AssStyle::font_size`.
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
 
 /// Script-level resolution metadata parsed from the `[Script Info]` section of an ASS/SSA file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,6 +33,20 @@ pub struct AssScriptInfo {
 }
 
 impl AssScriptInfo {
+    /// Returns the effective `(PlayResX, PlayResY)` resolution, applying standard SSA/ASS
+    /// defaults (`384×288`, or 4:3 derivation when only one axis is specified).
+    pub fn effective_play_res(&self) -> (u32, u32) {
+        match (
+            self.play_res_x.filter(|&w| w > 0),
+            self.play_res_y.filter(|&h| h > 0),
+        ) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, ((u64::from(w) * 3) / 4).max(1) as u32),
+            (None, Some(h)) => (((u64::from(h) * 4) / 3).max(1) as u32, h),
+            (None, None) => (384, 288),
+        }
+    }
+
     /// Normalizes a `\pos(x, y)` coordinate pair from script resolution space into `[0.0, 1.0]`
     /// viewport coordinates when both `play_res_x` and `play_res_y` are positive.
     pub fn normalize_position(&self, x: f32, y: f32) -> Option<(f32, f32)> {
@@ -31,13 +57,39 @@ impl AssScriptInfo {
         }
         Some(((x / rx).clamp(0.0, 1.0), (y / ry).clamp(0.0, 1.0)))
     }
+
+    /// Normalizes a `\move(x1, y1, x2, y2[, t1, t2])` animation from script resolution space
+    /// into `[0.0, 1.0]` viewport coordinates when both `play_res_x` and `play_res_y` are positive.
+    pub fn normalize_move(&self, mv: SubtitleMove) -> Option<SubtitleMove> {
+        let (x1, y1) = self.normalize_position(mv.x1, mv.y1)?;
+        let (x2, y2) = self.normalize_position(mv.x2, mv.y2)?;
+        Some(SubtitleMove {
+            x1,
+            y1,
+            x2,
+            y2,
+            t1_ms: mv.t1_ms,
+            t2_ms: mv.t2_ms,
+        })
+    }
+
+    /// Normalizes a rectangular `\clip(x1, y1, x2, y2)` region from script resolution space
+    /// into ordered `[x1, y1, x2, y2]` coordinates in `[0.0, 1.0]` when both `play_res_x` and
+    /// `play_res_y` are positive.
+    pub fn normalize_clip(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
+        let (x1, y1) = self.normalize_position(rect[0], rect[1])?;
+        let (x2, y2) = self.normalize_position(rect[2], rect[3])?;
+        Some([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)])
+    }
 }
 
 /// Named style definition parsed from an ASS `[V4+ Styles]` (or legacy `[V4 Styles]`) section.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AssStyle {
     /// Style identifier matched against the `[Events]` `Style` column.
     pub name: String,
+    /// Base font size (`Fontsize`), if specified and positive.
+    pub font_size: Option<f32>,
     /// Primary foreground RGBA color (`PrimaryColour`), if specified.
     pub primary_color: Option<[u8; 4]>,
     /// Whether bold is enabled by default (`-1` or non-zero in ASS).
@@ -50,6 +102,20 @@ pub struct AssStyle {
     pub alignment: SubtitleAlignment,
 }
 
+impl PartialEq for AssStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.font_size.map(canonical_f32_bits) == other.font_size.map(canonical_f32_bits)
+            && self.primary_color == other.primary_color
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.alignment == other.alignment
+    }
+}
+
+impl Eq for AssStyle {}
+
 impl AssStyle {
     /// Converts this named style into [`AssStyleDefaults`] for inline dialogue parsing.
     pub fn to_defaults(&self) -> AssStyleDefaults {
@@ -59,6 +125,7 @@ impl AssStyle {
             underline: self.underline,
             primary_color: self.primary_color,
             alignment: self.alignment,
+            font_size: self.font_size,
         }
     }
 }
@@ -299,6 +366,7 @@ fn split_n_commas(s: &str, n: usize) -> Vec<&str> {
 #[derive(Debug, Clone, Copy)]
 struct StyleFormatCols {
     name: usize,
+    font_size: Option<usize>,
     primary_colour: Option<usize>,
     bold: Option<usize>,
     italic: Option<usize>,
@@ -311,6 +379,7 @@ impl StyleFormatCols {
     fn default_v4_plus() -> Self {
         Self {
             name: 0,
+            font_size: Some(2),
             primary_colour: Some(3),
             bold: Some(7),
             italic: Some(8),
@@ -322,6 +391,7 @@ impl StyleFormatCols {
     fn from_format_line(format_str: &str) -> Self {
         let mut cols = Self {
             name: 0,
+            font_size: None,
             primary_colour: None,
             bold: None,
             italic: None,
@@ -332,6 +402,8 @@ impl StyleFormatCols {
             let col = raw_col.trim();
             if col.eq_ignore_ascii_case("Name") {
                 cols.name = idx;
+            } else if col.eq_ignore_ascii_case("Fontsize") {
+                cols.font_size = Some(idx);
             } else if col.eq_ignore_ascii_case("PrimaryColour")
                 || col.eq_ignore_ascii_case("PrimaryColor")
             {
@@ -364,6 +436,11 @@ fn parse_ass_style_line(line: &str, cols: StyleFormatCols, is_v4_plus: bool) -> 
         return None;
     }
 
+    let font_size = cols
+        .font_size
+        .and_then(|i| fields.get(i))
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
     let primary_color = cols
         .primary_colour
         .and_then(|i| fields.get(i))
@@ -395,6 +472,7 @@ fn parse_ass_style_line(line: &str, cols: StyleFormatCols, is_v4_plus: bool) -> 
 
     Some(AssStyle {
         name: name.to_string(),
+        font_size,
         primary_color,
         bold,
         italic,
@@ -403,7 +481,9 @@ fn parse_ass_style_line(line: &str, cols: StyleFormatCols, is_v4_plus: bool) -> 
     })
 }
 
-/// Parses a `Dialogue:` line applying matching `[V4+ Styles]` defaults when `style_col` is present.
+/// Parses a `Dialogue:` line applying matching `[V4+ Styles]` defaults and `[Script Info]`
+/// PlayRes normalization when `style_col` is present.
+#[allow(clippy::too_many_arguments)]
 fn parse_ass_dialogue_line_with_styles(
     line: &str,
     start_col: usize,
@@ -412,6 +492,7 @@ fn parse_ass_dialogue_line_with_styles(
     text_col: usize,
     num_cols: usize,
     styles: &HashMap<String, AssStyle>,
+    script_info: AssScriptInfo,
 ) -> Option<SubtitleCue> {
     let trimmed = line.trim();
     let stripped = trimmed.strip_prefix("Dialogue:")?;
@@ -447,7 +528,8 @@ fn parse_ass_dialogue_line_with_styles(
         .unwrap_or_default();
 
     let styled = parse_ass_styled_text_with_defaults(fields[text_col], defaults);
-    styled.into_cue(start, end)
+    let (rx, ry) = script_info.effective_play_res();
+    styled.into_cue_with_play_res(start, end, rx, ry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,7 +633,14 @@ pub fn parse_ass_document(content: &str) -> Result<AssDocument, SubtitleParseErr
 
                 if line.starts_with("Dialogue:") {
                     if let Some(cue) = parse_ass_dialogue_line_with_styles(
-                        line, start_col, end_col, style_col, text_col, num_cols, &styles,
+                        line,
+                        start_col,
+                        end_col,
+                        style_col,
+                        text_col,
+                        num_cols,
+                        &styles,
+                        script_info,
                     ) {
                         cues.push(cue);
                     }

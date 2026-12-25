@@ -1,8 +1,29 @@
 //! Inline subtitle style-span and alignment parser for ASS/SSA, SRT, and WebVTT cues.
 //!
-//! Extracts structured inline formatting (`bold`, `italic`, `underline`, RGBA foreground color)
-//! and ASS numpad alignment (`\an1`..`\an9`) without modifying existing plain-text subtitle
+//! Extracts structured inline formatting (`bold`, `italic`, `underline`, RGBA foreground color,
+//! relative font size scaling, per-span alpha transparency, karaoke syllable sweeps), screen
+//! alignment (`\an1`..`\an9`), positioning (`\pos`), motion (`\move`), rectangular clipping
+//! (`\clip`), and fade timings (`\fad`) without modifying existing plain-text subtitle
 //! parsing APIs.
+
+pub use syncverse_common::subtitles::{SubtitleMove, SubtitleStyleSpan};
+use syncverse_common::subtitles::{MAX_FONT_SIZE_SCALE, MIN_FONT_SIZE_SCALE};
+
+/// Fallback ASS base font size used to compute relative `\fs` scaling when no `[V4+ Styles]`
+/// `Fontsize` header is available.
+pub const DEFAULT_ASS_BASE_FONT_SIZE: f32 = 20.0;
+
+/// Canonical bit representation for `f32` comparison in `Eq` / span coalescing.
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
 
 /// Screen alignment position following the ASS numpad layout (`\an1`..`\an9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -77,23 +98,8 @@ impl SubtitleAlignment {
     }
 }
 
-/// A contiguous run of subtitle text sharing uniform inline formatting attributes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SubtitleStyleSpan {
-    /// Display text payload for this styled run.
-    pub text: String,
-    /// Whether bold emphasis is active (`{\b1}` or `<b>`).
-    pub bold: bool,
-    /// Whether italic emphasis is active (`{\i1}` or `<i>`).
-    pub italic: bool,
-    /// Whether underline decoration is active (`{\u1}` or `<u>`).
-    pub underline: bool,
-    /// Optional foreground RGBA color (`[r, g, b, a]`), where `a = 255` is fully opaque.
-    pub color_rgba: Option<[u8; 4]>,
-}
-
 /// Base style attributes inherited from an ASS `[V4+ Styles]` definition before inline overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct AssStyleDefaults {
     /// Default bold state from the style definition.
     pub bold: bool,
@@ -105,9 +111,25 @@ pub struct AssStyleDefaults {
     pub primary_color: Option<[u8; 4]>,
     /// Default screen alignment from the style definition.
     pub alignment: SubtitleAlignment,
+    /// Default base font size from the `[V4+ Styles]` `Fontsize` column, if positive and finite.
+    pub font_size: Option<f32>,
 }
 
-/// Parsed subtitle text with screen alignment, ordered inline style spans, and optional ASS positioning/fade.
+impl PartialEq for AssStyleDefaults {
+    fn eq(&self, other: &Self) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.primary_color == other.primary_color
+            && self.alignment == other.alignment
+            && self.font_size.map(canonical_f32_bits) == other.font_size.map(canonical_f32_bits)
+    }
+}
+
+impl Eq for AssStyleDefaults {}
+
+/// Parsed subtitle text with screen alignment, ordered inline style spans, and optional ASS
+/// positioning, motion animation, rectangular clipping, and fade timings.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StyledSubtitleText {
     /// Resolved subtitle alignment (defaults to [`SubtitleAlignment::BottomCenter`]).
@@ -118,6 +140,23 @@ pub struct StyledSubtitleText {
     pub position: Option<(f32, f32)>,
     /// Explicit `\fad(fade_in_ms, fade_out_ms)` fade timings in milliseconds, if present.
     pub fade_ms: Option<(u32, u32)>,
+    /// Explicit `\move(x1, y1, x2, y2[, t1, t2])` motion animation in ASS script resolution space.
+    pub move_anim: Option<SubtitleMove>,
+    /// Explicit rectangular `\clip(x1, y1, x2, y2)` region in ASS script resolution space.
+    pub clip_rect: Option<[f32; 4]>,
+}
+
+/// Normalizes an `(x, y)` coordinate pair against positive `(play_res_x, play_res_y)` into
+/// `[0.0, 1.0]` viewport coordinates.
+#[inline]
+fn normalize_xy(x: f32, y: f32, play_res_x: u32, play_res_y: u32) -> Option<(f32, f32)> {
+    if play_res_x == 0 || play_res_y == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    Some((
+        (x / play_res_x as f32).clamp(0.0, 1.0),
+        (y / play_res_y as f32).clamp(0.0, 1.0),
+    ))
 }
 
 impl StyledSubtitleText {
@@ -158,11 +197,14 @@ impl StyledSubtitleText {
     }
 
     /// Converts this parsed styled subtitle into a [`syncverse_common::subtitles::SubtitleCue`]
-    /// with populated `style_spans` and `alignment`, returning `None` if no visible text remains.
-    pub fn into_cue(
+    /// normalizing script-space `\pos`, `\move`, and `\clip` coordinates against
+    /// `(play_res_x, play_res_y)`, returning `None` if no visible text remains.
+    pub fn into_cue_with_play_res(
         self,
         start: syncverse_common::time::MediaTime,
         end: syncverse_common::time::MediaTime,
+        play_res_x: u32,
+        play_res_y: u32,
     ) -> Option<syncverse_common::subtitles::SubtitleCue> {
         let text = self.plain_text();
         if text.is_empty() {
@@ -171,32 +213,72 @@ impl StyledSubtitleText {
         let alignment = Some(self.alignment.to_ass_an());
         let style_spans: Vec<syncverse_common::subtitles::SubtitleTextSpan> = self
             .spans
-            .into_iter()
-            .map(|s| syncverse_common::subtitles::SubtitleTextSpan {
-                text: s.text,
-                bold: s.bold,
-                italic: s.italic,
-                underline: s.underline,
-                color_rgba: s.color_rgba,
-            })
+            .iter()
+            .map(SubtitleStyleSpan::to_text_span)
             .collect();
-        Some(syncverse_common::subtitles::SubtitleCue::new_styled(
-            start,
-            end,
-            text,
-            style_spans,
-            alignment,
-        ))
+
+        let position = self
+            .position
+            .and_then(|(x, y)| normalize_xy(x, y, play_res_x, play_res_y));
+
+        let move_anim = self.move_anim.and_then(|mv| {
+            let (x1, y1) = normalize_xy(mv.x1, mv.y1, play_res_x, play_res_y)?;
+            let (x2, y2) = normalize_xy(mv.x2, mv.y2, play_res_x, play_res_y)?;
+            Some(SubtitleMove {
+                x1,
+                y1,
+                x2,
+                y2,
+                t1_ms: mv.t1_ms,
+                t2_ms: mv.t2_ms,
+            })
+        });
+
+        let clip_rect = self.clip_rect.and_then(|[x1, y1, x2, y2]| {
+            let (nx1, ny1) = normalize_xy(x1, y1, play_res_x, play_res_y)?;
+            let (nx2, ny2) = normalize_xy(x2, y2, play_res_x, play_res_y)?;
+            Some([nx1.min(nx2), ny1.min(ny2), nx1.max(nx2), ny1.max(ny2)])
+        });
+
+        Some(
+            syncverse_common::subtitles::SubtitleCue::new_styled(
+                start,
+                end,
+                text,
+                style_spans,
+                alignment,
+            )
+            .with_position(position)
+            .with_move_anim(move_anim)
+            .with_clip_rect(clip_rect)
+            .with_rich_spans(self.spans),
+        )
+    }
+
+    /// Converts this parsed styled subtitle into a [`syncverse_common::subtitles::SubtitleCue`]
+    /// with populated `style_spans`, `rich_spans`, `alignment`, and SSA-default (`384×288`)
+    /// normalized positioning/motion/clipping, returning `None` if no visible text remains.
+    pub fn into_cue(
+        self,
+        start: syncverse_common::time::MediaTime,
+        end: syncverse_common::time::MediaTime,
+    ) -> Option<syncverse_common::subtitles::SubtitleCue> {
+        self.into_cue_with_play_res(start, end, 384, 288)
     }
 }
 
 /// Internal active inline style state tracked while scanning subtitle tags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct ActiveStyle {
     bold: bool,
     italic: bool,
     underline: bool,
     color_rgba: Option<[u8; 4]>,
+    font_size_scale: Option<f32>,
+    alpha: Option<u8>,
+    karaoke_start_ms: Option<u32>,
+    karaoke_duration_ms: Option<u32>,
+    karaoke_fill: bool,
 }
 
 /// Appends text to `spans`, coalescing consecutive runs that share identical style attributes.
@@ -209,6 +291,12 @@ fn push_span_text(spans: &mut Vec<SubtitleStyleSpan>, style: ActiveStyle, text: 
             && last.italic == style.italic
             && last.underline == style.underline
             && last.color_rgba == style.color_rgba
+            && last.font_size_scale.map(canonical_f32_bits)
+                == style.font_size_scale.map(canonical_f32_bits)
+            && last.alpha == style.alpha
+            && last.karaoke_start_ms == style.karaoke_start_ms
+            && last.karaoke_duration_ms == style.karaoke_duration_ms
+            && last.karaoke_fill == style.karaoke_fill
         {
             last.text.push_str(text);
             return;
@@ -220,6 +308,11 @@ fn push_span_text(spans: &mut Vec<SubtitleStyleSpan>, style: ActiveStyle, text: 
         italic: style.italic,
         underline: style.underline,
         color_rgba: style.color_rgba,
+        font_size_scale: style.font_size_scale,
+        alpha: style.alpha,
+        karaoke_start_ms: style.karaoke_start_ms,
+        karaoke_duration_ms: style.karaoke_duration_ms,
+        karaoke_fill: style.karaoke_fill,
     });
 }
 
@@ -350,6 +443,41 @@ pub fn parse_html_color(raw: &str) -> Option<[u8; 4]> {
     }
 }
 
+/// Parses an ASS inverted hexadecimal alpha literal such as `&HAA&`, `&HAA`, or `AA`.
+///
+/// ASS alpha is inverted relative to RGBA opacity:
+/// - `&H00&` -> `255` (fully opaque)
+/// - `&HFF&` -> `0` (fully transparent)
+pub fn parse_ass_alpha(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))
+        .or_else(|| trimmed.strip_prefix('H'))
+        .or_else(|| trimmed.strip_prefix('h'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('&')
+        .trim();
+
+    if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let ass_alpha = u8::from_str_radix(hex, 16).ok()?;
+    Some(255u8.saturating_sub(ass_alpha))
+}
+
+/// Parses a non-negative millisecond argument (integer or rounded float) into `u32`.
+fn parse_ms_arg(s: &str) -> Option<u32> {
+    let t = s.trim();
+    t.parse::<u32>().ok().or_else(|| {
+        t.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f32)
+            .map(|v| v.round() as u32)
+    })
+}
+
 /// Parses a two-argument parenthesized tag body like `(192.5, 200)` into `(f32, f32)`.
 fn parse_paren_f32_pair(rest: &str) -> Option<(f32, f32)> {
     let args = rest.trim_start().strip_prefix('(')?;
@@ -357,6 +485,9 @@ fn parse_paren_f32_pair(rest: &str) -> Option<(f32, f32)> {
     let mut parts = inner.split(',');
     let x = parts.next()?.trim().parse::<f32>().ok()?;
     let y = parts.next()?.trim().parse::<f32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     if x.is_finite() && y.is_finite() {
         Some((x, y))
     } else {
@@ -369,31 +500,118 @@ fn parse_paren_u32_pair(rest: &str) -> Option<(u32, u32)> {
     let args = rest.trim_start().strip_prefix('(')?;
     let inner = args.split(')').next()?;
     let mut parts = inner.split(',');
-    let parse_ms = |s: &str| -> Option<u32> {
-        let t = s.trim();
-        t.parse::<u32>().ok().or_else(|| {
-            t.parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u32::MAX as f32)
-                .map(|v| v.round() as u32)
-        })
-    };
-    let a = parse_ms(parts.next()?)?;
-    let b = parse_ms(parts.next()?)?;
+    let a = parse_ms_arg(parts.next()?)?;
+    let b = parse_ms_arg(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
     Some((a, b))
 }
 
-/// Applies all ASS override tags within a `{...}` block to `style`, `alignment`, `position`,
-/// `fade_ms`, and `in_drawing_mode`.
-fn apply_ass_override_block(
-    block: &str,
+/// Parses `\move(x1,y1,x2,y2)` or `\move(x1,y1,x2,y2,t1,t2)` in raw script resolution space.
+fn parse_ass_move(rest: &str) -> Option<SubtitleMove> {
+    let args = rest.trim_start().strip_prefix('(')?;
+    let inner = args.split(')').next()?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 4 && parts.len() != 6 {
+        return None;
+    }
+    let x1 = parts[0].parse::<f32>().ok()?;
+    let y1 = parts[1].parse::<f32>().ok()?;
+    let x2 = parts[2].parse::<f32>().ok()?;
+    let y2 = parts[3].parse::<f32>().ok()?;
+    if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return None;
+    }
+    let (t1_ms, t2_ms) = if parts.len() == 6 {
+        (Some(parse_ms_arg(parts[4])?), Some(parse_ms_arg(parts[5])?))
+    } else {
+        (None, None)
+    };
+    Some(SubtitleMove {
+        x1,
+        y1,
+        x2,
+        y2,
+        t1_ms,
+        t2_ms,
+    })
+}
+
+/// Parses a rectangular `\clip(x1,y1,x2,y2)` box in raw script resolution space.
+///
+/// Vector drawings such as `\clip(m 0 0 l 100 0 100 100)` or `\clip(2, m ...)` return `None`
+/// and are silently skipped without emitting raw tag text.
+fn parse_ass_clip_rect(rest: &str) -> Option<[f32; 4]> {
+    let args = rest.trim_start().strip_prefix('(')?;
+    let inner = args.split(')').next()?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let x1 = parts[0].parse::<f32>().ok()?;
+    let y1 = parts[1].parse::<f32>().ok()?;
+    let x2 = parts[2].parse::<f32>().ok()?;
+    let y2 = parts[3].parse::<f32>().ok()?;
+    if x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() {
+        Some([x1, y1, x2, y2])
+    } else {
+        None
+    }
+}
+
+/// Parses a leading non-negative ASCII floating-point number (used for `\fs<num>`).
+fn parse_leading_positive_f32(s: &str) -> Option<f32> {
+    let s = s.trim_start();
+    let s = s.strip_prefix('+').unwrap_or(s);
+    let mut seen_dot = false;
+    let mut end = 0;
+    for (idx, b) in s.bytes().enumerate() {
+        if b.is_ascii_digit() {
+            end = idx + 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            end = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let val = s[..end].parse::<f32>().ok()?;
+    if val.is_finite() && val > 0.0 {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Parses a leading unsigned ASCII integer (used for karaoke centisecond tags).
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    s[..end].parse::<u32>().ok()
+}
+
+/// Mutable parser state updated while processing an ASS `{...}` override block.
+struct AssOverrideState<'a> {
     base_style: ActiveStyle,
-    style: &mut ActiveStyle,
-    alignment: &mut SubtitleAlignment,
-    position: &mut Option<(f32, f32)>,
-    fade_ms: &mut Option<(u32, u32)>,
-    in_drawing_mode: &mut bool,
-) {
+    base_font_size: f32,
+    style: &'a mut ActiveStyle,
+    alignment: &'a mut SubtitleAlignment,
+    position: &'a mut Option<(f32, f32)>,
+    move_anim: &'a mut Option<SubtitleMove>,
+    clip_rect: &'a mut Option<[f32; 4]>,
+    fade_ms: &'a mut Option<(u32, u32)>,
+    karaoke_cursor_ms: &'a mut u32,
+    in_drawing_mode: &'a mut bool,
+}
+
+/// Applies all ASS override tags within a `{...}` block to `state`.
+fn apply_ass_override_block(block: &str, state: &mut AssOverrideState<'_>) {
     for raw_tag in block.split('\\').skip(1) {
         let tag = raw_tag.trim();
         if tag.is_empty() {
@@ -401,21 +619,74 @@ fn apply_ass_override_block(
         }
 
         // Explicit screen position: \pos(x,y)
+        // ASS semantics: \pos and \move are mutually exclusive; the first one in the line wins.
         if let Some(rest) = tag.strip_prefix("pos") {
-            if let Some(pos) = parse_paren_f32_pair(rest) {
-                *position = Some(pos);
+            if state.position.is_none() && state.move_anim.is_none() {
+                if let Some(pos) = parse_paren_f32_pair(rest) {
+                    *state.position = Some(pos);
+                }
             }
             continue;
+        }
+
+        // Motion animation: \move(x1,y1,x2,y2[,t1,t2])
+        // ASS semantics: \pos and \move are mutually exclusive; the first one in the line wins.
+        if let Some(rest) = tag.strip_prefix("move") {
+            if state.position.is_none() && state.move_anim.is_none() {
+                if let Some(mv) = parse_ass_move(rest) {
+                    *state.move_anim = Some(mv);
+                }
+            }
+            continue;
+        }
+
+        // Rectangular clip region: \clip(x1,y1,x2,y2) (vector \clip(m ...) ignored gracefully)
+        if let Some(rest) = tag.strip_prefix("clip") {
+            if rest.trim_start().starts_with('(') {
+                if let Some(rect) = parse_ass_clip_rect(rest) {
+                    *state.clip_rect = Some(rect);
+                }
+                continue;
+            }
+        }
+
+        // Inverted clip: \iclip(...) — ignore gracefully without triggering \i
+        if let Some(rest) = tag.strip_prefix("iclip") {
+            if rest.trim_start().starts_with('(') {
+                continue;
+            }
         }
 
         // Fade timings: \fad(in_ms,out_ms) (must not match \fade(...))
         if let Some(rest) = tag.strip_prefix("fad") {
             if rest.trim_start().starts_with('(') {
                 if let Some(fad) = parse_paren_u32_pair(rest) {
-                    *fade_ms = Some(fad);
+                    *state.fade_ms = Some(fad);
                 }
                 continue;
             }
+        }
+
+        // Global alpha override: \alpha&HAA& (inverted ASS alpha; check before \a)
+        if let Some(rest) = tag.strip_prefix("alpha") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                state.style.alpha = state.base_style.alpha;
+            } else if let Some(a) = parse_ass_alpha(trimmed) {
+                state.style.alpha = Some(a);
+            }
+            continue;
+        }
+
+        // Primary alpha override: \1a&HAA& (inverted ASS alpha)
+        if let Some(rest) = tag.strip_prefix("1a") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                state.style.alpha = state.base_style.alpha;
+            } else if let Some(a) = parse_ass_alpha(trimmed) {
+                state.style.alpha = Some(a);
+            }
+            continue;
         }
 
         // Alignment: \an1..\an9 (check before \a)
@@ -423,7 +694,7 @@ fn apply_ass_override_block(
             let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(num) = digits.parse::<u8>() {
                 if let Some(a) = SubtitleAlignment::from_ass_an(num) {
-                    *alignment = a;
+                    *state.alignment = a;
                 }
             }
             continue;
@@ -435,9 +706,77 @@ fn apply_ass_override_block(
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(num) = digits.parse::<u8>() {
                     if let Some(a) = SubtitleAlignment::from_ssa_a(num) {
-                        *alignment = a;
+                        *state.alignment = a;
                     }
                 }
+                continue;
+            }
+        }
+
+        // Font size override: \fs<num> (must not match \fsp, \fscx, \fscy)
+        if let Some(rest) = tag.strip_prefix("fs") {
+            if rest.is_empty() {
+                state.style.font_size_scale = state.base_style.font_size_scale;
+                continue;
+            }
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'.' || *b == b'+')
+            {
+                if let Some(fs) = parse_leading_positive_f32(rest) {
+                    let scale = (fs / state.base_font_size)
+                        .clamp(MIN_FONT_SIZE_SCALE, MAX_FONT_SIZE_SCALE);
+                    state.style.font_size_scale = Some(scale);
+                }
+                continue;
+            }
+        }
+
+        // Karaoke smooth fill: \kf<cs> (check before \k)
+        if let Some(rest) = tag.strip_prefix("kf") {
+            if let Some(cs) = parse_leading_u32(rest) {
+                let dur_ms = cs.saturating_mul(10);
+                state.style.karaoke_start_ms = Some(*state.karaoke_cursor_ms);
+                state.style.karaoke_duration_ms = Some(dur_ms);
+                state.style.karaoke_fill = true;
+                *state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
+                continue;
+            }
+        }
+
+        // Karaoke outline step highlight: \ko<cs> (check before \k)
+        if let Some(rest) = tag.strip_prefix("ko") {
+            if let Some(cs) = parse_leading_u32(rest) {
+                let dur_ms = cs.saturating_mul(10);
+                state.style.karaoke_start_ms = Some(*state.karaoke_cursor_ms);
+                state.style.karaoke_duration_ms = Some(dur_ms);
+                state.style.karaoke_fill = false;
+                *state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
+                continue;
+            }
+        }
+
+        // Karaoke smooth fill alias: \K<cs>
+        if let Some(rest) = tag.strip_prefix('K') {
+            if let Some(cs) = parse_leading_u32(rest) {
+                let dur_ms = cs.saturating_mul(10);
+                state.style.karaoke_start_ms = Some(*state.karaoke_cursor_ms);
+                state.style.karaoke_duration_ms = Some(dur_ms);
+                state.style.karaoke_fill = true;
+                *state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
+                continue;
+            }
+        }
+
+        // Karaoke step highlight: \k<cs> (must start with digit, not \kt)
+        if let Some(rest) = tag.strip_prefix('k') {
+            if let Some(cs) = parse_leading_u32(rest) {
+                let dur_ms = cs.saturating_mul(10);
+                state.style.karaoke_start_ms = Some(*state.karaoke_cursor_ms);
+                state.style.karaoke_duration_ms = Some(dur_ms);
+                state.style.karaoke_fill = false;
+                *state.karaoke_cursor_ms = state.karaoke_cursor_ms.saturating_add(dur_ms);
                 continue;
             }
         }
@@ -446,9 +785,9 @@ fn apply_ass_override_block(
         if let Some(rest) = tag.strip_prefix("1c") {
             let trimmed = rest.trim();
             if trimmed.is_empty() {
-                style.color_rgba = base_style.color_rgba;
+                state.style.color_rgba = state.base_style.color_rgba;
             } else if let Some(rgba) = parse_ass_color(trimmed) {
-                style.color_rgba = Some(rgba);
+                state.style.color_rgba = Some(rgba);
             }
             continue;
         }
@@ -460,9 +799,9 @@ fn apply_ass_override_block(
             {
                 let trimmed = rest.trim();
                 if trimmed.is_empty() {
-                    style.color_rgba = base_style.color_rgba;
+                    state.style.color_rgba = state.base_style.color_rgba;
                 } else if let Some(rgba) = parse_ass_color(trimmed) {
-                    style.color_rgba = Some(rgba);
+                    state.style.color_rgba = Some(rgba);
                 }
                 continue;
             }
@@ -471,13 +810,13 @@ fn apply_ass_override_block(
         // Bold: \b0, \b1, \b700 (must not match \bord, \blur, \be)
         if let Some(rest) = tag.strip_prefix('b') {
             if rest.is_empty() {
-                style.bold = base_style.bold;
+                state.style.bold = state.base_style.bold;
                 continue;
             }
             if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(val) = digits.parse::<u32>() {
-                    style.bold = val == 1 || val >= 600;
+                    state.style.bold = val == 1 || val >= 600;
                 }
                 continue;
             }
@@ -486,13 +825,13 @@ fn apply_ass_override_block(
         // Italic: \i0, \i1 (must not match \iclip)
         if let Some(rest) = tag.strip_prefix('i') {
             if rest.is_empty() {
-                style.italic = base_style.italic;
+                state.style.italic = state.base_style.italic;
                 continue;
             }
             if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(val) = digits.parse::<u32>() {
-                    style.italic = val != 0;
+                    state.style.italic = val != 0;
                 }
                 continue;
             }
@@ -501,13 +840,13 @@ fn apply_ass_override_block(
         // Underline: \u0, \u1
         if let Some(rest) = tag.strip_prefix('u') {
             if rest.is_empty() {
-                style.underline = base_style.underline;
+                state.style.underline = state.base_style.underline;
                 continue;
             }
             if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(val) = digits.parse::<u32>() {
-                    style.underline = val != 0;
+                    state.style.underline = val != 0;
                 }
                 continue;
             }
@@ -518,7 +857,7 @@ fn apply_ass_override_block(
             if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                 let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                 if let Ok(scale) = digits.parse::<u32>() {
-                    *in_drawing_mode = scale > 0;
+                    *state.in_drawing_mode = scale > 0;
                 }
                 continue;
             }
@@ -526,31 +865,45 @@ fn apply_ass_override_block(
 
         // Reset style: \r or \r<StyleName>
         if tag == "r" || tag.starts_with('r') {
-            *style = base_style;
-            *in_drawing_mode = false;
+            *state.style = state.base_style;
+            *state.in_drawing_mode = false;
         }
     }
 }
 
 /// Parses ASS/SSA dialogue text with inline override tags (`{\b1}`, `{\i1}`, `{\u1}`,
-/// `{\c&HBBGGRR&}`, `{\1c&HBBGGRR&}`, `{\an8}`, `{\pos(x,y)}`, `{\fad(in,out)}`, `{\r}`)
-/// into styled spans, alignment, position, and fade timings, starting from `defaults`.
+/// `{\c&HBBGGRR&}`, `{\1c&HBBGGRR&}`, `{\fs<num>}`, `{\alpha&HAA&}`, `{\1a&HAA&}`,
+/// `{\k<cs>}`, `{\kf<cs>}`, `{\K<cs>}`, `{\ko<cs>}`, `{\an8}`, `{\pos(x,y)}`,
+/// `{\move(x1,y1,x2,y2[,t1,t2])}`, `{\clip(x1,y1,x2,y2)}`, `{\fad(in,out)}`, `{\r}`)
+/// into styled spans, alignment, position, motion, clipping, and fade timings, starting from `defaults`.
 pub fn parse_ass_styled_text_with_defaults(
     raw: &str,
     defaults: AssStyleDefaults,
 ) -> StyledSubtitleText {
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
+    let base_font_size = defaults
+        .font_size
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .unwrap_or(DEFAULT_ASS_BASE_FONT_SIZE);
     let base_style = ActiveStyle {
         bold: defaults.bold,
         italic: defaults.italic,
         underline: defaults.underline,
         color_rgba: defaults.primary_color,
+        font_size_scale: None,
+        alpha: None,
+        karaoke_start_ms: None,
+        karaoke_duration_ms: None,
+        karaoke_fill: false,
     };
     let mut style = base_style;
     let mut alignment = defaults.alignment;
     let mut position: Option<(f32, f32)> = None;
+    let mut move_anim: Option<SubtitleMove> = None;
+    let mut clip_rect: Option<[f32; 4]> = None;
     let mut fade_ms: Option<(u32, u32)> = None;
+    let mut karaoke_cursor_ms: u32 = 0;
     let mut in_drawing_mode = false;
     let mut spans: Vec<SubtitleStyleSpan> = Vec::new();
     let mut current_run = String::new();
@@ -568,15 +921,19 @@ pub fn parse_ass_styled_text_with_defaults(
                 block_end += 1;
             }
             let block: String = chars[block_start..block_end].iter().collect();
-            apply_ass_override_block(
-                &block,
+            let mut state = AssOverrideState {
                 base_style,
-                &mut style,
-                &mut alignment,
-                &mut position,
-                &mut fade_ms,
-                &mut in_drawing_mode,
-            );
+                base_font_size,
+                style: &mut style,
+                alignment: &mut alignment,
+                position: &mut position,
+                move_anim: &mut move_anim,
+                clip_rect: &mut clip_rect,
+                fade_ms: &mut fade_ms,
+                karaoke_cursor_ms: &mut karaoke_cursor_ms,
+                in_drawing_mode: &mut in_drawing_mode,
+            };
+            apply_ass_override_block(&block, &mut state);
             i = if block_end < chars.len() {
                 block_end + 1
             } else {
@@ -620,6 +977,8 @@ pub fn parse_ass_styled_text_with_defaults(
         spans,
         position,
         fade_ms,
+        move_anim,
+        clip_rect,
     }
 }
 
@@ -680,7 +1039,10 @@ pub fn parse_markup_styled_text(raw: &str) -> StyledSubtitleText {
     let mut color_stack: Vec<Option<[u8; 4]>> = Vec::new();
     let mut alignment = SubtitleAlignment::BottomCenter;
     let mut position: Option<(f32, f32)> = None;
+    let mut move_anim: Option<SubtitleMove> = None;
+    let mut clip_rect: Option<[f32; 4]> = None;
     let mut fade_ms: Option<(u32, u32)> = None;
+    let mut karaoke_cursor_ms: u32 = 0;
 
     let mut spans: Vec<SubtitleStyleSpan> = Vec::new();
     let mut current_run = String::new();
@@ -690,6 +1052,11 @@ pub fn parse_markup_styled_text(raw: &str) -> StyledSubtitleText {
         italic: it > 0,
         underline: u > 0,
         color_rgba: cs.iter().rev().copied().flatten().next(),
+        font_size_scale: None,
+        alpha: None,
+        karaoke_start_ms: None,
+        karaoke_duration_ms: None,
+        karaoke_fill: false,
     };
 
     while i < chars.len() {
@@ -784,15 +1151,19 @@ pub fn parse_markup_styled_text(raw: &str) -> StyledSubtitleText {
                             );
                             let mut drawing = false;
                             let prev_color = style.color_rgba;
-                            apply_ass_override_block(
-                                trimmed,
-                                ActiveStyle::default(),
-                                &mut style,
-                                &mut alignment,
-                                &mut position,
-                                &mut fade_ms,
-                                &mut drawing,
-                            );
+                            let mut state = AssOverrideState {
+                                base_style: ActiveStyle::default(),
+                                base_font_size: DEFAULT_ASS_BASE_FONT_SIZE,
+                                style: &mut style,
+                                alignment: &mut alignment,
+                                position: &mut position,
+                                move_anim: &mut move_anim,
+                                clip_rect: &mut clip_rect,
+                                fade_ms: &mut fade_ms,
+                                karaoke_cursor_ms: &mut karaoke_cursor_ms,
+                                in_drawing_mode: &mut drawing,
+                            };
+                            apply_ass_override_block(trimmed, &mut state);
                             bold_depth = usize::from(style.bold);
                             italic_depth = usize::from(style.italic);
                             underline_depth = usize::from(style.underline);
@@ -834,6 +1205,8 @@ pub fn parse_markup_styled_text(raw: &str) -> StyledSubtitleText {
         spans,
         position,
         fade_ms,
+        move_anim,
+        clip_rect,
     }
 }
 
