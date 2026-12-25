@@ -13,7 +13,9 @@ pub mod wsola;
 pub use decoder::{AudioCodec, AudioDecoder};
 pub use dsp::{
     apply_gain, calculate_peak, calculate_rms, db_to_linear, linear_to_db, AudioDynamicsCompressor,
-    AudioStereoPan, DB_FLOOR, LINEAR_FLOOR,
+    AudioStereoPan, MomentaryLoudnessMeter, StereoSpatializer, DB_FLOOR, LINEAR_FLOOR,
+    LOUDNESS_MAX_SAMPLE_RATE, LOUDNESS_MIN_SAMPLE_RATE, LUFS_CEILING, LUFS_FLOOR,
+    SPATIALIZER_DEFAULT_WIDTH, SPATIALIZER_MAX_WIDTH, SPATIALIZER_MIN_WIDTH,
 };
 pub use equalizer::{
     AudioEqualizer10Band, AudioEqualizerConfig, EqualizerPreset, BAND_FREQUENCIES,
@@ -21,7 +23,7 @@ pub use equalizer::{
 pub use opus::{unpack_opus_packet, OpusBandwidth, OpusMode, OpusToc};
 pub use pcm::{unpack_pcm, PcmFormat};
 pub use resampler::LinearResampler;
-pub use universal::{UniversalAudioDecoder, UniversalAudioError};
+pub use universal::{AudioOutputMode, UniversalAudioDecoder, UniversalAudioError};
 pub use vorbis::{unpack_vorbis_audio_packet, VorbisIdentificationHeader};
 pub use wsola::{
     apply_replay_gain, compute_replay_gain_linear, parse_r128_q78_gain_db, parse_replay_gain_db,

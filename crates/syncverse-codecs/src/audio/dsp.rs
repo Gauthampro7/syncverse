@@ -460,6 +460,386 @@ impl AudioStereoPan {
     }
 }
 
+/// Minimum stereo width multiplier for [`StereoSpatializer`] (pure mono collapse).
+pub const SPATIALIZER_MIN_WIDTH: f32 = 0.0;
+
+/// Default unity stereo width multiplier for [`StereoSpatializer`] (bit-exact bypass).
+pub const SPATIALIZER_DEFAULT_WIDTH: f32 = 1.0;
+
+/// Maximum stereo width multiplier for [`StereoSpatializer`] (expanded side energy).
+pub const SPATIALIZER_MAX_WIDTH: f32 = 2.0;
+
+/// Zero-allocation Mid/Side stereo width spatializer.
+///
+/// Decomposes interleaved stereo frames into Mid (`(L + R) * 0.5`) and Side (`(L - R) * 0.5`)
+/// components, scales Side energy by `width` in `[0.0, 2.0]`, and reconstructs `L' = M + S'`,
+/// `R' = M - S'`.
+///
+/// - `width == 0.0`: pure mono collapse (`(L + R) * 0.5` on both channels).
+/// - `width == 1.0`: fast bit-exact unity bypass (zero floating-point drift).
+/// - `width > 1.0`: expanded stereo image with smooth [`true_peak_limit_sample`] soft limiting
+///   so widened mixes never clip harshly.
+///
+/// Performs zero heap allocations on construction and processing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoSpatializer {
+    width: f32,
+}
+
+impl Default for StereoSpatializer {
+    fn default() -> Self {
+        Self {
+            width: SPATIALIZER_DEFAULT_WIDTH,
+        }
+    }
+}
+
+impl StereoSpatializer {
+    /// Constructs a new [`StereoSpatializer`] with `width` clamped to `[0.0, 2.0]`.
+    ///
+    /// Non-finite inputs (`NaN`, `+/-inf`) fall back to the unity bypass width (`1.0`).
+    pub fn new(width: f32) -> Self {
+        let mut s = Self::default();
+        s.set_width(width);
+        s
+    }
+
+    /// Returns the active stereo width multiplier in `[0.0, 2.0]`.
+    #[inline]
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Updates the stereo width multiplier (clamped to `[0.0, 2.0]`).
+    ///
+    /// Non-finite inputs (`NaN`, `+/-inf`) fall back to unity bypass (`1.0`).
+    #[inline]
+    pub fn set_width(&mut self, width: f32) {
+        self.width = if width.is_finite() {
+            width.clamp(SPATIALIZER_MIN_WIDTH, SPATIALIZER_MAX_WIDTH)
+        } else {
+            SPATIALIZER_DEFAULT_WIDTH
+        };
+    }
+
+    /// Processes an in-place interleaved stereo buffer (`[L, R, L, R, ...]`) with zero heap
+    /// allocations.
+    ///
+    /// Non-finite samples (`NaN`, `+/-inf`) are safely silenced to `0.0`. Any trailing odd sample
+    /// is sanitized without panicking.
+    pub fn process(&mut self, samples: &mut [f32]) {
+        if self.width == SPATIALIZER_DEFAULT_WIDTH {
+            // Fast bit-exact unity bypass for all finite samples; sanitize non-finite values.
+            for s in samples.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+            return;
+        }
+
+        let width = self.width;
+        let (chunks, remainder) = samples.as_chunks_mut::<2>();
+
+        if width == SPATIALIZER_MIN_WIDTH {
+            for [left, right] in chunks {
+                let l = if left.is_finite() { *left } else { 0.0 };
+                let r = if right.is_finite() { *right } else { 0.0 };
+                let mono = (l + r) * 0.5;
+                *left = mono;
+                *right = mono;
+            }
+        } else if width > SPATIALIZER_DEFAULT_WIDTH {
+            for [left, right] in chunks {
+                let l = if left.is_finite() { *left } else { 0.0 };
+                let r = if right.is_finite() { *right } else { 0.0 };
+                let mid = (l + r) * 0.5;
+                let side = (l - r) * 0.5 * width;
+                *left = true_peak_limit_sample(mid + side);
+                *right = true_peak_limit_sample(mid - side);
+            }
+        } else {
+            for [left, right] in chunks {
+                let l = if left.is_finite() { *left } else { 0.0 };
+                let r = if right.is_finite() { *right } else { 0.0 };
+                let mid = (l + r) * 0.5;
+                let side = (l - r) * 0.5 * width;
+                *left = mid + side;
+                *right = mid - side;
+            }
+        }
+
+        for rem in remainder {
+            if !rem.is_finite() {
+                *rem = 0.0;
+            }
+        }
+    }
+}
+
+/// Minimum supported sample rate for [`MomentaryLoudnessMeter`] (`8 kHz`).
+pub const LOUDNESS_MIN_SAMPLE_RATE: u32 = 8_000;
+
+/// Maximum supported sample rate for [`MomentaryLoudnessMeter`] (`384 kHz`).
+pub const LOUDNESS_MAX_SAMPLE_RATE: u32 = 384_000;
+
+/// Floor returned by [`MomentaryLoudnessMeter::momentary_lufs`] on silence (`-70.0 LUFS`).
+pub const LUFS_FLOOR: f32 = -70.0;
+
+/// Ceiling returned by [`MomentaryLoudnessMeter::momentary_lufs`] (`0.0 LUFS`).
+pub const LUFS_CEILING: f32 = 0.0;
+
+/// Number of 10 ms sub-blocks forming the 400 ms ITU-R BS.1770 momentary window.
+const MOMENTARY_BLOCK_COUNT: usize = 40;
+
+/// Maximum number of channels filtered inline by [`MomentaryLoudnessMeter`] (up to 7.1 surround).
+const MAX_LOUDNESS_CHANNELS: usize = 8;
+
+/// Normalized `f64` biquad coefficients (Direct Form II Transposed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BiquadCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BiquadCoeffs {
+    /// Computes ITU-R BS.1770-4 Stage 1 head-related high-shelf pre-filter coefficients
+    /// via bilinear transform in `f64` precision for any sample rate in `8_000..=384_000` Hz.
+    fn k_weighting_stage1_shelf(sample_rate: u32) -> Self {
+        const F0: f64 = 1_681.974_450_955_533;
+        const GAIN_DB: f64 = 3.999_843_853_973_347;
+        const Q: f64 = 0.707_175_236_955_419_6;
+
+        let sr = sample_rate.clamp(LOUDNESS_MIN_SAMPLE_RATE, LOUDNESS_MAX_SAMPLE_RATE) as f64;
+        let k = (std::f64::consts::PI * F0 / sr).tan();
+        let vh = 10.0_f64.powf(GAIN_DB / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let a0 = 1.0 + k / Q + k * k;
+
+        Self {
+            b0: (vh + vb * k / Q + k * k) / a0,
+            b1: 2.0 * (k * k - vh) / a0,
+            b2: (vh - vb * k / Q + k * k) / a0,
+            a1: 2.0 * (k * k - 1.0) / a0,
+            a2: (1.0 - k / Q + k * k) / a0,
+        }
+    }
+
+    /// Computes ITU-R BS.1770-4 Stage 2 RLB high-pass weighting filter coefficients
+    /// via bilinear transform in `f64` precision for any sample rate in `8_000..=384_000` Hz.
+    fn k_weighting_stage2_highpass(sample_rate: u32) -> Self {
+        const F0: f64 = 38.135_470_876_024_44;
+        const Q: f64 = 0.500_327_037_323_877_3;
+
+        let sr = sample_rate.clamp(LOUDNESS_MIN_SAMPLE_RATE, LOUDNESS_MAX_SAMPLE_RATE) as f64;
+        let k = (std::f64::consts::PI * F0 / sr).tan();
+        let a0 = 1.0 + k / Q + k * k;
+
+        Self {
+            b0: 1.0 / a0,
+            b1: -2.0 / a0,
+            b2: 1.0 / a0,
+            a1: 2.0 * (k * k - 1.0) / a0,
+            a2: (1.0 - k / Q + k * k) / a0,
+        }
+    }
+}
+
+/// Returns the ITU-R BS.1770-4 channel weighting factor $G_i$ for channel `idx` in a
+/// `channels`-channel interleaved layout (LFE excluded with weight `0.0`, surrounds at `1.41`).
+#[inline(always)]
+fn bs1770_channel_weight(channels: usize, idx: usize) -> f64 {
+    match channels {
+        1..=3 => 1.0,
+        4 | 5 => {
+            if idx < channels.saturating_sub(2) {
+                1.0
+            } else {
+                1.41
+            }
+        }
+        6..=8 => match idx {
+            0..=2 => 1.0, // FL, FR, FC
+            3 => 0.0,     // LFE (excluded per ITU-R BS.1770-4)
+            _ => 1.41,    // Surround / back channels
+        },
+        _ => 1.0,
+    }
+}
+
+/// Zero-allocation ITU-R BS.1770-4 momentary loudness meter (400 ms sliding window).
+///
+/// Implements the two-stage K-weighting pre-filter (head-related high-shelf + RLB high-pass)
+/// using inline `f64` bilinear-transform biquads supporting any sample rate in
+/// `8_000..=384_000` Hz, paired with a fixed-size inline ring buffer of `40 x 10 ms` block
+/// energies (`400 ms` momentary integration window).
+///
+/// All state is stack/inline-allocated: neither [`MomentaryLoudnessMeter::new`] nor
+/// [`MomentaryLoudnessMeter::process`] ever allocates on the heap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MomentaryLoudnessMeter {
+    sample_rate: u32,
+    block_samples: usize,
+    stage1: BiquadCoeffs,
+    stage2: BiquadCoeffs,
+    z1_s1: [f64; MAX_LOUDNESS_CHANNELS],
+    z2_s1: [f64; MAX_LOUDNESS_CHANNELS],
+    z1_s2: [f64; MAX_LOUDNESS_CHANNELS],
+    z2_s2: [f64; MAX_LOUDNESS_CHANNELS],
+    ring_weighted_energy: [f64; MOMENTARY_BLOCK_COUNT],
+    ring_index: usize,
+    blocks_filled: usize,
+    current_weighted_sum_sq: f64,
+    current_block_frames: usize,
+    sample_peak: f32,
+}
+
+impl MomentaryLoudnessMeter {
+    /// Constructs a new ITU-R BS.1770-4 [`MomentaryLoudnessMeter`] for `sample_rate` Hz
+    /// (clamped to `8_000..=384_000` Hz) with zero heap allocations.
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.clamp(LOUDNESS_MIN_SAMPLE_RATE, LOUDNESS_MAX_SAMPLE_RATE);
+        let block_samples = ((sr / 100) as usize).max(1);
+        Self {
+            sample_rate: sr,
+            block_samples,
+            stage1: BiquadCoeffs::k_weighting_stage1_shelf(sr),
+            stage2: BiquadCoeffs::k_weighting_stage2_highpass(sr),
+            z1_s1: [0.0; MAX_LOUDNESS_CHANNELS],
+            z2_s1: [0.0; MAX_LOUDNESS_CHANNELS],
+            z1_s2: [0.0; MAX_LOUDNESS_CHANNELS],
+            z2_s2: [0.0; MAX_LOUDNESS_CHANNELS],
+            ring_weighted_energy: [0.0; MOMENTARY_BLOCK_COUNT],
+            ring_index: 0,
+            blocks_filled: 0,
+            current_weighted_sum_sq: 0.0,
+            current_block_frames: 0,
+            sample_peak: 0.0,
+        }
+    }
+
+    /// Returns the configured sample rate in Hz (clamped to `8_000..=384_000`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Resets K-weighting filter delay lines, the 400 ms energy ring buffer, and sample peak.
+    pub fn reset(&mut self) {
+        self.z1_s1 = [0.0; MAX_LOUDNESS_CHANNELS];
+        self.z2_s1 = [0.0; MAX_LOUDNESS_CHANNELS];
+        self.z1_s2 = [0.0; MAX_LOUDNESS_CHANNELS];
+        self.z2_s2 = [0.0; MAX_LOUDNESS_CHANNELS];
+        self.ring_weighted_energy = [0.0; MOMENTARY_BLOCK_COUNT];
+        self.ring_index = 0;
+        self.blocks_filled = 0;
+        self.current_weighted_sum_sq = 0.0;
+        self.current_block_frames = 0;
+        self.sample_peak = 0.0;
+    }
+
+    /// Feeds interleaved PCM audio frames into the K-weighting filters and 400 ms momentary
+    /// loudness ring buffer with zero heap allocations.
+    ///
+    /// - `channels == 0` is safely ignored as a no-op.
+    /// - Non-finite samples (`NaN`, `+/-inf`) are treated as `0.0` so filter state is never poisoned.
+    /// - Supports 1..=8 channels inline (channel weights follow ITU-R BS.1770-4, excluding LFE).
+    pub fn process(&mut self, interleaved: &[f32], channels: u16) {
+        let ch = channels as usize;
+        if ch == 0 || interleaved.is_empty() {
+            return;
+        }
+        let active_ch = ch.min(MAX_LOUDNESS_CHANNELS);
+        let frames = interleaved.len() / ch;
+
+        for frame_idx in 0..frames {
+            let base = frame_idx * ch;
+            let mut frame_weighted_sq = 0.0_f64;
+
+            for c in 0..active_ch {
+                let raw = interleaved[base + c];
+                let x = if raw.is_finite() {
+                    let abs = raw.abs();
+                    if abs > self.sample_peak {
+                        self.sample_peak = abs;
+                    }
+                    raw as f64
+                } else {
+                    0.0
+                };
+
+                // Stage 1: head-related high-shelf (Direct Form II Transposed)
+                let y1 = self.stage1.b0 * x + self.z1_s1[c];
+                self.z1_s1[c] = self.stage1.b1 * x - self.stage1.a1 * y1 + self.z2_s1[c];
+                self.z2_s1[c] = self.stage1.b2 * x - self.stage1.a2 * y1;
+
+                // Stage 2: RLB high-pass (Direct Form II Transposed)
+                let y2 = self.stage2.b0 * y1 + self.z1_s2[c];
+                self.z1_s2[c] = self.stage2.b1 * y1 - self.stage2.a1 * y2 + self.z2_s2[c];
+                self.z2_s2[c] = self.stage2.b2 * y1 - self.stage2.a2 * y2;
+
+                let weight = bs1770_channel_weight(active_ch, c);
+                frame_weighted_sq += weight * y2 * y2;
+            }
+
+            // Still track sample peak on any extra channels beyond 8.
+            for &extra in &interleaved[(base + active_ch)..(base + ch)] {
+                if extra.is_finite() {
+                    let abs = extra.abs();
+                    if abs > self.sample_peak {
+                        self.sample_peak = abs;
+                    }
+                }
+            }
+
+            self.current_weighted_sum_sq += frame_weighted_sq;
+            self.current_block_frames += 1;
+
+            if self.current_block_frames >= self.block_samples {
+                let block_mean_sq = self.current_weighted_sum_sq / (self.block_samples as f64);
+                self.ring_weighted_energy[self.ring_index] = block_mean_sq;
+                self.ring_index = (self.ring_index + 1) % MOMENTARY_BLOCK_COUNT;
+                if self.blocks_filled < MOMENTARY_BLOCK_COUNT {
+                    self.blocks_filled += 1;
+                }
+                self.current_weighted_sum_sq = 0.0;
+                self.current_block_frames = 0;
+            }
+        }
+    }
+
+    /// Returns the current momentary loudness in LUFS clamped to `[-70.0, 0.0]`.
+    ///
+    /// Returns `-70.0` on silence or before any audio has been processed.
+    pub fn momentary_lufs(&self) -> f32 {
+        let mean_sq = if self.blocks_filled > 0 {
+            let mut sum = 0.0_f64;
+            for i in 0..self.blocks_filled {
+                sum += self.ring_weighted_energy[i];
+            }
+            sum / (self.blocks_filled as f64)
+        } else if self.current_block_frames > 0 {
+            self.current_weighted_sum_sq / (self.current_block_frames as f64)
+        } else {
+            return LUFS_FLOOR;
+        };
+
+        if !mean_sq.is_finite() || mean_sq <= 1e-12 {
+            return LUFS_FLOOR;
+        }
+        (-0.691 + 10.0 * mean_sq.log10()).clamp(LUFS_FLOOR as f64, LUFS_CEILING as f64) as f32
+    }
+
+    /// Returns the maximum observed sample peak amplitude in dBFS (`DB_FLOOR` on silence).
+    #[inline]
+    pub fn sample_peak_dbfs(&self) -> f32 {
+        linear_to_db(self.sample_peak)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
