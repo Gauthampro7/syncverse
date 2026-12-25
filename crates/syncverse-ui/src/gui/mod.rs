@@ -20,6 +20,7 @@ pub mod reactions;
 pub mod recent_files;
 pub mod sidebar;
 pub mod subtitle_overlay;
+pub mod taskbar;
 pub mod theme;
 pub mod updater;
 pub mod video_effects;
@@ -69,6 +70,11 @@ pub use subtitle_overlay::{
     compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
     ActiveSubtitleTrack, BitmapSubtitleOverlay, StyledSpan, SubtitleCue, SubtitleOverlay,
     SubtitleOverlayConfig, SubtitleTrack,
+};
+pub use taskbar::{
+    quantize_progress, sanitize_progress, TaskbarProgressController, TaskbarProgressSnapshot,
+    TaskbarProgressState, TASKBAR_DESKTOP_ENTRY, TASKBAR_PROGRESS_INTERFACE,
+    TASKBAR_PROGRESS_OBJECT_PATH, TASKBAR_PROGRESS_SCALE, TASKBAR_THROTTLE_INTERVAL,
 };
 pub use theme::{
     apply_syncverse_theme, control_button, control_button_styled, ControlAccent,
