@@ -148,12 +148,63 @@ impl HostPartyDialog {
             }
         };
 
-        RoomInvite::new(host, port, room, password)
+        let relay = {
+            let trimmed = self.relay_addr.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        RoomInvite::new(host, port, room, password).with_relay(relay)
     }
 
     /// Encodes the current host configuration as a shareable `syncverse://...` invite link.
     pub fn invite_link(&self) -> String {
         self.build_invite().encode()
+    }
+
+    /// Dispatches the optional relay configuration (`SetRelayAddr`) followed by `HostParty`
+    /// in deterministic order so the runtime applies the relay before binding the room.
+    pub fn submit_host(
+        &mut self,
+        sidebar: &mut SidebarState,
+        command_tx: &Sender<PlayerCommand>,
+    ) {
+        let pwd = if self.password.trim().is_empty() {
+            None
+        } else {
+            Some(self.password.trim().to_string())
+        };
+        let relay = {
+            let trimmed = self.relay_addr.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        self.is_hosting_pending = true;
+        self.is_upnp_mapping = self.enable_upnp;
+        if let Some(relay_addr) = relay {
+            let _ = command_tx.send(PlayerCommand::SetRelayAddr(Some(relay_addr)));
+        }
+        let _ = command_tx.send(PlayerCommand::HostParty {
+            port: self.port,
+            room: self.room_name.clone(),
+            username: self.username.clone(),
+            password: pwd,
+            enable_upnp: self.enable_upnp,
+        });
+
+        sidebar.members = vec![RoomMember::new(
+            self.username.clone(),
+            true,
+            true,
+            0.0,
+        )];
+        sidebar.local_username = self.username.clone();
     }
 
     /// Renders the Host Party modal dialog if open.
@@ -450,29 +501,7 @@ impl HostPartyDialog {
                             )
                             .clicked()
                         {
-                            let pwd = if self.password.trim().is_empty() {
-                                None
-                            } else {
-                                Some(self.password.trim().to_string())
-                            };
-                            self.is_hosting_pending = true;
-                            self.is_upnp_mapping = self.enable_upnp;
-                            let _ = command_tx.send(PlayerCommand::HostParty {
-                                port: self.port,
-                                room: self.room_name.clone(),
-                                username: self.username.clone(),
-                                password: pwd,
-                                enable_upnp: self.enable_upnp,
-                            });
-
-                            sidebar.members = vec![RoomMember::new(
-                                self.username.clone(),
-                                true,
-                                true,
-                                0.0,
-                            )];
-                            sidebar.local_username = self.username.clone();
-
+                            self.submit_host(sidebar, command_tx);
                             close_clicked = true;
                         }
                     });
@@ -568,6 +597,7 @@ impl ConnectPartyDialog {
                 self.host_addr = host_fmt;
                 self.room_name = invite.room.clone();
                 self.password = invite.password.clone().unwrap_or_default();
+                self.relay_addr = invite.relay.clone().unwrap_or_default();
                 self.invite_parsed = true;
                 self.invite_error = None;
                 self.error_msg = None;
@@ -598,9 +628,22 @@ impl ConnectPartyDialog {
         } else {
             Some(self.password.trim().to_string())
         };
+        let relay = {
+            let trimmed = self.relay_addr.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
         let target_addr = self.host_addr.trim().to_string();
 
-        // CRITICAL ORDERING: emit ConnectParty BEFORE PunchPeer so core binds the socket & nat_mux first.
+        // CRITICAL ORDERING: emit SetRelayAddr BEFORE ConnectParty (when configured) so core
+        // attaches the relay alongside the client socket, and ConnectParty BEFORE PunchPeer so
+        // core binds nat_mux first.
+        if let Some(relay_addr) = relay {
+            let _ = command_tx.send(PlayerCommand::SetRelayAddr(Some(relay_addr)));
+        }
         let _ = command_tx.send(PlayerCommand::ConnectParty {
             addr: target_addr.clone(),
             room: self.room_name.clone(),
@@ -873,8 +916,10 @@ pub fn validate_stream_url(raw: &str) -> Result<String, &'static str> {
         r
     } else if let Some(r) = lower.strip_prefix("rtsp://") {
         r
+    } else if let Some(r) = lower.strip_prefix("rtmp://") {
+        r
     } else {
-        return Err("Unsupported scheme. Use http://, https://, or rtsp:// (HLS .m3u8 / DASH .mpd supported).");
+        return Err("Unsupported scheme. Use http://, https://, rtsp://, or rtmp:// (HLS .m3u8 / DASH .mpd supported).");
     };
     let host = rest.split('/').next().unwrap_or("");
     if host.is_empty() {

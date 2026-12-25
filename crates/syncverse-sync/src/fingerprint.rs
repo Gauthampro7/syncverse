@@ -87,6 +87,22 @@ impl MediaFingerprint {
         })
     }
 
+    /// Computes a deterministic SHA-256 fingerprint for a network stream URL so watch-party
+    /// peers opening the exact same stream URL match cleanly without local disk metadata.
+    pub fn from_stream_url(url: &str, duration_ms: u64) -> Self {
+        let mut context = Context::new(&SHA256);
+        context.update(b"Syncverse-StreamUrl-v1:");
+        context.update(url.trim().as_bytes());
+        let digest = context.finish();
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(digest.as_ref());
+        Self {
+            hash,
+            duration_ms,
+            file_size_bytes: 0,
+        }
+    }
+
     /// Evaluates synchronization compatibility against another peer's media fingerprint.
     pub fn compare(&self, other: &Self) -> MediaMatchStatus {
         if self.file_size_bytes == 0 || other.file_size_bytes == 0 {

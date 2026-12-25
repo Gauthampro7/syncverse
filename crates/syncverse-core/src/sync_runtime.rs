@@ -245,8 +245,12 @@ pub(crate) fn poll_host_upnp_status(
 
                 match status {
                     UpnpStatus::Active { external_ip, port } => {
+                        let proto = upnp_guard
+                            .as_ref()
+                            .map(|g| g.protocol().name())
+                            .unwrap_or("UPnP");
                         let upnp_msg = format!(
-                            "🌐 UPnP Port Forwarded: {}:{}",
+                            "🌐 {proto} Port Forwarded: {}:{}",
                             external_ip.as_deref().unwrap_or("WAN"),
                             port
                         );
@@ -262,7 +266,7 @@ pub(crate) fn poll_host_upnp_status(
                             is_mapped: true,
                             external_ip,
                             port,
-                            message: "Port mapped successfully".to_string(),
+                            message: format!("{proto} port mapped successfully"),
                         });
                     }
                     UpnpStatus::Disabled { reason } => {

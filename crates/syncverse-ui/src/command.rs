@@ -133,6 +133,16 @@ pub enum PlayerCommand {
     SetAudioOutputDevice(Option<String>),
     /// Set ReplayGain loudness normalization mode (`"off"`, `"track"`, or `"album"`).
     SetReplayGainMode(String),
+    /// Configures or clears the optional `SVREL1` UDP relay server address (`host:port`) for
+    /// watch-party CGNAT / Symmetric NAT traversal. Emitted prior to `HostParty` or `ConnectParty`.
+    SetRelayAddr(Option<String>),
+    /// Synchronizes the host's active playlist queue to all connected watch-party peers (`0x0F`).
+    SyncSharedPlaylist {
+        /// Ordered `(title, duration_ms, media_hash)` entries in the playlist queue.
+        items: Vec<(String, u64, [u8; 32])>,
+        /// Active item index in `items` (`usize::MAX` if no item is currently active).
+        active_index: usize,
+    },
 }
 
 #[cfg(test)]

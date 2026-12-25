@@ -1954,23 +1954,43 @@ impl SyncverseApp {
     /// Loads and opens a media file without blocking the UI thread on directory or subtitle scans
     /// when a playback worker is connected; falls back to synchronous discovery for standalone callers.
     pub fn load_file(&mut self, path: PathBuf) {
+        let path_str = path.to_string_lossy();
+        let is_stream = syncverse_demux::is_network_stream_url(&path_str);
         self.viewport.reset();
         self.clear_thumbnail_preview();
-        self.thumbnail_worker = Some(syncverse_codecs::thumbnail::ThumbnailWorker::spawn(
-            &path,
-            syncverse_codecs::thumbnail::ThumbnailConfig::default(),
-        ));
+        self.thumbnail_worker = if is_stream {
+            None
+        } else {
+            Some(syncverse_codecs::thumbnail::ThumbnailWorker::spawn(
+                &path,
+                syncverse_codecs::thumbnail::ThumbnailConfig::default(),
+            ))
+        };
         self.resume_banner = None;
         self.pending_cover_art = None;
         self.cover_art_texture = None;
         self.mpris_manager.set_cover_art_bytes(None);
-        self.recent_files.add_file(&path);
-        self.refresh_recent_resume_progress();
+        if !is_stream {
+            self.recent_files.add_file(&path);
+            self.refresh_recent_resume_progress();
+        }
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
         self.current_file = Some(path.clone());
-        let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("Media");
+        let filename = if is_stream {
+            path_str
+                .split(['?', '#'])
+                .next()
+                .and_then(|base| base.rsplit('/').find(|seg| !seg.is_empty()))
+                .unwrap_or("Network Stream")
+                .to_string()
+        } else {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Media")
+                .to_string()
+        };
         self.is_loading_file = if worker_connected {
-            Some((filename.to_string(), Instant::now()))
+            Some((filename.clone(), Instant::now()))
         } else {
             None
         };
@@ -2003,6 +2023,10 @@ impl SyncverseApp {
         self.controls_state.drag_pts_ms = None;
         self.ab_repeat.clear();
         self.controls_state.ab_repeat.clear();
+        if is_stream {
+            // Network streams must not trigger local disk directory scans or sidecar subtitle probing.
+            return;
+        }
         if worker_connected {
             if !self.playlist_manager.set_current_file(&path) {
                 let scan_tx = self.bg_folder_scan_tx.clone();
@@ -2190,6 +2214,16 @@ impl SyncverseApp {
 }
 
 impl SyncverseApp {
+    /// Runs a single headless UI frame to drain queued [`UiEvent`]s and update UI state
+    /// (such as `sidebar_state`) without requiring a native window or caller `egui` dependency.
+    pub fn pump_headless_frame(&mut self) {
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            self.render_ui(ui);
+        });
+        out.textures_delta.clear();
+    }
+
     /// Renders one complete application frame into the provided `egui::Ui`.
     ///
     /// Exposed publicly so headless layout and interaction tests can drive `SyncverseApp`
@@ -2235,11 +2269,24 @@ impl SyncverseApp {
                     }
                 }
                 UiEvent::RoomMembersUpdated(members) => {
+                    let was_host = self
+                        .sidebar_state
+                        .members
+                        .iter()
+                        .any(|m| m.is_local && m.is_host);
                     if let Some(local) = members.iter().find(|m| m.is_local) {
                         self.sidebar_state.local_ready = local.is_ready;
                     }
                     self.sidebar_state.members = members;
                     self.host_dialog.is_hosting_pending = false;
+                    let is_now_host = self
+                        .sidebar_state
+                        .members
+                        .iter()
+                        .any(|m| m.is_local && m.is_host);
+                    if !was_host && is_now_host && !self.playlist_manager.items.is_empty() {
+                        self.emit_shared_playlist_sync();
+                    }
                 }
                 UiEvent::UnpauseBlocked {
                     unready_peers,
@@ -2604,6 +2651,29 @@ impl SyncverseApp {
                 }
                 UiEvent::AudioOutputDevicesDiscovered(devices) => {
                     self.controls_state.audio_dialog.available_output_devices = devices;
+                }
+                UiEvent::HostLockChanged(locked) => {
+                    self.sidebar_state.host_locked = locked;
+                }
+                UiEvent::SharedPlaylistUpdated(mut items) => {
+                    for (title, _duration_ms, found_locally) in &mut items {
+                        if !*found_locally {
+                            let target_base = crate::gui::sidebar::extract_basename(title);
+                            let in_playlist = self.playlist_manager.items.iter().any(|item| {
+                                crate::gui::sidebar::extract_basename(&item.filename)
+                                    .eq_ignore_ascii_case(target_base)
+                            });
+                            let in_recent = self.recent_files.recent_paths.iter().any(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(target_base))
+                            });
+                            if in_playlist || in_recent {
+                                *found_locally = true;
+                            }
+                        }
+                    }
+                    self.sidebar_state.shared_queue_items = items;
                 }
             }
         }
@@ -5733,7 +5803,7 @@ impl SyncverseApp {
             );
         }
 
-        // 14. Queue autosave on change
+        // 14. Queue autosave and watch-party shared playlist sync on change
         let sig = self.playlist_manager.queue_signature();
         if sig != self.last_queue_sig {
             self.last_queue_sig = sig;
@@ -5742,7 +5812,32 @@ impl SyncverseApp {
                     let _ = self.playlist_manager.save_queue(&qpath);
                 }
             }
+            let in_party = self
+                .sidebar_state
+                .members
+                .iter()
+                .any(|m| m.is_local && m.is_host)
+                || self.sidebar_state.party_connection_state.is_some();
+            if in_party {
+                self.emit_shared_playlist_sync();
+            }
         }
+    }
+
+    /// Emits [`PlayerCommand::SyncSharedPlaylist`] for the current `playlist_manager` state so
+    /// hosts broadcast `PlaylistState` (`0x0F`) to room peers and clients refresh local queue matching.
+    pub fn emit_shared_playlist_sync(&self) {
+        let items: Vec<(String, u64, [u8; 32])> = self
+            .playlist_manager
+            .items
+            .iter()
+            .map(|item| (item.filename.clone(), 0u64, [0u8; 32]))
+            .collect();
+        let active_index = self.playlist_manager.current_index.unwrap_or(usize::MAX);
+        let _ = self.command_tx.send(PlayerCommand::SyncSharedPlaylist {
+            items,
+            active_index,
+        });
     }
 
     /// Renders items for the `Subtitle` top-level or folded `☰ More` submenu.

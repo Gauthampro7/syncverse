@@ -275,6 +275,12 @@ pub enum UiEvent {
     BitmapSubtitleOverlay(Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>),
     /// Enumerated host audio output device names discovered on worker startup.
     AudioOutputDevicesDiscovered(Vec<String>),
+    /// Host DJ-lock (host-only playback control) state changed for the active watch-party room.
+    HostLockChanged(bool),
+    /// Shared watch-party room playlist queue (`0x0F`) updated from the host.
+    ///
+    /// Each tuple is `(title, duration_ms, found_locally)`.
+    SharedPlaylistUpdated(Vec<(String, u64, bool)>),
 }
 
 #[cfg(test)]

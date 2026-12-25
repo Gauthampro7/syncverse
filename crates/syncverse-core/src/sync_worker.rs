@@ -27,6 +27,24 @@ use syncverse_sync::{
 use crate::error::CoreError;
 use crate::sync_runtime::{broadcast_host_room_state, WatchPartyRole};
 
+/// Resolves a `host:port` string via OS DNS, preferring an IPv4 socket address when both
+/// IPv4 and IPv6 records are returned, and falling back to the first IPv6 address otherwise.
+///
+/// Must only be invoked on a dedicated helper thread (never on playback/UI threads).
+pub(crate) fn resolve_socket_addr_prefer_ipv4(addr: &str) -> Result<SocketAddr, String> {
+    addr.to_socket_addrs()
+        .map_err(|e| e.to_string())
+        .and_then(|iter| {
+            let addrs: Vec<SocketAddr> = iter.collect();
+            addrs
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .or_else(|| addrs.into_iter().next())
+                .ok_or_else(|| "DNS lookup returned no addresses".to_string())
+        })
+}
+
 /// Adaptive poll cadence while a watch-party host or client role is active.
 pub const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
@@ -569,18 +587,7 @@ fn handle_worker_msg(
                 let spawn_res = thread::Builder::new()
                     .name("syncverse-dns-resolver".to_string())
                     .spawn(move || {
-                        let result = addr_clone
-                            .to_socket_addrs()
-                            .map_err(|e| e.to_string())
-                            .and_then(|iter| {
-                                let addrs: Vec<SocketAddr> = iter.collect();
-                                addrs
-                                    .iter()
-                                    .copied()
-                                    .find(SocketAddr::is_ipv4)
-                                    .or_else(|| addrs.into_iter().next())
-                                    .ok_or_else(|| "DNS lookup returned no addresses".to_string())
-                            });
+                        let result = resolve_socket_addr_prefer_ipv4(&addr_clone);
                         let _ = tx.send(WorkerMsg::DnsDone {
                             generation,
                             input: addr_clone,

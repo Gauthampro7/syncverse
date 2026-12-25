@@ -22,6 +22,8 @@ use crate::error::SyncError;
 use crate::migration::MigrationTimelineSnapshot;
 use crate::ntp::{ProbeSample, Rfc5905Filter};
 use crate::pll::{PllCorrection, PllSpeedController, PllZone};
+use crate::relay::{looks_like_relay, RelayClient, RelayFrame, RelayFrameKind};
+use crate::stun::{map_target_for_local, normalize_mapped_addr};
 use crate::timeline::RoomState;
 use crate::wire::{
     ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, PacketPayload,
@@ -81,11 +83,20 @@ pub fn bind_dual_stack_udp(port: u16) -> std::io::Result<UdpSocket> {
     }
 }
 
+/// Optional `SVREL1` UDP relay route attached to a [`UdpSyncTransport`].
+#[derive(Debug, Clone, Copy)]
+struct RelayRoute {
+    relay_addr: SocketAddr,
+    room_token: [u8; 16],
+    active: bool,
+}
+
 /// Non-blocking UDP transport wrapper for watch-party synchronization.
 pub struct UdpSyncTransport {
     socket: UdpSocket,
     crypto: Option<Arc<RoomCryptoSession>>,
     interceptor: Mutex<Option<DatagramInterceptor>>,
+    relay: Mutex<Option<RelayRoute>>,
     dropped_datagrams: AtomicU64,
     intercepted_datagrams: AtomicU64,
     auth_failed_datagrams: AtomicU64,
@@ -97,17 +108,102 @@ impl UdpSyncTransport {
     /// Binds a UDP socket to the specified address in non-blocking mode.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self, SyncError> {
         let socket = UdpSocket::bind(addr)?;
+        Self::from_socket(socket)
+    }
+
+    /// Wraps an already-bound `UdpSocket`, configuring it in non-blocking mode.
+    pub fn from_socket(socket: UdpSocket) -> Result<Self, SyncError> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             crypto: None,
             interceptor: Mutex::new(None),
+            relay: Mutex::new(None),
             dropped_datagrams: AtomicU64::new(0),
             intercepted_datagrams: AtomicU64::new(0),
             auth_failed_datagrams: AtomicU64::new(0),
             pending_auth_rejects: Mutex::new(Vec::new()),
             last_decode_error: Mutex::new(None),
         })
+    }
+
+    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
+        let mut guard = lock_ignore_poison(&self.relay);
+        *guard = relay.map(|(relay_addr, room_token)| {
+            let preserve_active = guard
+                .as_ref()
+                .is_some_and(|prev| prev.relay_addr == relay_addr && prev.room_token == room_token && prev.active);
+            RelayRoute {
+                relay_addr,
+                room_token,
+                active: preserve_active,
+            }
+        });
+    }
+
+    /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
+    pub fn set_relay_active(&self, active: bool) {
+        if let Some(route) = lock_ignore_poison(&self.relay).as_mut() {
+            route.active = active;
+        }
+    }
+
+    /// Returns `true` when outbound packets are currently routed through the configured `SVREL1` relay.
+    pub fn is_relay_active(&self) -> bool {
+        lock_ignore_poison(&self.relay)
+            .as_ref()
+            .is_some_and(|r| r.active)
+    }
+
+    /// Returns the currently configured relay server UDP address, if any.
+    pub fn relay_addr(&self) -> Option<SocketAddr> {
+        lock_ignore_poison(&self.relay).map(|r| r.relay_addr)
+    }
+
+    fn map_target(&self, target: SocketAddr) -> SocketAddr {
+        self.socket
+            .local_addr()
+            .ok()
+            .and_then(|local| map_target_for_local(target, &local))
+            .unwrap_or(target)
+    }
+
+    fn send_raw_or_relay(&self, bytes: &[u8], target: SocketAddr) -> Result<usize, SyncError> {
+        let route = *lock_ignore_poison(&self.relay);
+        if let Some(r) = route {
+            let target_is_relay =
+                normalize_mapped_addr(target) == normalize_mapped_addr(r.relay_addr);
+            if r.active || target_is_relay {
+                let relay_target = self.map_target(r.relay_addr);
+                let client = RelayClient::new(relay_target, r.room_token);
+                let frame = client.encode_data(bytes);
+                return Ok(self.socket.send_to(&frame, relay_target)?);
+            }
+        }
+        let mapped = self.map_target(target);
+        match self.socket.send_to(bytes, mapped) {
+            Ok(n) => Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrNotAvailable
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                if let Some(r) = route {
+                    let relay_target = self.map_target(r.relay_addr);
+                    let client = RelayClient::new(relay_target, r.room_token);
+                    let frame = client.encode_data(bytes);
+                    Ok(self.socket.send_to(&frame, relay_target)?)
+                } else {
+                    Err(SyncError::from(err))
+                }
+            }
+            Err(err) => Err(SyncError::from(err)),
+        }
     }
 
     /// Configures or clears the room encryption session for this transport.
@@ -164,7 +260,7 @@ impl UdpSyncTransport {
             Some(crypto) => packet.to_encrypted_bytes(crypto)?,
             None => packet.try_to_bytes()?,
         };
-        Ok(self.socket.send_to(&bytes, target)?)
+        self.send_raw_or_relay(&bytes, target)
     }
 
     /// Sends a wire packet in plaintext even on an encrypted transport.
@@ -175,7 +271,7 @@ impl UdpSyncTransport {
         packet: &WirePacket,
         target: SocketAddr,
     ) -> Result<usize, SyncError> {
-        Ok(self.socket.send_to(&packet.try_to_bytes()?, target)?)
+        self.send_raw_or_relay(&packet.try_to_bytes()?, target)
     }
 
     fn intercept(&self, data: &[u8], addr: SocketAddr) -> bool {
@@ -221,28 +317,54 @@ impl UdpSyncTransport {
     /// Returns `Ok(Some((packet, addr)))` if a valid packet arrived, `Ok(None)` if the queue
     /// is empty, or `Err(...)` on a genuine socket failure.
     pub fn poll_packet(&self) -> Result<Option<(WirePacket, SocketAddr)>, SyncError> {
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 4096];
         for _ in 0..MAX_DATAGRAMS_PER_POLL {
             match self.socket.recv_from(&mut buf) {
                 Ok((n, addr)) => {
-                    let data = &buf[..n];
-                    if self.intercept(data, addr) {
+                    let raw = &buf[..n];
+                    let mut effective_data = raw;
+                    let mut effective_addr = addr;
+
+                    // When an SVREL1 relay route is configured on this transport, unwrap matching
+                    // relay Data frames zero-copy before invoking the STUN/punch interceptor.
+                    let mut unwrapped_relay = false;
+                    if looks_like_relay(raw) {
+                        if let Some(route) = *lock_ignore_poison(&self.relay) {
+                            if let Ok((kind, token, payload)) = RelayFrame::decode_slice(raw) {
+                                if kind == RelayFrameKind::Data
+                                    && token == route.room_token
+                                    && normalize_mapped_addr(addr)
+                                        == normalize_mapped_addr(route.relay_addr)
+                                {
+                                    effective_data = payload;
+                                    effective_addr = route.relay_addr;
+                                    unwrapped_relay = true;
+                                }
+                            }
+                            if !unwrapped_relay {
+                                // Drop malformed, non-data, or wrong-room relay frames cleanly.
+                                continue;
+                            }
+                        }
+                    }
+
+                    if !unwrapped_relay && self.intercept(effective_data, effective_addr) {
                         self.intercepted_datagrams.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    match WirePacket::from_encrypted_bytes(data, self.crypto.as_deref()) {
-                        Ok(packet) => return Ok(Some((packet, addr))),
+                    match WirePacket::from_encrypted_bytes(effective_data, self.crypto.as_deref()) {
+                        Ok(packet) => return Ok(Some((packet, effective_addr))),
                         Err(err) => {
                             // A plaintext rejection (HelloAck with failure status) is the only
                             // unauthenticated packet accepted on an encrypted transport.
                             if self.crypto.is_some() {
-                                if let Ok(plain) = WirePacket::from_bytes(data) {
+                                if let Ok(plain) = WirePacket::from_bytes(effective_data) {
                                     if plain.is_hello_rejection() {
-                                        return Ok(Some((plain, addr)));
+                                        return Ok(Some((plain, effective_addr)));
                                     }
                                 }
                             }
-                            self.note_undecodable(data, addr, &err);
+                            self.note_undecodable(effective_data, effective_addr, &err);
                         }
                     }
                 }
@@ -430,6 +552,23 @@ impl HostServer {
     /// Binds a new `HostServer` to the specified local socket address.
     pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self, SyncError> {
         let transport = UdpSyncTransport::bind(addr)?;
+        Self::from_transport(transport)
+    }
+
+    /// Initializes a new `HostServer` from an already-bound `UdpSocket`.
+    pub fn from_socket(socket: UdpSocket) -> Result<Self, SyncError> {
+        let transport = UdpSyncTransport::from_socket(socket)?;
+        Self::from_transport(transport)
+    }
+
+    /// Binds a dual-stack UDP socket on `port` via [`bind_dual_stack_udp`] and initializes a
+    /// new `HostServer` accepting both IPv4 and IPv6 peers where supported by the OS.
+    pub fn bind_dual_stack(port: u16) -> Result<Self, SyncError> {
+        let socket = bind_dual_stack_udp(port)?;
+        Self::from_socket(socket)
+    }
+
+    fn from_transport(transport: UdpSyncTransport) -> Result<Self, SyncError> {
         let host_epoch = random_u32()?;
         Ok(Self {
             transport,
@@ -545,6 +684,21 @@ impl HostServer {
     /// consumes it (STUN responses, hole-punch probes). It is never called re-entrantly.
     pub fn set_datagram_interceptor(&self, interceptor: Option<DatagramInterceptor>) {
         self.transport.set_datagram_interceptor(interceptor);
+    }
+
+    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
+        self.transport.set_relay(relay);
+    }
+
+    /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
+    pub fn set_relay_active(&self, active: bool) {
+        self.transport.set_relay_active(active);
+    }
+
+    /// Returns `true` when outbound packets are currently routed through the configured `SVREL1` relay.
+    pub fn is_relay_active(&self) -> bool {
+        self.transport.is_relay_active()
     }
 
     /// Number of inbound datagrams discarded as undecodable (garbage, wrong key, stray protocols).
@@ -2135,6 +2289,21 @@ impl ClientNode {
         self.transport.set_datagram_interceptor(interceptor);
     }
 
+    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
+        self.transport.set_relay(relay);
+    }
+
+    /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
+    pub fn set_relay_active(&self, active: bool) {
+        self.transport.set_relay_active(active);
+    }
+
+    /// Returns `true` when outbound packets are currently routed through the configured `SVREL1` relay.
+    pub fn is_relay_active(&self) -> bool {
+        self.transport.is_relay_active()
+    }
+
     /// Number of inbound datagrams discarded as undecodable (garbage, wrong key, stray protocols).
     pub fn dropped_datagrams(&self) -> u64 {
         self.transport.dropped_datagrams()
@@ -2360,7 +2529,12 @@ impl ClientNode {
     pub fn poll_and_process(&mut self) -> Result<Option<WirePacket>, SyncError> {
         let res = self.transport.poll_packet()?;
         if let Some((ref packet, addr)) = res {
-            if addr == self.host_addr {
+            let from_host = normalize_mapped_addr(addr) == normalize_mapped_addr(self.host_addr);
+            let from_relay = self
+                .transport
+                .relay_addr()
+                .is_some_and(|r| normalize_mapped_addr(addr) == normalize_mapped_addr(r));
+            if from_host || from_relay {
                 let actions = self.link.on_host_packet(Instant::now(), packet);
                 self.run_link_actions(actions);
                 match &packet.payload {

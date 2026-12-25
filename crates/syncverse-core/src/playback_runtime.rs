@@ -6,7 +6,7 @@
 //! over a decoupled asynchronous channel, and publishes atomic UI snapshots to `TripleBufferSnapshotExchange`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -42,7 +42,8 @@ use syncverse_common::subtitles::{
 };
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
 use syncverse_demux::{
-    DemuxPacket, Demuxer, ReplayGainTags, TrackInfo, TrackType, UniversalDemuxer,
+    is_network_stream_url, validate_stream_url, DemuxPacket, Demuxer, ReplayGainTags, TrackInfo,
+    TrackType, UniversalDemuxer,
 };
 use syncverse_sync::client::{ClientConnectionState, ConnectFailReason, ConnectionEvent};
 use syncverse_sync::migration::{
@@ -51,12 +52,14 @@ use syncverse_sync::migration::{
 };
 use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::{
-    probe_failure, spawn_upnp_mapping, ClientNode, HostServer, MediaFingerprint, NatMapping,
-    NatMux, PacketPayload, PeerControlAction, PeerStatusPayload, PollStatePayload, ProbeFailure,
-    PunchConfig, PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, StunConfig, SyncError,
-    DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
+    bind_dual_stack_udp, probe_failure, room_token_from_room, spawn_upnp_mapping, ClientNode,
+    HostServer, MediaFingerprint, NatMapping, NatMux, PacketPayload, PeerControlAction,
+    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ProbeFailure, PunchConfig,
+    PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, SharedPlaylistItem, StunConfig,
+    SyncError, DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
+use syncverse_ui::gui::sidebar::extract_basename;
 use syncverse_ui::{
     evaluate_file_match, FileMatchStatus, PlayerCommand, PlayerUiSnapshot, RoomMember,
     TripleBufferSnapshotExchange, UiEvent, PLAYBACK_STATE_BUFFERING, PLAYBACK_STATE_PAUSED,
@@ -83,6 +86,7 @@ use crate::sync_runtime::{
     current_room_sequence, get_sender_name, poll_host_upnp_status, send_client_peer_control,
     WatchPartyRole,
 };
+use crate::sync_worker::resolve_socket_addr_prefer_ipv4;
 
 /// Capacity of the lock-free SPSC decoded video frame ring buffer (8 frames).
 ///
@@ -595,18 +599,17 @@ pub fn is_host_peer_effectively_ready(
     client_has_media && client_is_user_ready && !peers_awaiting_reconfirm.contains(addr)
 }
 
-/// Binds a temporary UDP socket for standalone pre-host STUN discovery (trying `preferred_port`
-/// first when non-zero, falling back to `0.0.0.0:0`), wraps it in a [`NatMux`], and starts its
-/// background reader thread via [`NatMux::spawn_reader`] so STUN replies are actually read
-/// instead of timing out.
+/// Binds a temporary dual-stack UDP socket for standalone pre-host STUN discovery (trying
+/// `preferred_port` first when non-zero, falling back to an ephemeral dual-stack port), wraps it
+/// in a [`NatMux`], and starts its background reader thread via [`NatMux::spawn_reader`] so STUN
+/// replies are actually read instead of timing out.
 ///
 /// Hold the returned [`ReaderGuard`] alive for the duration of STUN probing; dropping it cleanly
 /// stops the reader thread.
 pub fn create_pre_host_stun_mux(preferred_port: Option<u16>) -> std::io::Result<(NatMux, ReaderGuard)> {
     let sock = match preferred_port.filter(|&p| p != 0) {
-        Some(port) => std::net::UdpSocket::bind(("0.0.0.0", port))
-            .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?,
-        None => std::net::UdpSocket::bind("0.0.0.0:0")?,
+        Some(port) => bind_dual_stack_udp(port).or_else(|_| bind_dual_stack_udp(0))?,
+        None => bind_dual_stack_udp(0)?,
     };
     let mux = NatMux::from_socket(&sock)?;
     let reader = mux.spawn_reader()?;
@@ -616,7 +619,7 @@ pub fn create_pre_host_stun_mux(preferred_port: Option<u16>) -> std::io::Result<
 /// Binds a promoted [`HostServer`] during watch-party host migration, trying the departing
 /// client's local UDP port first (after the client socket has been dropped) so migrating peers
 /// targeting `observed_addr` reach the new host, then falling back to `fallback_port` and
-/// finally an OS-assigned ephemeral port (`0.0.0.0:0`).
+/// finally an OS-assigned ephemeral dual-stack port.
 pub fn bind_promoted_host_server(
     client_local_port: Option<u16>,
     fallback_port: u16,
@@ -629,16 +632,12 @@ pub fn bind_promoted_host_server(
         candidates.push(fallback_port);
     }
     for port in candidates {
-        #[cfg(target_os = "linux")]
-        let res = HostServer::bind(format!("[::]:{port}"))
-            .or_else(|_| HostServer::bind(format!("0.0.0.0:{port}")));
-        #[cfg(not(target_os = "linux"))]
-        let res = HostServer::bind(format!("0.0.0.0:{port}"));
+        let res = HostServer::bind_dual_stack(port);
         if res.is_ok() {
             return res;
         }
     }
-    HostServer::bind("0.0.0.0:0")
+    HostServer::bind_dual_stack(0)
 }
 
 /// Result of evaluating deterministic host succession after [`ConnectFailReason::HostLost`].
@@ -1785,6 +1784,32 @@ struct PlaybackSession {
     chapters: Vec<syncverse_demux::MediaChapter>,
     container_replay_gain: Option<ReplayGainTags>,
     fallback_notice: Option<String>,
+    is_network_stream: bool,
+    is_live_stream: bool,
+}
+
+/// Derives a deterministic, human-readable display title for a network stream URL so
+/// watch-party peers opening the same URL show identical media names without touching disk.
+pub fn derive_stream_title(url: &str) -> String {
+    let trimmed = url.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some(scheme_pos) = without_query.find("://") {
+        let rest = &without_query[scheme_pos + 3..];
+        let mut parts = rest.splitn(2, '/');
+        let host = parts.next().unwrap_or("").trim();
+        let path_seg = parts
+            .next()
+            .and_then(|p| p.rsplit('/').find(|seg| !seg.is_empty()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(seg) = path_seg {
+            return seg.to_string();
+        }
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    "Network Stream".to_string()
 }
 
 /// Outcome of an interruptible [`PlaybackSession::seek_preroll`] operation.
@@ -1843,21 +1868,69 @@ impl PlaybackSession {
         Self::open_with_hw(path, &HwdecConfig::default(), &[], &default_subs)
     }
 
-    /// Attempts to open a media file and initialize demuxers, decoders (with `hwdec`),
-    /// language-prioritized audio/subtitle tracks, subtitle parsers, and pools.
+    /// Attempts to open a media file or network stream and initialize demuxers, decoders
+    /// (with `hwdec`), language-prioritized audio/subtitle tracks, subtitle parsers, and pools.
     fn open_with_hw(
         path: &PathBuf,
         hwdec: &HwdecConfig,
         preferred_audio_langs: &[String],
         preferred_sub_langs: &[String],
     ) -> Result<Self, CoreError> {
-        if !path.exists() {
-            return Err(CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("File does not exist: {:?}", path),
-            )));
-        }
-        let mut demuxer = UniversalDemuxer::open_file(path)?;
+        Self::open_with_hw_and_cancel(
+            path,
+            hwdec,
+            preferred_audio_langs,
+            preferred_sub_langs,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Attempts to open a local media file or cancellable network stream (`http://`, `https://`,
+    /// `rtsp://`, `rtmp://`, HLS `.m3u8`, DASH `.mpd`) with `cancel` wired to FFmpeg's
+    /// `AVIOInterruptCB` so `Stop`, a newer `OpenFile`, or worker shutdown aborts stalled I/O.
+    fn open_with_hw_and_cancel(
+        path: &PathBuf,
+        hwdec: &HwdecConfig,
+        preferred_audio_langs: &[String],
+        preferred_sub_langs: &[String],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, CoreError> {
+        let path_str = path.to_string_lossy();
+        let is_network_stream = is_network_stream_url(&path_str);
+
+        let demuxer = if is_network_stream {
+            let validated_url = validate_stream_url(&path_str)?;
+            UniversalDemuxer::open_url(validated_url, cancel)?
+        } else {
+            if !path.exists() {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("File does not exist: {:?}", path),
+                )));
+            }
+            UniversalDemuxer::open_file(path)?
+        };
+
+        Self::from_demuxer(
+            demuxer,
+            path,
+            is_network_stream,
+            hwdec,
+            preferred_audio_langs,
+            preferred_sub_langs,
+        )
+    }
+
+    /// Initializes decoders, track selection, and frame pools from an already-opened
+    /// [`UniversalDemuxer`] on the playback worker thread.
+    fn from_demuxer(
+        mut demuxer: UniversalDemuxer,
+        path: &PathBuf,
+        is_network_stream: bool,
+        hwdec: &HwdecConfig,
+        preferred_audio_langs: &[String],
+        preferred_sub_langs: &[String],
+    ) -> Result<Self, CoreError> {
 
         let info = demuxer
             .container_info()
@@ -1865,6 +1938,7 @@ impl PlaybackSession {
             .ok_or_else(|| CoreError::Runtime("Failed to retrieve container metadata".to_string()))?;
 
         let duration_ms = info.duration_ms.unwrap_or(0);
+        let is_live_stream = info.is_live_stream;
 
         let available_audio_tracks: Vec<TrackInfo> = info
             .tracks
@@ -1920,9 +1994,17 @@ impl PlaybackSession {
             .as_ref()
             .and_then(|v| demuxer.stream_frame_rate(v.track_id as usize));
 
-        let external_tracks =
-            syncverse_demux::subtitles::scan_external_subtitles_with_fps(path, video_frame_rate);
-        let has_exact_stem_external_subtitle = !find_exact_stem_sidecar_languages(path).is_empty();
+        let (external_tracks, has_exact_stem_external_subtitle) = if is_network_stream {
+            (Vec::new(), false)
+        } else {
+            (
+                syncverse_demux::subtitles::scan_external_subtitles_with_fps(
+                    path,
+                    video_frame_rate,
+                ),
+                !find_exact_stem_sidecar_languages(path).is_empty(),
+            )
+        };
         available_subtitle_tracks.extend(external_tracks);
 
         let subtitle_decoders = build_embedded_subtitle_decoders(
@@ -2028,6 +2110,8 @@ impl PlaybackSession {
             chapters,
             container_replay_gain,
             fallback_notice,
+            is_network_stream,
+            is_live_stream,
         })
     }
 
@@ -3135,6 +3219,149 @@ fn current_file_memory(
     }
 }
 
+/// Result of a non-blocking off-thread DNS resolution for [`PlayerCommand::ConnectParty`].
+struct ConnectDnsResult {
+    generation: u64,
+    addr: String,
+    room: String,
+    username: String,
+    password: Option<String>,
+    relay_addr: Option<String>,
+    result: Result<SocketAddr, String>,
+}
+
+/// Result of a non-blocking off-thread DNS resolution for an optional `SVREL1` UDP relay.
+struct RelayDnsResult {
+    generation: u64,
+    room_token: [u8; 16],
+    raw_addr: String,
+    result: Result<SocketAddr, String>,
+}
+
+/// Applies a resolved `(relay_addr, room_token)` route onto both `nat_mux` and the active
+/// watch-party transport (`HostServer` / `ClientNode`) and sends an initial `SVREL1` registration.
+fn apply_resolved_relay(
+    relay_addr: SocketAddr,
+    room_token: [u8; 16],
+    nat_mux: &Option<NatMux>,
+    party_role: &WatchPartyRole,
+    last_relay_register_sent: &mut Instant,
+) {
+    let route = Some((relay_addr, room_token));
+    if let Some(mux) = nat_mux.as_ref() {
+        mux.set_relay(route);
+        let _ = mux.send_relay_register();
+    }
+    match party_role {
+        WatchPartyRole::Host { server, .. } => server.set_relay(route),
+        WatchPartyRole::Client { client, .. } => client.set_relay(route),
+        WatchPartyRole::None => {}
+    }
+    *last_relay_register_sent = Instant::now();
+}
+
+/// Configures an optional `SVREL1` UDP relay endpoint for `room`.
+///
+/// Literal `ip:port` addresses apply immediately with zero thread overhead; hostnames such as
+/// `relay.example.com:18243` resolve asynchronously on a short-lived `"syncverse-relay-dns"`
+/// thread so playback and UI never stall on DNS.
+#[allow(clippy::too_many_arguments)]
+fn schedule_relay_configuration(
+    relay_addr_opt: Option<&str>,
+    room: &str,
+    nat_mux: &Option<NatMux>,
+    party_role: &WatchPartyRole,
+    relay_dns_gen: &mut u64,
+    relay_dns_in_flight: &mut bool,
+    relay_dns_tx: &Sender<RelayDnsResult>,
+    last_relay_register_sent: &mut Instant,
+) {
+    *relay_dns_gen = relay_dns_gen.wrapping_add(1);
+    *relay_dns_in_flight = false;
+
+    let Some(raw) = relay_addr_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        if let Some(mux) = nat_mux.as_ref() {
+            mux.set_relay(None);
+        }
+        match party_role {
+            WatchPartyRole::Host { server, .. } => server.set_relay(None),
+            WatchPartyRole::Client { client, .. } => client.set_relay(None),
+            WatchPartyRole::None => {}
+        }
+        return;
+    };
+
+    let room_token = room_token_from_room(room);
+    if let Ok(sock_addr) = raw.parse::<SocketAddr>() {
+        apply_resolved_relay(
+            sock_addr,
+            room_token,
+            nat_mux,
+            party_role,
+            last_relay_register_sent,
+        );
+        return;
+    }
+
+    let gen = *relay_dns_gen;
+    let tx = relay_dns_tx.clone();
+    let raw_owned = raw.to_string();
+    *relay_dns_in_flight = true;
+    let _ = thread::Builder::new()
+        .name("syncverse-relay-dns".to_string())
+        .spawn(move || {
+            let result = resolve_socket_addr_prefer_ipv4(&raw_owned);
+            let _ = tx.send(RelayDnsResult {
+                generation: gen,
+                room_token,
+                raw_addr: raw_owned,
+                result,
+            });
+        });
+}
+
+/// Checks whether a shared playlist queue entry (`0x0F`) is available locally via SHA-256 media
+/// fingerprint match, currently loaded file name, cached local playlist items, or a sibling file
+/// in the currently loaded file's parent folder.
+fn check_shared_playlist_item_local(
+    item: &SharedPlaylistItem,
+    current_media_hash: [u8; 32],
+    current_file_name: Option<&str>,
+    current_file_path: Option<&Path>,
+    local_playlist_items: &[(String, u64, [u8; 32])],
+) -> bool {
+    if item.media_hash != [0u8; 32] && item.media_hash == current_media_hash {
+        return true;
+    }
+    let target_base = extract_basename(&item.title);
+    if !target_base.is_empty() {
+        if let Some(cur_name) = current_file_name {
+            if extract_basename(cur_name).eq_ignore_ascii_case(target_base) {
+                return true;
+            }
+        }
+    }
+    for (local_title, _dur, local_hash) in local_playlist_items {
+        if item.media_hash != [0u8; 32] && *local_hash != [0u8; 32] && item.media_hash == *local_hash
+        {
+            return true;
+        }
+        if !target_base.is_empty()
+            && extract_basename(local_title).eq_ignore_ascii_case(target_base)
+        {
+            return true;
+        }
+    }
+    if !target_base.is_empty() {
+        if let Some(parent) = current_file_path.and_then(Path::parent) {
+            if parent.join(target_base).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Runs the background playback worker loop in a dedicated OS thread.
 pub fn run_playback_worker(
     command_rx: Receiver<PlayerCommand>,
@@ -3371,6 +3598,20 @@ fn run_playback_worker_core(
     let mut party_role = WatchPartyRole::None;
     let mut host_peers_awaiting_new_file_ready: HashSet<SocketAddr> = HashSet::new();
     let mut current_audio_generation: u64 = 0;
+    let mut stream_cancel_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let mut pending_relay_addr: Option<String> = None;
+    let mut active_relay_room: Option<String> = None;
+    let mut last_relay_register_sent = Instant::now();
+    let relay_fallback_requested = Arc::new(AtomicBool::new(false));
+    let (connect_dns_tx, connect_dns_rx) = channel::<ConnectDnsResult>();
+    let mut connect_dns_gen: u64 = 0;
+    let mut connect_dns_in_flight: bool = false;
+    let (relay_dns_tx, relay_dns_rx) = channel::<RelayDnsResult>();
+    let mut relay_dns_gen: u64 = 0;
+    let mut relay_dns_in_flight: bool = false;
+    let mut last_emitted_host_locked: bool = false;
+    let mut host_playlist_version: u64 = 0;
+    let mut local_playlist_items: Vec<(String, u64, [u8; 32])> = Vec::new();
 
     while running.load(Ordering::Relaxed) {
         // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
@@ -3383,18 +3624,110 @@ fn run_playback_worker_core(
         for cmd in coalesce_command_batch(command_batch) {
             match cmd {
                 PlayerCommand::OpenFile(path) => {
+                    // Cancel any prior in-flight or active network stream before opening the next target.
+                    stream_cancel_flag.store(true, Ordering::Release);
+                    stream_cancel_flag = Arc::new(AtomicBool::new(false));
+
                     current_audio_generation = current_audio_generation.wrapping_add(1);
                     let _ = audio_tx.send(AudioWorkerCommand::Reset);
                     let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
                     let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                     let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                     let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
-                    match PlaybackSession::open_with_hw(
-                        &path,
-                        &hwdec_config,
-                        &preferred_audio_langs,
-                        &preferred_sub_langs,
-                    ) {
+
+                    let path_str = path.to_string_lossy().into_owned();
+                    let is_stream = is_network_stream_url(&path_str);
+                    let open_result: Option<Result<PlaybackSession, CoreError>> = if is_stream {
+                        if let Err(err) = validate_stream_url(&path_str) {
+                            Some(Err(CoreError::from(err)))
+                        } else {
+                            let cancel = Arc::clone(&stream_cancel_flag);
+                            let open_url_str = path_str.clone();
+                            let (open_tx, open_rx) = channel();
+                            match thread::Builder::new()
+                                .name("syncverse-stream-open".to_string())
+                                .spawn(move || {
+                                    let res = UniversalDemuxer::open_url(&open_url_str, cancel)
+                                        .map_err(CoreError::from);
+                                    let _ = open_tx.send(res);
+                                }) {
+                                Ok(_) => {
+                                    let mut cancelled = false;
+                                    let mut completed: Option<Result<UniversalDemuxer, CoreError>> =
+                                        None;
+                                    loop {
+                                        if !running.load(Ordering::Relaxed) {
+                                            stream_cancel_flag.store(true, Ordering::Release);
+                                            cancelled = true;
+                                            break;
+                                        }
+                                        while let Ok(next_cmd) = command_rx.try_recv() {
+                                            let interrupts = matches!(
+                                                next_cmd,
+                                                PlayerCommand::Stop | PlayerCommand::OpenFile(_)
+                                            );
+                                            deferred_commands.push_back(next_cmd);
+                                            if interrupts {
+                                                stream_cancel_flag.store(true, Ordering::Release);
+                                                cancelled = true;
+                                            }
+                                        }
+                                        if cancelled {
+                                            break;
+                                        }
+                                        match open_rx.recv_timeout(Duration::from_millis(20)) {
+                                            Ok(res) => {
+                                                completed = Some(res);
+                                                break;
+                                            }
+                                            Err(RecvTimeoutError::Timeout) => {}
+                                            Err(RecvTimeoutError::Disconnected) => {
+                                                completed = Some(Err(CoreError::Runtime(
+                                                    "network stream opener exited unexpectedly"
+                                                        .to_string(),
+                                                )));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if cancelled {
+                                        None
+                                    } else {
+                                        completed.map(|demux_res| {
+                                            demux_res.and_then(|demuxer| {
+                                                PlaybackSession::from_demuxer(
+                                                    demuxer,
+                                                    &path,
+                                                    true,
+                                                    &hwdec_config,
+                                                    &preferred_audio_langs,
+                                                    &preferred_sub_langs,
+                                                )
+                                            })
+                                        })
+                                    }
+                                }
+                                Err(e) => Some(Err(CoreError::Runtime(format!(
+                                    "failed to spawn stream opener thread: {e}"
+                                )))),
+                            }
+                        }
+                    } else {
+                        Some(PlaybackSession::open_with_hw_and_cancel(
+                            &path,
+                            &hwdec_config,
+                            &preferred_audio_langs,
+                            &preferred_sub_langs,
+                            Arc::clone(&stream_cancel_flag),
+                        ))
+                    };
+
+                    let Some(open_outcome) = open_result else {
+                        // Aborted by Stop / newer OpenFile / worker shutdown.
+                        break;
+                    };
+
+                    match open_outcome {
                         Ok(mut new_session) => {
                             if let Some(notice) = new_session.fallback_notice.take() {
                                 let _ = event_tx.send(UiEvent::HudNotification {
@@ -3403,6 +3736,7 @@ fn run_playback_worker_core(
                                 });
                             }
                             let dur_ms = new_session.duration_ms;
+                            let is_live = new_session.is_live_stream;
                             let now_ms = worker_start.elapsed().as_millis() as u64;
                             let in_party = !matches!(party_role, WatchPartyRole::None);
                             current_aspect = "auto".to_string();
@@ -3411,7 +3745,10 @@ fn run_playback_worker_core(
                             auto_paused_for_buffering = false;
                             pts_hist.clear();
 
-                            let open_decision = if let Ok(key) = FileKey::from_path(&path) {
+                            let open_decision = if is_stream || is_live {
+                                current_file_key = None;
+                                ResumeDecision::None
+                            } else if let Ok(key) = FileKey::from_path(&path) {
                                 current_file_key = Some(key);
                                 let outcome = resume_tracker.on_open(key, dur_ms, in_party, now_ms);
                                 resume_tracker.set_current_path(&path);
@@ -3453,18 +3790,28 @@ fn run_playback_worker_core(
                                 current_file_key = None;
                                 ResumeDecision::None
                             };
-                            let filename = path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("media")
-                                .to_string();
-                            let file_size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                            current_file_path = Some(path.clone());
+                            let (filename, file_size, media_hash) = if is_stream {
+                                (
+                                    derive_stream_title(&path_str),
+                                    0u64,
+                                    MediaFingerprint::from_stream_url(&path_str, dur_ms).hash,
+                                )
+                            } else {
+                                let name = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("media")
+                                    .to_string();
+                                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                let hash = MediaFingerprint::compute(&path, dur_ms)
+                                    .map(|fp| fp.hash)
+                                    .unwrap_or([0u8; 32]);
+                                (name, size, hash)
+                            };
+                            current_file_path = if is_stream { None } else { Some(path.clone()) };
                             current_file_name = Some(filename.clone());
                             current_file_size = file_size;
-                            current_media_hash = MediaFingerprint::compute(&path, dur_ms)
-                                .map(|fp| fp.hash)
-                                .unwrap_or([0u8; 32]);
+                            current_media_hash = media_hash;
                             local_ready = true;
                             gate_blocked = false;
 
@@ -4080,10 +4427,16 @@ fn run_playback_worker_core(
                             subtitle_delay_ms,
                             &current_aspect,
                         );
-                        resume_tracker.on_pause(current_pts, &mem, now_ms);
+                        if !session
+                            .as_ref()
+                            .is_some_and(|s| s.is_network_stream || s.is_live_stream)
+                        {
+                            resume_tracker.on_pause(current_pts, &mem, now_ms);
+                        }
                     }
                 }
                 PlayerCommand::Stop => {
+                    stream_cancel_flag.store(true, Ordering::Release);
                     let now = Instant::now();
                     let stop_pos_ms = clock.current_pts(now).max(0.0) as u64;
                     let stop_mem = current_file_memory(
@@ -4092,12 +4445,17 @@ fn run_playback_worker_core(
                         subtitle_delay_ms,
                         &current_aspect,
                     );
-                    resume_tracker.on_stop(
-                        stop_pos_ms,
-                        &stop_mem,
-                        false,
-                        worker_start.elapsed().as_millis() as u64,
-                    );
+                    if !session
+                        .as_ref()
+                        .is_some_and(|s| s.is_network_stream || s.is_live_stream)
+                    {
+                        resume_tracker.on_stop(
+                            stop_pos_ms,
+                            &stop_mem,
+                            false,
+                            worker_start.elapsed().as_millis() as u64,
+                        );
+                    }
                     // Drop active session, decoder contexts, file handles, and pooled RGBA frames
                     // immediately so stopping a high-resolution video frees memory right away.
                     session = None;
@@ -4683,6 +5041,8 @@ fn run_playback_worker_core(
                                     {
                                         server.set_host_locked(true);
                                         broadcast_host_room_state(server, room_sequence);
+                                        last_emitted_host_locked = true;
+                                        let _ = event_tx.send(UiEvent::HostLockChanged(true));
                                         let msg = "🔒 DJ Lock enabled: host-only playback control";
                                         let _ = event_tx.send(UiEvent::HudNotification {
                                             text: msg.to_string(),
@@ -4717,6 +5077,8 @@ fn run_playback_worker_core(
                                     {
                                         server.set_host_locked(false);
                                         broadcast_host_room_state(server, room_sequence);
+                                        last_emitted_host_locked = false;
+                                        let _ = event_tx.send(UiEvent::HostLockChanged(false));
                                         let msg =
                                             "🔓 DJ Lock disabled: all peers may control playback";
                                         let _ = event_tx.send(UiEvent::HudNotification {
@@ -5592,11 +5954,10 @@ fn run_playback_worker_core(
                     password,
                     enable_upnp,
                 } => {
-                    #[cfg(target_os = "linux")]
-                    let bind_res = HostServer::bind(format!("[::]:{}", port))
-                        .or_else(|_| HostServer::bind(format!("0.0.0.0:{}", port)));
-                    #[cfg(not(target_os = "linux"))]
-                    let bind_res = HostServer::bind(&format!("0.0.0.0:{}", port));
+                    connect_dns_gen = connect_dns_gen.wrapping_add(1);
+                    connect_dns_in_flight = false;
+                    let relay_for_room = pending_relay_addr.take();
+                    let bind_res = HostServer::bind_dual_stack(port);
 
                     match bind_res {
                         Ok(mut server) => {
@@ -5649,6 +6010,8 @@ fn run_playback_worker_core(
                                 if session.is_some() { Some(current_file_size) } else { None },
                                 local_ready,
                             )]));
+                            last_emitted_host_locked = false;
+                            let _ = event_tx.send(UiEvent::HostLockChanged(false));
 
                             let wall_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -5665,6 +6028,7 @@ fn run_playback_worker_core(
                             );
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
 
+                            let room_for_relay = room.clone();
                             party_role = WatchPartyRole::Host {
                                 server,
                                 _room: room,
@@ -5684,6 +6048,18 @@ fn run_playback_worker_core(
                                 barrier_committed: false,
                                 room_sequence: 1,
                             };
+                            active_relay_room = Some(room_for_relay.clone());
+                            relay_fallback_requested.store(false, Ordering::Release);
+                            schedule_relay_configuration(
+                                relay_for_room.as_deref(),
+                                &room_for_relay,
+                                &nat_mux,
+                                &party_role,
+                                &mut relay_dns_gen,
+                                &mut relay_dns_in_flight,
+                                &relay_dns_tx,
+                                &mut last_relay_register_sent,
+                            );
                             host_peers_awaiting_new_file_ready.clear();
 
                             broadcast_local_peer_status(
@@ -5722,12 +6098,12 @@ fn run_playback_worker_core(
                     username,
                     password,
                 } => {
-                    let target_addr: Option<SocketAddr> = addr
-                        .parse::<SocketAddr>()
-                        .ok()
-                        .or_else(|| addr.to_socket_addrs().ok().and_then(|mut iter| iter.next()));
+                    connect_dns_gen = connect_dns_gen.wrapping_add(1);
+                    let generation = connect_dns_gen;
+                    let relay_for_room = pending_relay_addr.take();
 
-                    if let Some(target) = target_addr {
+                    if let Ok(target) = addr.trim().parse::<SocketAddr>() {
+                        connect_dns_in_flight = false;
                         let client_id = ((SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_millis() as u32)
@@ -5766,7 +6142,10 @@ fn run_playback_worker_core(
                                     if session.is_some() { Some(current_file_size) } else { None },
                                     local_ready,
                                 )]));
+                                last_emitted_host_locked = false;
+                                let _ = event_tx.send(UiEvent::HostLockChanged(false));
 
+                                let room_for_relay = room.clone();
                                 party_role = WatchPartyRole::Client {
                                     client,
                                     _room: room,
@@ -5779,6 +6158,18 @@ fn run_playback_worker_core(
                                     initial_sync_locked: false,
                                     last_pll_update: now,
                                 };
+                                active_relay_room = Some(room_for_relay.clone());
+                                relay_fallback_requested.store(false, Ordering::Release);
+                                schedule_relay_configuration(
+                                    relay_for_room.as_deref(),
+                                    &room_for_relay,
+                                    &nat_mux,
+                                    &party_role,
+                                    &mut relay_dns_gen,
+                                    &mut relay_dns_in_flight,
+                                    &relay_dns_tx,
+                                    &mut last_relay_register_sent,
+                                );
                                 host_peers_awaiting_new_file_ready.clear();
                                 client_initial_connected_announced = false;
                                 client_connect_addr = addr;
@@ -5808,24 +6199,37 @@ fn run_playback_worker_core(
                             }
                         }
                     } else {
-                        eprintln!("[ERROR] Invalid address format: {}", addr);
+                        // Non-blocking off-thread DNS resolution: never stall playback/UI on slow/dead DNS.
                         let _ = event_tx.send(UiEvent::PartyConnectionState {
-                            state: PartyConnectionState::Failed {
-                                reason: PartyFailReason::InvalidAddress,
-                            },
+                            state: PartyConnectionState::Connecting,
                         });
-                        let wall_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let rec = ChatRecord::new_text(
-                            wall_ms,
-                            0,
-                            [0u8; 16],
-                            "System".to_string(),
-                            &format!("❌ Could not resolve address: {}", addr),
-                        );
-                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                        connect_dns_in_flight = true;
+                        let tx = connect_dns_tx.clone();
+                        let addr_clone = addr.clone();
+                        if let Err(e) = thread::Builder::new()
+                            .name("syncverse-connect-dns".to_string())
+                            .spawn(move || {
+                                let result = resolve_socket_addr_prefer_ipv4(&addr_clone);
+                                let _ = tx.send(ConnectDnsResult {
+                                    generation,
+                                    addr: addr_clone,
+                                    room,
+                                    username,
+                                    password,
+                                    relay_addr: relay_for_room,
+                                    result,
+                                });
+                            })
+                        {
+                            connect_dns_in_flight = false;
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Failed {
+                                    reason: PartyFailReason::Socket(format!(
+                                        "failed to spawn DNS resolver: {e}"
+                                    )),
+                                },
+                            });
+                        }
                     }
                 }
                 PlayerCommand::SendReaction(emoji) => {
@@ -5855,6 +6259,13 @@ fn run_playback_worker_core(
                     }
                 }
                 PlayerCommand::DisconnectParty => {
+                    connect_dns_gen = connect_dns_gen.wrapping_add(1);
+                    connect_dns_in_flight = false;
+                    relay_dns_gen = relay_dns_gen.wrapping_add(1);
+                    relay_dns_in_flight = false;
+                    pending_relay_addr = None;
+                    active_relay_room = None;
+                    relay_fallback_requested.store(false, Ordering::Release);
                     match &mut party_role {
                         WatchPartyRole::Client { client, .. } => {
                             client.leave();
@@ -5871,6 +6282,9 @@ fn run_playback_worker_core(
                     host_peers_awaiting_new_file_ready.clear();
                     nat_keepalive = None;
                     nat_mux = None;
+                    last_emitted_host_locked = false;
+                    let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                    let _ = event_tx.send(UiEvent::SharedPlaylistUpdated(Vec::new()));
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
                     let disconnect_now = Instant::now();
                     clock.reanchor(disconnect_now, speed);
@@ -6290,6 +6704,7 @@ fn run_playback_worker_core(
                         Ok(addr) => {
                             if let Some(mux) = nat_mux.clone() {
                                 let tx = event_tx.clone();
+                                let fallback_flag = Arc::clone(&relay_fallback_requested);
                                 thread::spawn(move || {
                                     match mux.punch(addr, &PunchConfig::default()) {
                                         PunchOutcome::Established(a) => {
@@ -6299,10 +6714,19 @@ fn run_playback_worker_core(
                                             });
                                         }
                                         PunchOutcome::Timeout => {
-                                            let _ = tx.send(UiEvent::HudNotification {
-                                                text: "Hole punch timed out; NAT may be symmetric. Use UPnP or port-forwarding.".to_string(),
-                                                timestamp: Instant::now(),
-                                            });
+                                            if mux.relay().is_some() {
+                                                let _ = mux.send_relay_register();
+                                                fallback_flag.store(true, Ordering::Release);
+                                                let _ = tx.send(UiEvent::HudNotification {
+                                                    text: "Hole punch timed out — switched to encrypted UDP relay fallback".to_string(),
+                                                    timestamp: Instant::now(),
+                                                });
+                                            } else {
+                                                let _ = tx.send(UiEvent::HudNotification {
+                                                    text: "Hole punch timed out; NAT may be symmetric. Use UPnP, port-forwarding, or a UDP relay.".to_string(),
+                                                    timestamp: Instant::now(),
+                                                });
+                                            }
                                         }
                                     }
                                 });
@@ -6314,6 +6738,238 @@ fn run_playback_worker_core(
                             }
                         }
                     }
+                }
+                PlayerCommand::SetRelayAddr(addr) => {
+                    let normalized = addr
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    pending_relay_addr = normalized.clone();
+                    if let Some(room) = active_relay_room.clone() {
+                        if party_role.is_active() {
+                            schedule_relay_configuration(
+                                normalized.as_deref(),
+                                &room,
+                                &nat_mux,
+                                &party_role,
+                                &mut relay_dns_gen,
+                                &mut relay_dns_in_flight,
+                                &relay_dns_tx,
+                                &mut last_relay_register_sent,
+                            );
+                        }
+                    }
+                }
+                PlayerCommand::SyncSharedPlaylist {
+                    items,
+                    active_index,
+                } => {
+                    local_playlist_items = items.clone();
+                    if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                        let cur_dur = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
+                        let shared_items: Vec<SharedPlaylistItem> = items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (title, mut duration_ms, mut media_hash))| {
+                                let is_active_or_current = idx == active_index
+                                    || current_file_name.as_deref().is_some_and(|cur| {
+                                        extract_basename(cur)
+                                            .eq_ignore_ascii_case(extract_basename(&title))
+                                    });
+                                if is_active_or_current {
+                                    if duration_ms == 0 {
+                                        duration_ms = cur_dur;
+                                    }
+                                    if media_hash == [0u8; 32] {
+                                        media_hash = current_media_hash;
+                                    }
+                                }
+                                SharedPlaylistItem {
+                                    title,
+                                    duration_ms,
+                                    media_hash,
+                                }
+                            })
+                            .collect();
+                        host_playlist_version = host_playlist_version.saturating_add(1);
+                        let payload = PlaylistStatePayload {
+                            version: host_playlist_version,
+                            active_index: active_index.min(u32::MAX as usize) as u32,
+                            items: shared_items,
+                        };
+                        server.set_shared_playlist(Some(payload));
+                        let _ = server.broadcast_playlist_state();
+                    }
+                }
+            }
+        }
+
+        // 1b. Drain non-blocking off-thread DNS resolutions (ConnectParty & Relay) and
+        // transparent relay fallback triggers without stalling playback or UI.
+        while let Ok(dns_res) = connect_dns_rx.try_recv() {
+            if dns_res.generation != connect_dns_gen {
+                continue;
+            }
+            connect_dns_in_flight = false;
+            match dns_res.result {
+                Ok(target) => {
+                    let client_id = ((SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u32)
+                        .unwrap_or(1))
+                        & 0x7FFFFFFF)
+                        .max(1);
+                    let crypto = dns_res
+                        .password
+                        .as_deref()
+                        .and_then(|pwd| RoomCryptoSession::from_password(&dns_res.room, pwd).ok())
+                        .map(Arc::new);
+                    match ClientNode::bind_for_target(target, client_id) {
+                        Ok(mut client) => {
+                            client.set_crypto(crypto.clone());
+                            if let Ok(mux) = NatMux::from_socket(client.socket()) {
+                                client.set_datagram_interceptor(Some(Box::new(mux.interceptor())));
+                                nat_keepalive =
+                                    Some(mux.start_keepalive(target, KEEPALIVE_INTERVAL));
+                                nat_mux = Some(mux);
+                            }
+                            client.begin_join(&dns_res.username);
+                            let now = Instant::now();
+                            let dur_ms = session.as_ref().map(|s| s.duration_ms);
+                            let _ = event_tx.send(UiEvent::RoomMembersUpdated(vec![
+                                RoomMember::with_media(
+                                    dns_res.username.clone(),
+                                    true,
+                                    false,
+                                    0.0,
+                                    current_file_name.clone(),
+                                    dur_ms,
+                                    if session.is_some() {
+                                        Some(current_file_size)
+                                    } else {
+                                        None
+                                    },
+                                    local_ready,
+                                ),
+                            ]));
+                            last_emitted_host_locked = false;
+                            let _ = event_tx.send(UiEvent::HostLockChanged(false));
+
+                            let room_for_relay = dns_res.room.clone();
+                            party_role = WatchPartyRole::Client {
+                                client,
+                                _room: dns_res.room,
+                                local_username: dns_res.username,
+                                host_username: "Host".to_string(),
+                                last_probe_sent: now,
+                                last_member_update: now,
+                                last_peer_count: 0,
+                                _crypto: crypto,
+                                initial_sync_locked: false,
+                                last_pll_update: now,
+                            };
+                            active_relay_room = Some(room_for_relay.clone());
+                            relay_fallback_requested.store(false, Ordering::Release);
+                            schedule_relay_configuration(
+                                dns_res.relay_addr.as_deref(),
+                                &room_for_relay,
+                                &nat_mux,
+                                &party_role,
+                                &mut relay_dns_gen,
+                                &mut relay_dns_in_flight,
+                                &relay_dns_tx,
+                                &mut last_relay_register_sent,
+                            );
+                            host_peers_awaiting_new_file_ready.clear();
+                            client_initial_connected_announced = false;
+                            client_connect_addr = dns_res.addr;
+                            resume_tracker.set_in_party(true);
+                            pending_resume_pos_ms = None;
+                            auto_paused_for_buffering = false;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[ERROR] Failed to bind ClientNode to {}: {}",
+                                dns_res.addr, e
+                            );
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Failed {
+                                    reason: PartyFailReason::Socket(e.to_string()),
+                                },
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[ERROR] Could not resolve address {}: {}", dns_res.addr, err);
+                    let _ = event_tx.send(UiEvent::PartyConnectionState {
+                        state: PartyConnectionState::Failed {
+                            reason: PartyFailReason::InvalidAddress,
+                        },
+                    });
+                    let wall_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let rec = ChatRecord::new_text(
+                        wall_ms,
+                        0,
+                        [0u8; 16],
+                        "System".to_string(),
+                        &format!("❌ Could not resolve address: {}", dns_res.addr),
+                    );
+                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                }
+            }
+        }
+
+        while let Ok(relay_res) = relay_dns_rx.try_recv() {
+            if relay_res.generation != relay_dns_gen {
+                continue;
+            }
+            relay_dns_in_flight = false;
+            match relay_res.result {
+                Ok(relay_sock_addr) => {
+                    apply_resolved_relay(
+                        relay_sock_addr,
+                        relay_res.room_token,
+                        &nat_mux,
+                        &party_role,
+                        &mut last_relay_register_sent,
+                    );
+                }
+                Err(err) => {
+                    let _ = event_tx.send(UiEvent::HudNotification {
+                        text: format!(
+                            "Could not resolve relay server '{}': {}",
+                            relay_res.raw_addr, err
+                        ),
+                        timestamp: Instant::now(),
+                    });
+                }
+            }
+        }
+
+        if relay_fallback_requested.swap(false, Ordering::AcqRel) {
+            if let Some(mux) = nat_mux.as_ref() {
+                if mux.relay().is_some() {
+                    let _ = mux.send_relay_register();
+                    match &party_role {
+                        WatchPartyRole::Host { server, .. } => server.set_relay_active(true),
+                        WatchPartyRole::Client { client, .. } => client.set_relay_active(true),
+                        WatchPartyRole::None => {}
+                    }
+                }
+            }
+        }
+
+        // Periodically refresh SVREL1 relay registration every 25s (well inside 120s idle TTL).
+        if party_role.is_active()
+            && last_relay_register_sent.elapsed() >= Duration::from_secs(25)
+        {
+            if let Some(mux) = nat_mux.as_ref() {
+                if mux.relay().is_some() {
+                    let _ = mux.send_relay_register();
+                    last_relay_register_sent = Instant::now();
                 }
             }
         }
@@ -7243,6 +7899,39 @@ fn run_playback_worker_core(
                                         reset_party_to_none = true;
                                     }
                                 }
+                            } else if r == ConnectFailReason::Timeout
+                                && !client.is_relay_active()
+                                && nat_mux.as_ref().and_then(|m| m.relay()).is_some()
+                            {
+                                // Transparent automatic fallback to SVREL1 encrypted UDP relay
+                                // when direct UDP handshake times out (e.g. Symmetric NAT / CGNAT).
+                                client.set_relay_active(true);
+                                if let Some(mux) = nat_mux.as_ref() {
+                                    let _ = mux.send_relay_register();
+                                    last_relay_register_sent = now_conn;
+                                }
+                                client.begin_join(local_username);
+                                let msg =
+                                    "🔄 Direct UDP timed out — falling back to encrypted UDP relay";
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: msg.to_string(),
+                                    timestamp: now_conn,
+                                });
+                                let wall_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let rec = ChatRecord::new_text(
+                                    wall_ms,
+                                    clock.current_pts(now_conn).max(0.0) as u64,
+                                    [0u8; 16],
+                                    "System".to_string(),
+                                    msg,
+                                );
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                    state: PartyConnectionState::Connecting,
+                                });
                             } else {
                                 let reason = match r {
                                     ConnectFailReason::Timeout => PartyFailReason::HandshakeTimeout,
@@ -7527,6 +8216,13 @@ fn run_playback_worker_core(
                     host_peers_awaiting_new_file_ready.clear();
                     nat_keepalive = None;
                     nat_mux = None;
+                    active_relay_room = None;
+                    relay_dns_gen = relay_dns_gen.wrapping_add(1);
+                    relay_dns_in_flight = false;
+                    relay_fallback_requested.store(false, Ordering::Release);
+                    last_emitted_host_locked = false;
+                    let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                    let _ = event_tx.send(UiEvent::SharedPlaylistUpdated(Vec::new()));
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
                     let disconnect_now = Instant::now();
                     clock.reanchor(disconnect_now, speed);
@@ -7666,6 +8362,33 @@ fn run_playback_worker_core(
                         emoji: reaction.emoji,
                         username: reaction.username,
                     });
+                }
+
+                // Propagate Host DJ-lock state transitions to the sidebar UI.
+                let host_locked_now = client.is_host_locked();
+                if host_locked_now != last_emitted_host_locked {
+                    last_emitted_host_locked = host_locked_now;
+                    let _ = event_tx.send(UiEvent::HostLockChanged(host_locked_now));
+                }
+
+                // Process synchronized shared playlist queue (`0x0F`) updates from Host.
+                for playlist in client.poll_playlist_states() {
+                    did_work = true;
+                    let entries: Vec<(String, u64, bool)> = playlist
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let found_locally = check_shared_playlist_item_local(
+                                item,
+                                current_media_hash,
+                                current_file_name.as_deref(),
+                                current_file_path.as_deref(),
+                                &local_playlist_items,
+                            );
+                            (item.title.clone(), item.duration_ms, found_locally)
+                        })
+                        .collect();
+                    let _ = event_tx.send(UiEvent::SharedPlaylistUpdated(entries));
                 }
 
                 let now = Instant::now();
@@ -8240,7 +8963,10 @@ fn run_playback_worker_core(
             last_published_snapshot = snap;
             exchange.publish(snap);
 
-            if session.is_some() {
+            if session
+                .as_ref()
+                .is_some_and(|s| !s.is_network_stream && !s.is_live_stream)
+            {
                 let tick_mem = current_file_memory(
                     &session,
                     audio_delay_ms,
@@ -8267,8 +8993,11 @@ fn run_playback_worker_core(
         // 5. Event-driven wait when idle so CPU/battery draw drops to near zero while UI commands wake instantaneously
         if !did_work && deferred_commands.is_empty() {
             let in_party = !matches!(party_role, WatchPartyRole::None);
-            let idle_timeout =
+            let mut idle_timeout =
                 compute_playback_idle_timeout(clock.is_playing(), session.is_some(), in_party);
+            if connect_dns_in_flight || relay_dns_in_flight {
+                idle_timeout = idle_timeout.min(Duration::from_millis(20));
+            }
             match command_rx.recv_timeout(idle_timeout) {
                 Ok(cmd) => deferred_commands.push_back(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -8281,6 +9010,9 @@ fn run_playback_worker_core(
             }
         }
     }
+
+    // Abort any active or in-flight network stream immediately on worker shutdown.
+    stream_cancel_flag.store(true, Ordering::Release);
 
     // Cleanly leave/close watch party on worker exit.
     match &mut party_role {
@@ -8306,12 +9038,17 @@ fn run_playback_worker_core(
         subtitle_delay_ms,
         &current_aspect,
     );
-    resume_tracker.on_stop(
-        exit_pos_ms,
-        &exit_mem,
-        false,
-        worker_start.elapsed().as_millis() as u64,
-    );
+    if !session
+        .as_ref()
+        .is_some_and(|s| s.is_network_stream || s.is_live_stream)
+    {
+        resume_tracker.on_stop(
+            exit_pos_ms,
+            &exit_mem,
+            false,
+            worker_start.elapsed().as_millis() as u64,
+        );
+    }
     if let Some(ref dirs) = user_dirs {
         let mut s = Settings::load(&dirs.settings_path());
         s.set_bool(keys::REMEMBER_SETTINGS, remember_settings);

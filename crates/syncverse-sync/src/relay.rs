@@ -343,6 +343,12 @@ impl RelayServer {
     /// Binds a non-blocking UDP socket on `addr` and initializes a new [`RelayServer`].
     pub fn bind(addr: SocketAddr, config: RelayConfig) -> Result<Self, RelayError> {
         let socket = UdpSocket::bind(addr)?;
+        Self::from_socket(socket, config)
+    }
+
+    /// Initializes a new [`RelayServer`] from an already-bound `UdpSocket`, switching it
+    /// into non-blocking mode.
+    pub fn from_socket(socket: UdpSocket, config: RelayConfig) -> Result<Self, RelayError> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
@@ -351,6 +357,13 @@ impl RelayServer {
             peer_buckets: HashMap::new(),
             stats: RelayStats::default(),
         })
+    }
+
+    /// Binds a dual-stack UDP socket on `port` via [`crate::transport::bind_dual_stack_udp`]
+    /// and initializes a new [`RelayServer`].
+    pub fn bind_dual_stack(port: u16, config: RelayConfig) -> Result<Self, RelayError> {
+        let socket = crate::transport::bind_dual_stack_udp(port)?;
+        Self::from_socket(socket, config)
     }
 
     /// Returns the local UDP socket address this relay is bound to.

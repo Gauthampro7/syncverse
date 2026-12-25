@@ -45,10 +45,13 @@ pub use relay::{
     RELAY_HEADER_LEN, RELAY_MAGIC,
 };
 pub use timeline::RoomState;
-pub use transport::{ClientNode, ClientSession, HostMediaInfo, HostServer, UdpSyncTransport};
+pub use transport::{
+    bind_dual_stack_udp, ClientNode, ClientSession, HostMediaInfo, HostServer, UdpSyncTransport,
+};
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
 pub use wire::{
     ChatMessagePayload, HostHandoffPayload, PacketPayload, PacketType, PeerControlAction,
-    PeerControlPayload, PeerStatusPayload, PollStatePayload, ReactionPayload, WirePacket,
-    ROOM_STATE_FLAG_HOST_LOCKED, ROOM_STATE_FLAG_PAUSED,
+    PeerControlPayload, PeerStatusPayload, PlaylistStatePayload, PollStatePayload,
+    ReactionPayload, SharedPlaylistItem, WirePacket, ROOM_STATE_FLAG_HOST_LOCKED,
+    ROOM_STATE_FLAG_PAUSED,
 };

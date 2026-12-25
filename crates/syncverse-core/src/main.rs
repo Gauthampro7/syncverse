@@ -214,7 +214,7 @@ fn should_attach_parent_console(args: &[String]) -> bool {
     }
     match args[1].as_str() {
         "--help" | "-h" | "help" | "version" | "--version" | "-v" | "-V" | "verify"
-        | "diagnose" | "--diagnose" | "inspect" | "play" | "party" | "chat" => true,
+        | "diagnose" | "--diagnose" | "inspect" | "play" | "party" | "relay" | "chat" => true,
         first if !first.starts_with('-') || is_play_option_flag(first) => {
             match parse_play_args(&args[1..]) {
                 Ok(opts) => opts.ticks.is_some() || opts.force_terminal,
@@ -359,6 +359,18 @@ fn main() {
                 }
             };
             run_party_mode(options);
+        }
+        "relay" => {
+            let relay_args = if args.len() >= 2 { &args[2..] } else { &[] };
+            let options = match parse_relay_args(relay_args) {
+                Ok(o) => o,
+                Err(msg) => {
+                    eprintln!("[ERROR] {msg}");
+                    eprintln!("{}", format_relay_usage(false));
+                    std::process::exit(1);
+                }
+            };
+            run_relay_command(options);
         }
         "chat" => {
             let subcmd = if args.len() >= 3 {
@@ -505,6 +517,7 @@ fn format_usage(use_color: bool) -> String {
   {g}play{r} [OPTIONS] [FILE...]       Launch desktop player (or headless/terminal mode) and queue files
   {g}inspect{r} <FILE>                 Demux container headers, track inventory, and timescale metadata
   {g}party{r} [host|connect]           Run long-distance watch-party sync with NTP filter & PI PLL
+  {g}relay{r} [OPTIONS]                Run an opaque-E2EE SVREL1 UDP relay server for CGNAT/Symmetric NAT
   {g}chat{r} [demo|log|query|export]   Interact with or export the local 0xAA55 binary chat log
   {g}diagnose{r}                       Print Markdown system diagnostics (HW decode, audio, display) (--diagnose)
   {g}verify{r}                         Run the Pi Framework Intent Verification Harness
@@ -524,6 +537,7 @@ fn format_usage(use_color: bool) -> String {
   syncverse play synthetic-mkv --headless --ticks 10
   syncverse inspect video.mkv
   syncverse party host --port 18242
+  syncverse relay --bind :18243 --max-rooms 256 --max-peers 32
   syncverse chat export transcript.md
   syncverse diagnose
   syncverse verify
@@ -1176,6 +1190,231 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
     }
 }
 
+/// Default UDP port for the standalone `SVREL1` opaque-E2EE relay server.
+const DEFAULT_RELAY_PORT: u16 = 18243;
+
+/// Parsed CLI options for the `syncverse relay` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayCliOptions {
+    /// Optional explicit bind address (`[::]:PORT`, `0.0.0.0:PORT`, `127.0.0.1:PORT`, or `:PORT`).
+    /// When `None`, binds dual-stack port [`DEFAULT_RELAY_PORT`] (`18243`).
+    pub bind: Option<String>,
+    /// Maximum number of concurrent active rooms tracked by the relay.
+    pub max_rooms: usize,
+    /// Maximum number of concurrent peers allowed per room.
+    pub max_peers: usize,
+    /// When `true`, print relay subcommand usage and exit 0.
+    pub show_help: bool,
+}
+
+impl Default for RelayCliOptions {
+    fn default() -> Self {
+        let defaults = syncverse_sync::RelayConfig::default();
+        Self {
+            bind: None,
+            max_rooms: defaults.max_rooms,
+            max_peers: defaults.max_peers_per_room,
+            show_help: false,
+        }
+    }
+}
+
+/// Strictly parses CLI arguments for `syncverse relay`.
+pub fn parse_relay_args(args: &[String]) -> Result<RelayCliOptions, String> {
+    let mut opts = RelayCliOptions::default();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        match arg.as_str() {
+            "--help" | "-h" => {
+                opts.show_help = true;
+                return Ok(opts);
+            }
+            "--bind" => {
+                if i + 1 >= args.len() {
+                    return Err(
+                        "Missing value for '--bind' (expected [::]:PORT, 0.0.0.0:PORT, or :PORT)."
+                            .into(),
+                    );
+                }
+                opts.bind = Some(validate_relay_bind_spec(&args[i + 1])?);
+                i += 2;
+            }
+            "--max-rooms" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for '--max-rooms' (expected a positive integer).".into());
+                }
+                opts.max_rooms = parse_positive_usize("--max-rooms", &args[i + 1])?;
+                i += 2;
+            }
+            "--max-peers" => {
+                if i + 1 >= args.len() {
+                    return Err("Missing value for '--max-peers' (expected a positive integer).".into());
+                }
+                opts.max_peers = parse_positive_usize("--max-peers", &args[i + 1])?;
+                i += 2;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--bind=") {
+                    opts.bind = Some(validate_relay_bind_spec(val)?);
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--max-rooms=") {
+                    opts.max_rooms = parse_positive_usize("--max-rooms", val)?;
+                    i += 1;
+                } else if let Some(val) = other.strip_prefix("--max-peers=") {
+                    opts.max_peers = parse_positive_usize("--max-peers", val)?;
+                    i += 1;
+                } else {
+                    return Err(format!(
+                        "Unknown argument '{}' for 'relay'. Run 'syncverse relay --help' for usage.",
+                        other
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(opts)
+}
+
+fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(format!(
+            "Invalid value '{}' for '{}' (expected a positive integer).",
+            raw, flag
+        )),
+    }
+}
+
+fn validate_relay_bind_spec(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty '--bind' value (expected [::]:PORT, 0.0.0.0:PORT, or :PORT).".into());
+    }
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        let _: u16 = port_str.parse().map_err(|_| {
+            format!(
+                "Invalid port '{}' in '--bind {}' (expected 0..=65535).",
+                port_str, trimmed
+            )
+        })?;
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.parse::<std::net::SocketAddr>().is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "Invalid '--bind' address '{}' (expected [::]:PORT, 0.0.0.0:PORT, or :PORT).",
+        trimmed
+    ))
+}
+
+fn bind_relay_socket(bind_spec: Option<&str>) -> std::io::Result<std::net::UdpSocket> {
+    match bind_spec {
+        None => syncverse_sync::transport::bind_dual_stack_udp(DEFAULT_RELAY_PORT),
+        Some(spec) => {
+            if let Some(port_str) = spec.strip_prefix(':') {
+                let port: u16 = port_str.parse().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid relay port: {port_str}"),
+                    )
+                })?;
+                syncverse_sync::transport::bind_dual_stack_udp(port)
+            } else {
+                let addr: std::net::SocketAddr = spec.parse().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid relay socket address: {spec}"),
+                    )
+                })?;
+                std::net::UdpSocket::bind(addr)
+            }
+        }
+    }
+}
+
+/// Formats usage instructions for `syncverse relay`.
+pub fn format_relay_usage(use_color: bool) -> String {
+    let (b, c, r) = if use_color {
+        ("\x1b[1m", "\x1b[36m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+    format!(
+        "\
+{b}USAGE:{r}
+  syncverse relay [OPTIONS]
+
+{b}DESCRIPTION:{r}
+  Run a lightweight, untrusted opaque-E2EE (SVREL1) UDP relay server so watch-party
+  peers behind Symmetric NAT or CGNAT can connect while keeping ChaCha20-Poly1305
+  room payloads end-to-end encrypted.
+
+{b}OPTIONS:{r}
+  {c}--bind <ADDR>{r}        UDP bind address ([::]:PORT, 0.0.0.0:PORT, or :PORT; default dual-stack :18243)
+  {c}--max-rooms <N>{r}      Maximum concurrent active rooms (default: 256)
+  {c}--max-peers <N>{r}      Maximum concurrent peers per room (default: 32)
+  {c}-h, --help{r}           Display this help message and exit
+"
+    )
+}
+
+/// Executes the `syncverse relay` subcommand.
+fn run_relay_command(opts: RelayCliOptions) {
+    if opts.show_help {
+        print!("{}", format_relay_usage(stdout_supports_color()));
+        return;
+    }
+
+    let socket = match bind_relay_socket(opts.bind.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[ERROR] Failed to bind relay UDP socket: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let config = syncverse_sync::RelayConfig {
+        max_rooms: opts.max_rooms,
+        max_peers_per_room: opts.max_peers,
+        ..syncverse_sync::RelayConfig::default()
+    };
+
+    let mut server = match syncverse_sync::RelayServer::from_socket(socket, config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[ERROR] Failed to initialize SVREL1 relay server: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let bound_addr = server
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| format!(":{DEFAULT_RELAY_PORT}"));
+
+    if stdout_supports_color() {
+        println!(
+            "\x1b[1;36m[RELAY]\x1b[0m Syncverse SVREL1 opaque-E2EE UDP relay listening on \x1b[1;32m{bound_addr}\x1b[0m (max_rooms={}, max_peers={})",
+            config.max_rooms, config.max_peers_per_room
+        );
+    } else {
+        println!(
+            "[RELAY] Syncverse SVREL1 opaque-E2EE UDP relay listening on {bound_addr} (max_rooms={}, max_peers={})",
+            config.max_rooms, config.max_peers_per_room
+        );
+    }
+
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Err(e) = server.run_until(&running) {
+        eprintln!("[ERROR] Relay server stopped with error: {e}");
+        std::process::exit(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,6 +1539,7 @@ mod tests {
             &["syncverse.exe", "inspect", "synthetic-mkv"][..],
             &["syncverse.exe", "play", "movie.mkv"][..],
             &["syncverse.exe", "party", "host"][..],
+            &["syncverse.exe", "relay", "--help"][..],
             &["syncverse.exe", "chat", "demo"][..],
             &["syncverse.exe", "movie.mkv", "--headless"][..],
             &["syncverse.exe", "--ticks", "5"][..],
@@ -1311,5 +1551,48 @@ mod tests {
                 "expected CLI args {cli_args:?} to request parent console attachment"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_relay_args_and_usage() {
+        let def = parse_relay_args(&[]).expect("default relay args must parse");
+        assert_eq!(def.bind, None);
+        assert_eq!(def.max_rooms, 256);
+        assert_eq!(def.max_peers, 32);
+        assert!(!def.show_help);
+
+        let help = parse_relay_args(&s(&["--help"])).unwrap();
+        assert!(help.show_help);
+        let short_help = parse_relay_args(&s(&["-h"])).unwrap();
+        assert!(short_help.show_help);
+
+        let custom = parse_relay_args(&s(&[
+            "--bind",
+            ":19243",
+            "--max-rooms=64",
+            "--max-peers",
+            "16",
+        ]))
+        .unwrap();
+        assert_eq!(custom.bind.as_deref(), Some(":19243"));
+        assert_eq!(custom.max_rooms, 64);
+        assert_eq!(custom.max_peers, 16);
+
+        let v6 = parse_relay_args(&s(&["--bind=[::]:18243"])).unwrap();
+        assert_eq!(v6.bind.as_deref(), Some("[::]:18243"));
+
+        // Invalid flags & values must error cleanly
+        assert!(parse_relay_args(&s(&["--bind", "not-an-addr"])).is_err());
+        assert!(parse_relay_args(&s(&["--bind", ":99999"])).is_err());
+        assert!(parse_relay_args(&s(&["--max-rooms", "0"])).is_err());
+        assert!(parse_relay_args(&s(&["--max-peers=0"])).is_err());
+        assert!(parse_relay_args(&s(&["--unknown"])).is_err());
+
+        let usage = format_usage(false);
+        assert!(usage.contains("relay"));
+        let relay_usage = format_relay_usage(false);
+        assert!(relay_usage.contains("--bind"));
+        assert!(relay_usage.contains("--max-rooms"));
+        assert!(relay_usage.contains("--max-peers"));
     }
 }
