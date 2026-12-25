@@ -1,10 +1,10 @@
 //! Shareable `syncverse://` room invite code encoder and decoder.
 //!
 //! Format:
-//! `syncverse://<host>:<port>/<percent-encoded-room>[?pw=<percent-encoded-password>]`
+//! `syncverse://<host>:<port>/<percent-encoded-room>[?pw=<percent-encoded-password>][&relay=<host:port>]`
 //!
 //! IPv6 hosts are enclosed in square brackets:
-//! `syncverse://[2001:db8::1]:7777/movie-night?pw=secret`
+//! `syncverse://[2001:db8::1]:7777/movie-night?pw=secret&relay=relay.example.com:7778`
 
 use std::fmt;
 use std::str::FromStr;
@@ -38,7 +38,7 @@ pub enum InviteError {
 }
 
 /// Decoded watch-party room invite link.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RoomInvite {
     /// Hostname, IPv4 address, or IPv6 address (without surrounding brackets).
     pub host: String,
@@ -48,6 +48,8 @@ pub struct RoomInvite {
     pub room: String,
     /// Optional room password for ChaCha20-Poly1305 AEAD encryption.
     pub password: Option<String>,
+    /// Optional fallback UDP relay endpoint (`host:port` or `[ipv6]:port`).
+    pub relay: Option<String>,
 }
 
 impl RoomInvite {
@@ -63,7 +65,18 @@ impl RoomInvite {
             port,
             room: room.into(),
             password: password.filter(|p| !p.is_empty()),
+            relay: None,
         }
+    }
+
+    /// Attaches an optional UDP relay endpoint (`host:port` or `[ipv6]:port`) to this invite.
+    ///
+    /// Empty or whitespace-only values are normalized to `None`.
+    pub fn with_relay(mut self, relay: Option<String>) -> Self {
+        self.relay = relay
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        self
     }
 
     /// Encodes this invite as a shareable `syncverse://` URI string.
@@ -74,17 +87,25 @@ impl RoomInvite {
             self.host.clone()
         };
         let encoded_room = percent_encode(&self.room);
-        match &self.password {
-            Some(pw) if !pw.is_empty() => format!(
-                "{}{}:{}/{}?pw={}",
-                INVITE_SCHEME,
-                host_part,
-                self.port,
-                encoded_room,
-                percent_encode(pw)
-            ),
-            _ => format!("{}{}:{}/{}", INVITE_SCHEME, host_part, self.port, encoded_room),
+        let mut uri = format!("{}{}:{}/{}", INVITE_SCHEME, host_part, self.port, encoded_room);
+
+        let mut query_parts: Vec<String> = Vec::with_capacity(2);
+        if let Some(pw) = &self.password {
+            if !pw.is_empty() {
+                query_parts.push(format!("pw={}", percent_encode(pw)));
+            }
         }
+        if let Some(relay) = &self.relay {
+            let trimmed = relay.trim();
+            if !trimmed.is_empty() {
+                query_parts.push(format!("relay={}", percent_encode_relay(trimmed)));
+            }
+        }
+        if !query_parts.is_empty() {
+            uri.push('?');
+            uri.push_str(&query_parts.join("&"));
+        }
+        uri
     }
 
     /// Decodes a `syncverse://` invite URI string into a [`RoomInvite`].
@@ -136,14 +157,25 @@ impl RoomInvite {
         }
 
         let mut password = None;
+        let mut relay = None;
         if let Some(query) = raw_query {
             for pair in query.split('&') {
                 if let Some((k, v)) = pair.split_once('=') {
-                    if k == "pw" {
-                        let decoded_pw = percent_decode(v)?;
-                        if !decoded_pw.is_empty() {
-                            password = Some(decoded_pw);
+                    match k {
+                        "pw" => {
+                            let decoded_pw = percent_decode(v)?;
+                            if !decoded_pw.is_empty() {
+                                password = Some(decoded_pw);
+                            }
                         }
+                        "relay" => {
+                            let decoded_relay = percent_decode(v)?;
+                            let trimmed = decoded_relay.trim();
+                            if !trimmed.is_empty() {
+                                relay = Some(trimmed.to_string());
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -154,6 +186,7 @@ impl RoomInvite {
             port,
             room,
             password,
+            relay,
         })
     }
 }
@@ -174,9 +207,23 @@ impl FromStr for RoomInvite {
 
 /// Percent-encodes bytes outside RFC 3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`).
 fn percent_encode(input: &str) -> String {
+    percent_encode_with(input, false)
+}
+
+/// Percent-encodes a relay endpoint query value, preserving `:` (allowed unencoded in
+/// RFC 3986 query components) so `host:port` remains human-readable while special
+/// characters (`&`, `=`, `?`, `%`, brackets, spaces) are safely percent-encoded.
+fn percent_encode_relay(input: &str) -> String {
+    percent_encode_with(input, true)
+}
+
+fn percent_encode_with(input: &str, allow_colon: bool) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~')
+            || (allow_colon && b == b':')
+        {
             out.push(b as char);
         } else {
             const HEX: &[u8; 16] = b"0123456789ABCDEF";

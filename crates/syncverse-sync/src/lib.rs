@@ -15,6 +15,7 @@ pub mod migration;
 pub mod nat;
 pub mod ntp;
 pub mod pll;
+pub mod relay;
 pub mod timeline;
 pub mod stun;
 pub mod transport;
@@ -38,6 +39,11 @@ pub use nat::*;
 #[allow(unused_imports)] // scaffold: module is empty until the NAT work package lands
 pub use stun::*;
 pub use pll::{PllCorrection, PllSpeedController, PllZone};
+pub use relay::{
+    looks_like_relay, room_token_from_room, RelayClient, RelayConfig, RelayError, RelayFrame,
+    RelayFrameKind, RelayServer, RelayStats, RELAY_FLAG_DATA, RELAY_FLAG_REGISTER,
+    RELAY_HEADER_LEN, RELAY_MAGIC,
+};
 pub use timeline::RoomState;
 pub use transport::{ClientNode, ClientSession, HostMediaInfo, HostServer, UdpSyncTransport};
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
