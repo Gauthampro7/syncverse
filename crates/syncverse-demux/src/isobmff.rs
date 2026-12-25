@@ -232,16 +232,31 @@ impl SampleTableResolver {
             return (Vec::new(), Vec::new());
         }
 
+        // Guard against adversarial RLE `stts`/`ctts` counts (e.g. u32::MAX) causing
+        // multi-gigabyte OOM or CPU hang during sample timing expansion.
+        const MAX_COMPUTED_SAMPLES: usize = 10_000_000;
+        let declared_total = self.total_samples().min(MAX_COMPUTED_SAMPLES);
+        let stts_cap = if declared_total > 0 {
+            declared_total
+        } else {
+            1_000_000
+        };
+
         let mut dts_ticks = Vec::new();
         let mut curr_dts = 0u64;
         for &(count, delta) in &self.stts {
-            for _ in 0..count {
+            let remaining = stts_cap.saturating_sub(dts_ticks.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = (count as usize).min(remaining);
+            for _ in 0..take {
                 dts_ticks.push(curr_dts);
                 curr_dts = curr_dts.saturating_add(delta as u64);
             }
         }
 
-        let total = self.total_samples().max(dts_ticks.len());
+        let total = declared_total.max(dts_ticks.len()).min(MAX_COMPUTED_SAMPLES);
         while dts_ticks.len() < total {
             dts_ticks.push(curr_dts);
         }
@@ -250,7 +265,12 @@ impl SampleTableResolver {
         if !self.ctts.is_empty() {
             let mut ctts_unrolled = Vec::with_capacity(total);
             for &(count, offset) in &self.ctts {
-                for _ in 0..count {
+                let remaining = total.saturating_sub(ctts_unrolled.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = (count as usize).min(remaining);
+                for _ in 0..take {
                     ctts_unrolled.push(offset);
                 }
             }
@@ -803,9 +823,11 @@ impl IsoBmffDemuxer {
                                             }
                                         }
                                         b"stss" if s_body.len() >= 8 => {
-                                            let count = u32::from_be_bytes([
+                                            let max_entries = (s_body.len() - 8) / 4;
+                                            let count = (u32::from_be_bytes([
                                                 s_body[4], s_body[5], s_body[6], s_body[7],
-                                            ]) as usize;
+                                            ]) as usize)
+                                                .min(max_entries);
                                             let mut pos = 8;
                                             let mut entries = Vec::with_capacity(count);
                                             for _ in 0..count {
