@@ -483,6 +483,117 @@ pub fn parse_vote_command(input: &str) -> Option<Result<usize, ChatError>> {
     Some(Ok(one_based - 1))
 }
 
+/// Parses a `/poll close` command (case-insensitive).
+///
+/// Returns `true` when `input` requests closing the active watch-party poll.
+pub fn parse_poll_close_command(input: &str) -> bool {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    let mut parts = trimmed[1..].split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return false;
+    };
+    let Some(sub) = parts.next() else {
+        return false;
+    };
+    cmd.eq_ignore_ascii_case("poll") && sub.eq_ignore_ascii_case("close") && parts.next().is_none()
+}
+
+/// Parses a `/transfer-host <user>` command for voluntary watch-party host handoff.
+///
+/// Returns:
+/// - `None` if `input` is not a `/transfer-host` command.
+/// - `Some(Ok(username))` when a non-empty target username is provided.
+/// - `Some(Err(ChatError::InvalidCommand(_)))` when the target username is missing.
+pub fn parse_transfer_host_command(input: &str) -> Option<Result<String, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let after_slash = trimmed[1..].trim_start();
+    let mut parts = after_slash.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("transfer-host") {
+        return None;
+    }
+    let rest = after_slash[cmd.len()..].trim().trim_matches('"').trim();
+    if rest.is_empty() {
+        return Some(Err(ChatError::InvalidCommand(
+            "/transfer-host requires a target username (e.g. /transfer-host Alice)".into(),
+        )));
+    }
+    Some(Ok(rest.to_string()))
+}
+
+/// Action parsed from a `/dj` host playback-control lock command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DjCommand {
+    /// Query current DJ lock status (`/dj`).
+    Status,
+    /// Enable host-only / DJ playback control lock (`/dj on`).
+    Enable,
+    /// Disable host-only / DJ playback control lock (`/dj off`).
+    Disable,
+    /// Grant playback control permission to a username (`/dj allow <user>`).
+    Allow(String),
+    /// Revoke playback control permission from a username (`/dj deny <user>`).
+    Deny(String),
+}
+
+/// Parses a `/dj [on|off|allow <user>|deny <user>]` command.
+///
+/// Returns `None` if `input` is not a `/dj` command, `Some(Ok(DjCommand))` for valid usage,
+/// or `Some(Err(ChatError::InvalidCommand(_)))` for invalid arguments.
+pub fn parse_dj_command(input: &str) -> Option<Result<DjCommand, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let after_slash = trimmed[1..].trim_start();
+    let mut parts = after_slash.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("dj") {
+        return None;
+    }
+    let Some(sub) = parts.next() else {
+        return Some(Ok(DjCommand::Status));
+    };
+    let sub_lower = sub.to_lowercase();
+    match sub_lower.as_str() {
+        "on" | "lock" | "enable" => Some(Ok(DjCommand::Enable)),
+        "off" | "unlock" | "disable" => Some(Ok(DjCommand::Disable)),
+        "allow" | "add" => {
+            let user_rest: Vec<&str> = parts.collect();
+            let user = user_rest.join(" ").trim_matches('"').trim().to_string();
+            if user.is_empty() {
+                Some(Err(ChatError::InvalidCommand(
+                    "/dj allow requires a username (e.g. /dj allow Alice)".into(),
+                )))
+            } else {
+                Some(Ok(DjCommand::Allow(user)))
+            }
+        }
+        "deny" | "remove" | "revoke" => {
+            let user_rest: Vec<&str> = parts.collect();
+            let user = user_rest.join(" ").trim_matches('"').trim().to_string();
+            if user.is_empty() {
+                Some(Err(ChatError::InvalidCommand(
+                    "/dj deny requires a username (e.g. /dj deny Alice)".into(),
+                )))
+            } else {
+                Some(Ok(DjCommand::Deny(user)))
+            }
+        }
+        "status" => Some(Ok(DjCommand::Status)),
+        other => Some(Err(ChatError::InvalidCommand(format!(
+            "invalid /dj argument: {} (expected on, off, allow <user>, or deny <user>)",
+            other
+        )))),
+    }
+}
+
 /// Parses an `/export [md|json]` slash command into its [`ExportFormat`].
 ///
 /// Returns:
@@ -674,8 +785,10 @@ pub fn format_help(command: Option<&str>) -> String {
         Some("seek") => "📖 /seek <time>\nSeek presentation to target timestamp.\nExamples: /seek 01:23:45, /seek 14:30, /seek +15s, /seek -10s".to_string(),
         Some("bookmark") => "📖 /bookmark [label]\nCreates a timestamped bookmark on the timeline.\nExample: /bookmark Opening Theme".to_string(),
         Some("clip") => "📖 /clip <start> <end> [label]\nDefines a clipped highlight interval.\nExample: /clip 01:00 02:30 Epic Battle".to_string(),
-        Some("poll") => "📖 /poll <question> | <opt1> | <opt2> ...\nStarts an interactive watch-party room poll.\nExample: /poll Favorite Character? | Alice | Bob".to_string(),
+        Some("poll") => "📖 /poll <question> | <opt1> | <opt2> ...\nStarts an interactive watch-party room poll, or /poll close to lock voting and show final results.\nExample: /poll Favorite Character? | Alice | Bob".to_string(),
         Some("vote") => "📖 /vote <number>\nCasts or updates your vote on the active room poll (1-based option number).\nExample: /vote 1".to_string(),
+        Some("dj") => "📖 /dj [on|off|allow <user>|deny <user>]\nControls DJ / host-only playback control lock for the room.\nExample: /dj on, /dj allow Alice, /dj off".to_string(),
+        Some("transfer-host") => "📖 /transfer-host <user>\nVoluntarily hands off watch-party host authority to another connected peer.\nExample: /transfer-host Alice".to_string(),
         Some("sync-status") => "📖 /sync-status\nDisplays real-time synchronization metrics (phase error, RTT, PLL zone).".to_string(),
         Some("clear") | Some("cls") => "📖 /clear [all|compact]\nClears the local watch-party chat view, rotates/compacts syncplay_chat.bin (preserving bookmarks by default; pass 'all' to clear bookmarks too).".to_string(),
         Some("export") => "📖 /export [md|json]\nExports the room chat transcript to a Markdown (.md) or JSON (.json) file.\nExample: /export, /export md, /export json".to_string(),
@@ -794,6 +907,7 @@ pub struct SlashCommandDispatcher {
     bookmarks: Vec<Bookmark>,
     clips: Vec<ClipDefinition>,
     active_poll: Option<ActivePoll>,
+    active_poll_closed: bool,
     /// Per-sender vote deduplication table mapping `sender_id -> chosen option_index` for `active_poll`.
     poll_voters: HashMap<[u8; 16], usize>,
     next_poll_id: u32,
@@ -823,6 +937,10 @@ impl SlashCommandDispatcher {
         input: &str,
         current_pts_ms: Option<u64>,
     ) -> Result<DispatchAction, ChatError> {
+        if parse_poll_close_command(input) {
+            let closed = self.close_poll()?;
+            return Ok(DispatchAction::Poll(closed));
+        }
         if let Some(vote_res) = parse_vote_command(input) {
             let option_index = vote_res?;
             self.vote_poll(option_index)?;
@@ -846,6 +964,10 @@ impl SlashCommandDispatcher {
         current_pts_ms: Option<u64>,
         sender_id: [u8; 16],
     ) -> Result<DispatchAction, ChatError> {
+        if parse_poll_close_command(input) {
+            let closed = self.close_poll()?;
+            return Ok(DispatchAction::Poll(closed));
+        }
         if let Some(vote_res) = parse_vote_command(input) {
             let option_index = vote_res?;
             self.vote_poll_as(sender_id, option_index)?;
@@ -898,6 +1020,7 @@ impl SlashCommandDispatcher {
                     created_at_ms: current_pts_ms.unwrap_or(0),
                 };
                 self.poll_voters.clear();
+                self.active_poll_closed = false;
                 self.active_poll = Some(poll.clone());
                 Ok(DispatchAction::Poll(poll))
             }
@@ -958,8 +1081,26 @@ impl SlashCommandDispatcher {
         self.active_poll.as_ref()
     }
 
+    /// Returns `true` if the active poll has been closed via `/poll close`.
+    pub fn is_active_poll_closed(&self) -> bool {
+        self.active_poll.is_some() && self.active_poll_closed
+    }
+
+    /// Closes the active poll, locking voting and returning the final poll snapshot.
+    pub fn close_poll(&mut self) -> Result<ActivePoll, ChatError> {
+        let poll = self
+            .active_poll
+            .clone()
+            .ok_or_else(|| ChatError::InvalidCommand("no active poll to close".into()))?;
+        self.active_poll_closed = true;
+        Ok(poll)
+    }
+
     /// Casts a vote in the active poll for the given 0-based option index.
     pub fn vote_poll(&mut self, option_index: usize) -> Result<(), ChatError> {
+        if self.active_poll_closed {
+            return Err(ChatError::InvalidCommand("active poll is closed".into()));
+        }
         let poll = self.active_poll.as_mut().ok_or_else(|| {
             ChatError::InvalidCommand("no active poll to vote on".into())
         })?;
@@ -979,6 +1120,9 @@ impl SlashCommandDispatcher {
     /// - Repeat vote by `sender_id` for the same option: no-op (prevents double voting).
     /// - Vote by `sender_id` for a different option: moves the sender's vote to the new option.
     pub fn vote_poll_as(&mut self, sender_id: [u8; 16], option_index: usize) -> Result<(), ChatError> {
+        if self.active_poll_closed {
+            return Err(ChatError::InvalidCommand("active poll is closed".into()));
+        }
         let poll = self.active_poll.as_mut().ok_or_else(|| {
             ChatError::InvalidCommand("no active poll to vote on".into())
         })?;
@@ -1326,5 +1470,84 @@ mod tests {
         assert_eq!(parse_export_command("/export json"), Some(Ok(ExportFormat::Json)));
         assert!(matches!(parse_export_command("/export xml"), Some(Err(_))));
         assert!(format_help(Some("export")).contains("/export"));
+    }
+
+    #[test]
+    fn test_poll_close_command_and_vote_lock() {
+        assert!(parse_poll_close_command("/poll close"));
+        assert!(parse_poll_close_command("  /POLL   CLOSE  "));
+        assert!(!parse_poll_close_command("/poll close extra"));
+        assert!(!parse_poll_close_command("/poll Topic? | A | B"));
+        assert!(!parse_poll_close_command("hello"));
+
+        let mut dispatcher = SlashCommandDispatcher::new();
+        assert!(!dispatcher.is_active_poll_closed());
+        assert!(dispatcher.close_poll().is_err());
+
+        dispatcher
+            .dispatch("/poll Next? | Alien | Blade Runner", Some(0))
+            .unwrap();
+        assert!(!dispatcher.is_active_poll_closed());
+        let alice = [10u8; 16];
+        let bob = [11u8; 16];
+        dispatcher.dispatch_for_sender("/vote 1", None, alice).unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![1, 0]);
+
+        let closed = dispatcher.dispatch("/poll close", None).unwrap();
+        assert!(dispatcher.is_active_poll_closed());
+        match closed {
+            DispatchAction::Poll(p) => assert_eq!(p.votes, vec![1, 0]),
+            other => panic!("expected Poll action, got {other:?}"),
+        }
+
+        // Further votes are rejected once closed.
+        assert!(dispatcher.vote_poll(1).is_err());
+        assert!(dispatcher.dispatch_for_sender("/vote 2", None, bob).is_err());
+
+        // Starting a new poll resets the closed flag.
+        dispatcher
+            .dispatch("/poll Encore? | Yes | No", Some(100))
+            .unwrap();
+        assert!(!dispatcher.is_active_poll_closed());
+        dispatcher.dispatch_for_sender("/vote 2", None, bob).unwrap();
+        assert_eq!(dispatcher.active_poll().unwrap().votes, vec![0, 1]);
+    }
+
+    #[test]
+    fn test_parse_dj_and_transfer_host_commands() {
+        assert_eq!(parse_dj_command("/seek 1:00"), None);
+        assert_eq!(parse_dj_command("/dj"), Some(Ok(DjCommand::Status)));
+        assert_eq!(parse_dj_command("/DJ status"), Some(Ok(DjCommand::Status)));
+        assert_eq!(parse_dj_command("/dj on"), Some(Ok(DjCommand::Enable)));
+        assert_eq!(parse_dj_command("/dj lock"), Some(Ok(DjCommand::Enable)));
+        assert_eq!(parse_dj_command("/dj off"), Some(Ok(DjCommand::Disable)));
+        assert_eq!(parse_dj_command("/dj unlock"), Some(Ok(DjCommand::Disable)));
+        assert_eq!(
+            parse_dj_command("/dj allow Alice"),
+            Some(Ok(DjCommand::Allow("Alice".into())))
+        );
+        assert_eq!(
+            parse_dj_command("/dj deny \"Bob Smith\""),
+            Some(Ok(DjCommand::Deny("Bob Smith".into())))
+        );
+        assert!(matches!(parse_dj_command("/dj allow"), Some(Err(_))));
+        assert!(matches!(parse_dj_command("/dj deny"), Some(Err(_))));
+        assert!(matches!(parse_dj_command("/dj bogus"), Some(Err(_))));
+
+        assert_eq!(parse_transfer_host_command("/who"), None);
+        assert_eq!(
+            parse_transfer_host_command("/transfer-host Alice"),
+            Some(Ok("Alice".into()))
+        );
+        assert_eq!(
+            parse_transfer_host_command("  /TRANSFER-HOST  \"Bob Jr\"  "),
+            Some(Ok("Bob Jr".into()))
+        );
+        assert!(matches!(
+            parse_transfer_host_command("/transfer-host"),
+            Some(Err(_))
+        ));
+        assert!(format_help(Some("dj")).contains("/dj"));
+        assert!(format_help(Some("transfer-host")).contains("/transfer-host"));
     }
 }

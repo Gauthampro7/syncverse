@@ -3,7 +3,7 @@
 //! Provides the low-level `UdpSyncTransport` wrapper as well as the high-level
 //! `HostServer` and `ClientNode` orchestration engines for synchronized watch parties.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,9 +24,9 @@ use crate::ntp::{ProbeSample, Rfc5905Filter};
 use crate::pll::{PllCorrection, PllSpeedController, PllZone};
 use crate::timeline::RoomState;
 use crate::wire::{
-    ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, PacketPayload, PacketType,
-    PeerControlAction, PeerControlPayload, PeerStatusPayload, ReactionPayload, WirePacket,
-    FLAG_BARRIER_COMMIT,
+    ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, PacketPayload,
+    PacketType, PeerControlAction, PeerControlPayload, PeerStatusPayload, PollStatePayload,
+    ReactionPayload, WirePacket, FLAG_BARRIER_COMMIT,
 };
 
 /// How long a peer that said `Bye` is ignored by implicit (v0.4-style) registration, so
@@ -388,6 +388,9 @@ pub struct HostServer {
     ref_media_pts_ms: u64,
     target_speed: f64,
     is_paused: bool,
+    host_locked: bool,
+    dj_allowlist: HashSet<String>,
+    active_poll: Option<PollStatePayload>,
     barrier: BarrierStateMachine,
     barrier_session_id: u32,
     barrier_prepare_started_at: Option<Instant>,
@@ -428,6 +431,9 @@ impl HostServer {
             ref_media_pts_ms: 0,
             target_speed: 1.0,
             is_paused: true,
+            host_locked: false,
+            dj_allowlist: HashSet::new(),
+            active_poll: None,
             barrier: BarrierStateMachine::default(),
             barrier_session_id: 0,
             barrier_prepare_started_at: None,
@@ -638,6 +644,110 @@ impl HostServer {
         self.is_paused
     }
 
+    /// Enables or disables DJ / host-only playback control locking.
+    pub fn set_host_locked(&mut self, locked: bool) {
+        self.host_locked = locked;
+    }
+
+    /// Returns `true` when DJ / host-only playback control lock is active.
+    pub fn is_host_locked(&self) -> bool {
+        self.host_locked
+    }
+
+    /// Grants playback control permission to `username` while [`Self::is_host_locked`] is active.
+    pub fn allow_dj(&mut self, username: &str) {
+        let normalized = username.trim().to_lowercase();
+        if !normalized.is_empty() {
+            self.dj_allowlist.insert(normalized);
+        }
+    }
+
+    /// Revokes playback control permission from `username`.
+    pub fn deny_dj(&mut self, username: &str) {
+        let normalized = username.trim().to_lowercase();
+        self.dj_allowlist.remove(&normalized);
+    }
+
+    /// Returns the normalized (trimmed, lowercased) set of usernames permitted to control playback.
+    pub fn dj_allowlist(&self) -> &HashSet<String> {
+        &self.dj_allowlist
+    }
+
+    /// Returns `true` if the peer at `addr` is permitted to issue playback controls
+    /// (`Play`, `Pause`, `Seek`, `SetSpeed`).
+    ///
+    /// Always returns `true` when [`Self::is_host_locked`] is `false`. When locked, only
+    /// peers whose non-empty username is present in [`Self::dj_allowlist`] are permitted.
+    pub fn can_peer_control(&self, addr: SocketAddr) -> bool {
+        if !self.host_locked {
+            return true;
+        }
+        let Some(client) = self.clients.get(&addr) else {
+            return false;
+        };
+        let normalized = client.username.trim().to_lowercase();
+        !normalized.is_empty() && self.dj_allowlist.contains(&normalized)
+    }
+
+    /// Returns the authoritative active room poll, if any.
+    pub fn active_poll(&self) -> Option<&PollStatePayload> {
+        self.active_poll.as_ref()
+    }
+
+    /// Sets or clears the authoritative active room poll stored for late-joiner welcome replay.
+    pub fn set_active_poll(&mut self, poll: Option<PollStatePayload>) {
+        self.active_poll = poll;
+    }
+
+    /// Stores `poll` as the authoritative active room poll and broadcasts a `PollState` (`0x0B`)
+    /// packet to all connected peers.
+    pub fn broadcast_poll_state(&mut self, poll: PollStatePayload) -> Result<usize, SyncError> {
+        self.active_poll = Some(poll.clone());
+        let packet = WirePacket::poll_state(poll);
+        let mut sent_count = 0;
+        let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        for addr in targets {
+            if self.transport.send_packet(&packet, addr).is_ok() {
+                sent_count += 1;
+            }
+        }
+        Ok(sent_count)
+    }
+
+    /// Broadcasts a voluntary `HostHandoff` (`0x0C`) packet twice to every connected peer for
+    /// UDP loss tolerance, transferring timeline authority and target endpoint details.
+    pub fn broadcast_host_handoff(
+        &mut self,
+        target_client_id: u32,
+        target_addr: SocketAddr,
+    ) -> Result<usize, SyncError> {
+        let clamped_speed = if self.target_speed.is_finite() {
+            self.target_speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let target_speed_q16 = (clamped_speed * 65536.0).round() as u32;
+        let packet = WirePacket::host_handoff(HostHandoffPayload {
+            target_client_id,
+            target_addr,
+            ref_media_pts_ms: self.ref_media_pts_ms,
+            target_speed_q16,
+            is_paused: self.is_paused,
+            room_sequence: self.room_sequence,
+            host_epoch: self.host_epoch,
+        });
+        let mut sent_count = 0;
+        let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        for addr in targets {
+            let first = self.transport.send_packet(&packet, addr).is_ok();
+            let second = self.transport.send_packet(&packet, addr).is_ok();
+            if first || second {
+                sent_count += 1;
+            }
+        }
+        Ok(sent_count)
+    }
+
     /// Returns the reference media presentation position in milliseconds.
     pub fn ref_media_pts_ms(&self) -> u64 {
         self.ref_media_pts_ms
@@ -734,29 +844,31 @@ impl HostServer {
                     }
                 }
                 PacketPayload::SeekCommand(seek) => {
-                    self.ref_media_pts_ms = seek.target_pts_ms;
-                    let peer_id = self.clients.get(&addr).map(|c| c.client_id).unwrap_or(0);
-                    let rate_q16 = (self.target_speed.clamp(0.1, 8.0) * 65536.0).round() as u32;
-                    push_bounded(
-                        &mut self.pending_peer_controls,
-                        (
-                            addr,
-                            PeerControlPayload {
-                                peer_id,
-                                action: PeerControlAction::Seek,
-                                media_pts_ms: seek.target_pts_ms,
-                                rate_q16,
-                            },
-                        ),
-                        MAX_PENDING_EVENTS,
-                    );
-                    self.broadcast_room_state()?;
+                    if self.can_peer_control(addr) {
+                        self.ref_media_pts_ms = seek.target_pts_ms;
+                        let peer_id = self.clients.get(&addr).map(|c| c.client_id).unwrap_or(0);
+                        let rate_q16 = (self.target_speed.clamp(0.1, 8.0) * 65536.0).round() as u32;
+                        push_bounded(
+                            &mut self.pending_peer_controls,
+                            (
+                                addr,
+                                PeerControlPayload {
+                                    peer_id,
+                                    action: PeerControlAction::Seek,
+                                    media_pts_ms: seek.target_pts_ms,
+                                    rate_q16,
+                                },
+                            ),
+                            MAX_PENDING_EVENTS,
+                        );
+                        self.broadcast_room_state()?;
+                    }
                 }
                 PacketPayload::PeerControl(ctrl) => {
                     if ctrl.action == PeerControlAction::RequestSyncSnapshot {
                         self.newly_joined_peers.retain(|&a| a != addr);
                         self.send_welcome_to_peer(addr)?;
-                    } else {
+                    } else if self.can_peer_control(addr) {
                         push_bounded(&mut self.pending_peer_controls, (addr, *ctrl), MAX_PENDING_EVENTS);
                     }
                 }
@@ -1105,12 +1217,13 @@ impl HostServer {
             1.0
         };
         let speed_q16 = (clamped_speed * 65536.0).round() as u32;
-        WirePacket::room_state(
+        WirePacket::room_state_with_lock(
             self.room_sequence,
             self.ref_media_pts_ms,
             speed_q16,
             wall_ms,
             self.is_paused,
+            self.host_locked,
         )
     }
 
@@ -1162,6 +1275,11 @@ impl HostServer {
         let room_pkt = self.build_room_state_packet();
         self.transport.send_packet(&room_pkt, peer_addr)?;
         sent_packets += 1;
+        if let Some(ref poll) = self.active_poll {
+            let poll_pkt = WirePacket::poll_state(poll.clone());
+            self.transport.send_packet(&poll_pkt, peer_addr)?;
+            sent_packets += 1;
+        }
         self.resend_barrier_prepare_to(peer_addr);
 
         let wall_ms = self.current_server_wall_ms();
@@ -1603,6 +1721,7 @@ pub struct ClientNode {
     pending_probes: HashMap<u32, u64>,
     next_probe_id: u32,
     latest_room_state: Option<RoomState>,
+    host_locked: bool,
     last_applied_room_state_server_ms: u64,
     last_applied_seek_event_id: Option<u32>,
     local_pts_ms: u64,
@@ -1613,6 +1732,8 @@ pub struct ClientNode {
     chat_messages: Vec<ChatMessagePayload>,
     next_chat_seq: u32,
     reactions: Vec<ReactionPayload>,
+    pending_poll_states: Vec<PollStatePayload>,
+    pending_host_handoff: Option<HostHandoffPayload>,
     peer_statuses: HashMap<u32, PeerStatusPayload>,
     pending_peer_statuses: Vec<PeerStatusPayload>,
     probes_sent: usize,
@@ -1679,6 +1800,7 @@ impl ClientNode {
             pending_probes: HashMap::new(),
             next_probe_id: 1,
             latest_room_state: None,
+            host_locked: false,
             last_applied_room_state_server_ms: 0,
             last_applied_seek_event_id: None,
             local_pts_ms: 0,
@@ -1689,6 +1811,8 @@ impl ClientNode {
             chat_messages: Vec::new(),
             next_chat_seq: 1,
             reactions: Vec::new(),
+            pending_poll_states: Vec::new(),
+            pending_host_handoff: None,
             peer_statuses: HashMap::new(),
             pending_peer_statuses: Vec::new(),
             probes_sent: 0,
@@ -1882,6 +2006,8 @@ impl ClientNode {
         self.pending_probes.clear();
         self.peer_statuses.clear();
         if host_restarted {
+            self.host_locked = false;
+            self.pending_host_handoff = None;
             self.filter = Rfc5905Filter::default();
             self.ntp_accepted_count = 0;
             self.probes_sent = 0;
@@ -1986,6 +2112,8 @@ impl ClientNode {
     pub fn migrate_host(&mut self, new_host_addr: SocketAddr) {
         self.host_addr = new_host_addr;
         self.latest_room_state = None;
+        self.host_locked = false;
+        self.pending_host_handoff = None;
         self.last_applied_room_state_server_ms = 0;
         self.last_applied_seek_event_id = None;
         self.filter = Rfc5905Filter::default();
@@ -2216,9 +2344,10 @@ impl ClientNode {
                                 t_ref_server_nanos: room_payload.ref_server_wall_ms * 1_000_000,
                                 tau_ref_media_ms: room_payload.ref_media_pts_ms,
                                 r_target: target_speed,
-                                is_paused: room_payload.paused != 0,
+                                is_paused: room_payload.is_paused(),
                                 seq: room_payload.sequence,
                             };
+                            self.host_locked = room_payload.host_locked();
                             self.last_applied_room_state_server_ms =
                                 room_payload.ref_server_wall_ms;
                             self.latest_room_state = Some(room);
@@ -2353,6 +2482,16 @@ impl ClientNode {
                     PacketPayload::Reaction(reaction) => {
                         push_bounded(&mut self.reactions, reaction.clone(), MAX_PENDING_EVENTS);
                     }
+                    PacketPayload::PollState(poll) => {
+                        push_bounded(
+                            &mut self.pending_poll_states,
+                            poll.clone(),
+                            MAX_PENDING_EVENTS,
+                        );
+                    }
+                    PacketPayload::HostHandoff(handoff) => {
+                        self.pending_host_handoff = Some(*handoff);
+                    }
                     PacketPayload::Bye(bye)
                         if bye.reason == ByeReason::Leave && bye.client_id != self.client_id =>
                     {
@@ -2366,6 +2505,21 @@ impl ClientNode {
         }
         self.tick();
         Ok(res.map(|(p, _)| p))
+    }
+
+    /// Returns whether the host currently enforces DJ / host-only playback control lock.
+    pub fn is_host_locked(&self) -> bool {
+        self.host_locked
+    }
+
+    /// Drains and returns all pending authoritative `PollState` (`0x0B`) updates from the host.
+    pub fn poll_poll_states(&mut self) -> Vec<PollStatePayload> {
+        std::mem::take(&mut self.pending_poll_states)
+    }
+
+    /// Takes the pending voluntary `HostHandoff` (`0x0C`) payload from the host, if received.
+    pub fn poll_host_handoff(&mut self) -> Option<HostHandoffPayload> {
+        self.pending_host_handoff.take()
     }
 
     /// Drains and returns all pending received reactions from the host server.
@@ -3543,5 +3697,209 @@ mod tests {
             map.contains_key(&newest) && map.contains_key(&recent_mid),
             "flood must never clear active rate-limit entries"
         );
+    }
+
+    fn pump_until<F: FnMut() -> bool>(mut cond: F, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cond()
+    }
+
+    #[test]
+    fn test_dj_lock_gates_peer_controls_and_syncs_flag() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut alice = ClientNode::bind("127.0.0.1:0", host_addr, 1).unwrap();
+        let mut bob = ClientNode::bind("127.0.0.1:0", host_addr, 2).unwrap();
+        let alice_addr = alice.local_addr().unwrap();
+        let bob_addr = bob.local_addr().unwrap();
+
+        alice.begin_join("Alice");
+        bob.begin_join("Bob");
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = alice.poll_and_process();
+                let _ = bob.poll_and_process();
+                alice.is_connected() && bob.is_connected()
+            },
+            Duration::from_secs(2)
+        ));
+
+        host.set_media_state(10_000, 1.0, false);
+        host.set_host_locked(true);
+        host.allow_dj("alice");
+        assert!(host.is_host_locked());
+        assert!(host.can_peer_control(alice_addr));
+        assert!(!host.can_peer_control(bob_addr));
+
+        // Bob's Pause and SeekCommand are ignored, while RequestSyncSnapshot still succeeds.
+        bob.send_peer_control(PeerControlAction::Pause, 0, 1.0).unwrap();
+        bob.send_seek(55_000).unwrap();
+        bob.request_sync_snapshot().unwrap();
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = bob.poll_and_process();
+                bob.latest_room_state().is_some()
+            },
+            Duration::from_secs(2)
+        ));
+        assert!(host.poll_peer_controls().is_empty());
+        assert_eq!(host.ref_media_pts_ms(), 10_000);
+        assert!(bob.is_host_locked(), "client must decode host_locked bit 1");
+        assert!(
+            !bob.latest_room_state().unwrap().is_paused,
+            "host_locked bit 1 must not be mistaken for is_paused bit 0"
+        );
+
+        // Allowed DJ Alice can still send playback controls.
+        alice.send_peer_control(PeerControlAction::Pause, 10_000, 1.0).unwrap();
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                !host.pending_peer_controls.is_empty()
+            },
+            Duration::from_secs(2)
+        ));
+        let ctrls = host.poll_peer_controls();
+        assert_eq!(ctrls.len(), 1);
+        assert_eq!(ctrls[0].0, alice_addr);
+        assert_eq!(ctrls[0].1.action, PeerControlAction::Pause);
+
+        // Revoking Alice removes her permission immediately.
+        host.deny_dj("Alice");
+        assert!(!host.can_peer_control(alice_addr));
+    }
+
+    #[test]
+    fn test_poll_state_broadcast_and_late_joiner_welcome_replay() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut alice = ClientNode::bind("127.0.0.1:0", host_addr, 1).unwrap();
+        alice.begin_join("Alice");
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = alice.poll_and_process();
+                alice.is_connected()
+            },
+            Duration::from_secs(2)
+        ));
+
+        let poll = PollStatePayload {
+            poll_id: 7,
+            question: "Movie?".to_string(),
+            options: vec!["Dune".to_string(), "Heat".to_string()],
+            votes: vec![3, 5],
+            is_closed: false,
+        };
+        assert_eq!(host.broadcast_poll_state(poll.clone()).unwrap(), 1);
+        assert_eq!(host.active_poll(), Some(&poll));
+
+        let mut alice_polls = Vec::new();
+        assert!(pump_until(
+            || {
+                let _ = alice.poll_and_process();
+                alice_polls.extend(alice.poll_poll_states());
+                !alice_polls.is_empty()
+            },
+            Duration::from_secs(2)
+        ));
+        assert_eq!(alice_polls, vec![poll.clone()]);
+
+        // Late joiner Bob receives exact PollState via welcome replay.
+        let mut bob = ClientNode::bind("127.0.0.1:0", host_addr, 2).unwrap();
+        bob.begin_join("Bob");
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = bob.poll_and_process();
+                bob.is_connected()
+            },
+            Duration::from_secs(2)
+        ));
+        bob.request_sync_snapshot().unwrap();
+        let mut bob_polls = Vec::new();
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = bob.poll_and_process();
+                bob_polls.extend(bob.poll_poll_states());
+                !bob_polls.is_empty()
+            },
+            Duration::from_secs(2)
+        ));
+        assert_eq!(bob_polls, vec![poll]);
+    }
+
+    #[test]
+    fn test_host_handoff_sent_twice_and_received_by_clients() {
+        let mut host = HostServer::bind("127.0.0.1:0").unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let mut client = ClientNode::bind("127.0.0.1:0", host_addr, 1).unwrap();
+        let raw_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw_peer.set_nonblocking(true).unwrap();
+        let raw_addr = raw_peer.local_addr().unwrap();
+
+        client.begin_join("Alice");
+        assert!(pump_until(
+            || {
+                let _ = host.poll_and_process();
+                let _ = client.poll_and_process();
+                client.is_connected()
+            },
+            Duration::from_secs(2)
+        ));
+        host.register_client(raw_addr, 2, 10);
+        host.set_media_state(42_000, 1.25, true);
+
+        let target_addr: SocketAddr = "127.0.0.1:19999".parse().unwrap();
+        let notified = host.broadcast_host_handoff(2, target_addr).unwrap();
+        assert_eq!(notified, 2);
+
+        let mut received = None;
+        assert!(pump_until(
+            || {
+                let _ = client.poll_and_process();
+                if let Some(h) = client.poll_host_handoff() {
+                    received = Some(h);
+                    true
+                } else {
+                    false
+                }
+            },
+            Duration::from_secs(2)
+        ));
+        let handoff = received.unwrap();
+        assert_eq!(handoff.target_client_id, 2);
+        assert_eq!(handoff.target_addr, target_addr);
+        assert_eq!(handoff.ref_media_pts_ms, 42_000);
+        assert_eq!(handoff.target_speed_q16, (1.25 * 65536.0f64).round() as u32);
+        assert!(handoff.is_paused);
+        assert_eq!(handoff.host_epoch, host.host_epoch());
+
+        // Verify duplicate transmission for UDP loss tolerance.
+        let mut raw_count = 0usize;
+        let mut buf = [0u8; 256];
+        assert!(pump_until(
+            || {
+                while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
+                    if let Ok(pkt) = WirePacket::from_bytes(&buf[..n]) {
+                        if matches!(pkt.payload, PacketPayload::HostHandoff(_)) {
+                            raw_count += 1;
+                        }
+                    }
+                }
+                raw_count >= 2
+            },
+            Duration::from_secs(2)
+        ));
+        assert_eq!(raw_count, 2);
     }
 }

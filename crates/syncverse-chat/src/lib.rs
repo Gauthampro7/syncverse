@@ -21,8 +21,9 @@ pub use announcements::{
 
 pub use commands::{
     format_help, format_sync_status_report, format_who_report, parse_clear_mode, parse_delay_ms,
-    parse_export_command, parse_time_to_ms, ActivePoll, Bookmark, ClearMode, ClipDefinition,
-    DispatchAction, ExportFormat, ParsedCommand, ParsedSlashCommand, RoomMemberSummary,
+    parse_dj_command, parse_export_command, parse_poll_close_command, parse_time_to_ms,
+    parse_transfer_host_command, ActivePoll, Bookmark, ClearMode, ClipDefinition, DispatchAction,
+    DjCommand, ExportFormat, ParsedCommand, ParsedSlashCommand, RoomMemberSummary,
     SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
 };
 pub use dedup::{
@@ -32,9 +33,9 @@ pub use error::ChatError;
 pub use export::{export_history_json, export_transcript_markdown, TranscriptFormat};
 pub use index::{is_cjk, tokenize_spec, InvertedIndexFts, STOP_WORDS};
 pub use record::{
-    make_file_header, ChatNetworkPacket, ChatRecord, FLAG_TOMBSTONE, HEADER_MAGIC, HEADER_VERSION,
-    RECORD_TYPE_BOOKMARK, RECORD_TYPE_COMMAND, RECORD_TYPE_REACTION, RECORD_TYPE_TEXT, SYNC_WORD,
-    UNANCHORED_MEDIA_PTS,
+    make_file_header, ChatNetworkPacket, ChatRecord, FLAG_HAS_MEDIA_HASH, FLAG_TOMBSTONE,
+    HEADER_MAGIC, HEADER_VERSION, RECORD_TYPE_BOOKMARK, RECORD_TYPE_COMMAND, RECORD_TYPE_REACTION,
+    RECORD_TYPE_TEXT, SYNC_WORD, UNANCHORED_MEDIA_PTS,
 };
 pub use storage::{ChatLogStorage, ChatRecoveryScanner, RecoveryStats};
 pub use store::{BookmarkEntry, ChatStore, ChatStoreTrait, ClearReport, SearchResult};

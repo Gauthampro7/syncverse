@@ -42,6 +42,7 @@ pub use timeline::RoomState;
 pub use transport::{ClientNode, ClientSession, HostMediaInfo, HostServer, UdpSyncTransport};
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
 pub use wire::{
-    ChatMessagePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
-    PeerStatusPayload, ReactionPayload, WirePacket,
+    ChatMessagePayload, HostHandoffPayload, PacketPayload, PacketType, PeerControlAction,
+    PeerControlPayload, PeerStatusPayload, PollStatePayload, ReactionPayload, WirePacket,
+    ROOM_STATE_FLAG_HOST_LOCKED, ROOM_STATE_FLAG_PAUSED,
 };

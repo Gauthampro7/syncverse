@@ -146,6 +146,41 @@ impl ChatStore {
         entries
     }
 
+    /// Returns live persistent `/bookmark` records scoped to the specified `media_hash`.
+    ///
+    /// - When `media_hash` is non-zero, only bookmarks explicitly tagged with that exact
+    ///   32-byte SHA-256 media hash are returned, preventing timeline pins from leaking across
+    ///   different media files.
+    /// - When `media_hash` is all zeros (`[0u8; 32]`), returns bookmarks tagged with `[0u8; 32]`
+    ///   plus legacy un-hashed bookmarks (records without [`crate::FLAG_HAS_MEDIA_HASH`]).
+    ///
+    /// Entries are sorted chronologically by `(media_timestamp_ms, wall_timestamp_utc_ms)`.
+    pub fn bookmarks_for_media(&self, media_hash: [u8; 32]) -> Vec<BookmarkEntry> {
+        let mut entries: Vec<BookmarkEntry> = self
+            .index
+            .all_records()
+            .iter()
+            .filter(|rec| {
+                if !rec.is_bookmark() || rec.media_timestamp_ms == UNANCHORED_MEDIA_PTS {
+                    return false;
+                }
+                match rec.bookmark_media_hash() {
+                    Some(h) => h == media_hash,
+                    None => media_hash == [0u8; 32],
+                }
+            })
+            .map(|rec| BookmarkEntry {
+                media_timestamp_ms: rec.media_timestamp_ms,
+                wall_timestamp_utc_ms: rec.wall_timestamp_utc_ms,
+                sender_id: rec.sender_id,
+                sender_name: rec.sender_name.clone(),
+                label: rec.bookmark_label(),
+            })
+            .collect();
+        entries.sort_by_key(|b| (b.media_timestamp_ms, b.wall_timestamp_utc_ms));
+        entries
+    }
+
     /// Clears chat records according to `mode` and compacts/rotates the backing log file
     /// via [`Self::compact`], reclaiming space on disk and rebuilding the inverted FTS index.
     pub fn clear_and_compact(&mut self, mode: ClearMode) -> Result<ClearReport, ChatError> {
@@ -454,6 +489,86 @@ mod tests {
 
         let _ = std::fs::remove_file(&md_path);
         let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_bookmarks_for_media_scoping_and_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "syncverse_chat_media_bm_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("syncplay_chat.bin");
+        let _ = std::fs::remove_file(&log_path);
+
+        let hash_a = [0x11u8; 32];
+        let hash_b = [0x22u8; 32];
+        let sid = [5u8; 16];
+
+        {
+            let mut store = ChatStore::open(&log_path).unwrap();
+            store
+                .append(&ChatRecord::new_bookmark(
+                    100,
+                    5_000,
+                    sid,
+                    "Legacy".into(),
+                    Some("Unscoped"),
+                ))
+                .unwrap();
+            store
+                .append(&ChatRecord::new_bookmark_for_media(
+                    200,
+                    15_000,
+                    sid,
+                    "Alice".into(),
+                    Some("Movie A Act 1"),
+                    hash_a,
+                ))
+                .unwrap();
+            store
+                .append(&ChatRecord::new_bookmark_for_media(
+                    300,
+                    10_000,
+                    sid,
+                    "Bob".into(),
+                    Some("Movie A Cold Open"),
+                    hash_a,
+                ))
+                .unwrap();
+            store
+                .append(&ChatRecord::new_bookmark_for_media(
+                    400,
+                    25_000,
+                    sid,
+                    "Carol".into(),
+                    Some("Movie B Climax"),
+                    hash_b,
+                ))
+                .unwrap();
+        }
+
+        // Reopen from disk to prove syncplay_chat.bin persistence + backward compatibility.
+        let store = ChatStore::open(&log_path).unwrap();
+        assert_eq!(store.bookmarks().len(), 4);
+
+        let bm_a = store.bookmarks_for_media(hash_a);
+        assert_eq!(bm_a.len(), 2);
+        assert_eq!(bm_a[0].media_timestamp_ms, 10_000);
+        assert_eq!(bm_a[0].label.as_deref(), Some("Movie A Cold Open"));
+        assert_eq!(bm_a[1].media_timestamp_ms, 15_000);
+        assert_eq!(bm_a[1].label.as_deref(), Some("Movie A Act 1"));
+
+        let bm_b = store.bookmarks_for_media(hash_b);
+        assert_eq!(bm_b.len(), 1);
+        assert_eq!(bm_b[0].label.as_deref(), Some("Movie B Climax"));
+
+        let bm_zero = store.bookmarks_for_media([0u8; 32]);
+        assert_eq!(bm_zero.len(), 1);
+        assert_eq!(bm_zero[0].label.as_deref(), Some("Unscoped"));
+
+        let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir(&dir);
     }
 }
