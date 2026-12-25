@@ -182,6 +182,8 @@ fn test_f3_banner_release_page_fallback() {
         release_url: "https://github.com/release".to_string(),
         download_url: None,
         release_notes: None,
+        checksums_url: None,
+        expected_sha256: None,
     };
     // If download_url is None, user click opens release_url
     let target = info.download_url.as_deref().unwrap_or(&info.release_url);
