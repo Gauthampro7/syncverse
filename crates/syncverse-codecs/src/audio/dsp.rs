@@ -816,10 +816,7 @@ impl MomentaryLoudnessMeter {
     /// Returns `-70.0` on silence or before any audio has been processed.
     pub fn momentary_lufs(&self) -> f32 {
         let mean_sq = if self.blocks_filled > 0 {
-            let mut sum = 0.0_f64;
-            for i in 0..self.blocks_filled {
-                sum += self.ring_weighted_energy[i];
-            }
+            let sum: f64 = self.ring_weighted_energy.iter().take(self.blocks_filled).sum();
             sum / (self.blocks_filled as f64)
         } else if self.current_block_frames > 0 {
             self.current_weighted_sum_sq / (self.current_block_frames as f64)
