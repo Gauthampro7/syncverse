@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use syncverse_chat::{
     commands::{parse_export_command, parse_vote_command},
-    format_help, format_sync_status_report, format_timecode, ActivePoll, ChatDeduplicator,
-    ChatRecord, ChatStore, DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement,
-    SearchResult, SlashCommandParser, SyncDiagnostics,
+    format_help, format_sync_status_report, format_timecode, ActivePoll, BookmarkEntry,
+    ChatDeduplicator, ChatError, ChatLogStorage, ChatRecord, ChatStore, ClearReport,
+    DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement, SearchResult,
+    SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
@@ -32,7 +33,10 @@ use syncverse_codecs::{
     apply_gain, true_peak_limit_sample, UniversalAudioDecoder, UniversalVideoDecoder,
     VideoFramePlanar, VideoFrameRGBA,
 };
-use syncverse_common::subtitles::{SubtitleSource, SubtitleTrack as CommonSubtitleTrack};
+use syncverse_common::subtitles::{
+    normalize_lang_tag, select_initial_subtitle_track_by_langs, SubtitleSource,
+    SubtitleTrack as CommonSubtitleTrack, SubtitleTrackCandidate,
+};
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
 use syncverse_demux::{
     DemuxPacket, Demuxer, ReplayGainTags, TrackInfo, TrackType, UniversalDemuxer,
@@ -146,13 +150,250 @@ pub fn parse_replay_gain_mode(mode: &str) -> ReplayGainMode {
     }
 }
 
-/// Loads the user's persisted [`ReplayGainMode`] from [`Settings::replay_gain_mode`].
-#[inline]
-fn load_persisted_replay_gain_mode(user_dirs: Option<&UserDirs>) -> ReplayGainMode {
-    let settings = user_dirs
-        .map(|d| Settings::load(&d.settings_path()))
-        .unwrap_or_default();
-    parse_replay_gain_mode(settings.replay_gain_mode())
+/// Selects the preferred audio track index from `tracks` according to an ordered list of
+/// ISO 639-1 / ISO 639-2 language codes (e.g., `["jpn", "ja", "eng", "en"]`).
+///
+/// Priority order:
+/// 1. For each preferred language in order: first matching track with `is_default == true`,
+///    otherwise the first matching track of that language.
+/// 2. Fallback when no preferred language matches (or `preferred_langs` is empty): first
+///    track with `is_default == true`, otherwise index `0` (first track).
+///
+/// Returns `None` only when `tracks` is empty.
+pub fn select_preferred_audio_track(
+    tracks: &[TrackInfo],
+    preferred_langs: &[String],
+) -> Option<usize> {
+    if tracks.is_empty() {
+        return None;
+    }
+
+    for pref in preferred_langs {
+        let pref_norm = normalize_lang_tag(pref);
+        if pref_norm.is_empty() {
+            continue;
+        }
+        if let Some(idx) = tracks.iter().position(|t| {
+            t.is_default
+                && t.language
+                    .as_deref()
+                    .map(normalize_lang_tag)
+                    .is_some_and(|l| l == pref_norm)
+        }) {
+            return Some(idx);
+        }
+        if let Some(idx) = tracks.iter().position(|t| {
+            t.language
+                .as_deref()
+                .map(normalize_lang_tag)
+                .is_some_and(|l| l == pref_norm)
+        }) {
+            return Some(idx);
+        }
+    }
+
+    tracks
+        .iter()
+        .position(|t| t.is_default)
+        .or(Some(0))
+}
+
+/// Runs initial subtitle track selection honoring an ordered list of preferred language codes.
+fn choose_initial_subtitle_track_with_prefs(
+    tracks: &[CommonSubtitleTrack],
+    embedded_flags: &[(bool, bool)],
+    has_exact_stem_external: bool,
+    preferred_langs: &[String],
+) -> Option<usize> {
+    if preferred_langs.is_empty() {
+        return choose_initial_subtitle_track(
+            tracks,
+            embedded_flags,
+            has_exact_stem_external,
+            None,
+        );
+    }
+
+    let mut candidates = Vec::with_capacity(tracks.len());
+    let mut assigned_exact_external = false;
+    for (index, track) in tracks.iter().enumerate() {
+        let is_external = track.source == SubtitleSource::External;
+        let (is_forced, is_default) = if is_external {
+            (false, false)
+        } else {
+            embedded_flags.get(index).copied().unwrap_or((false, false))
+        };
+        let exact_stem_match = if is_external
+            && has_exact_stem_external
+            && !assigned_exact_external
+            && track.title == "External Subtitle"
+        {
+            assigned_exact_external = true;
+            true
+        } else {
+            false
+        };
+        candidates.push(SubtitleTrackCandidate {
+            index,
+            is_external,
+            is_forced,
+            is_default,
+            language: track.language.clone(),
+            exact_stem_match,
+        });
+    }
+
+    select_initial_subtitle_track_by_langs(&candidates, preferred_langs)
+}
+
+enum ChatIoJob {
+    Append(ChatRecord),
+    Rewrite(Vec<ChatRecord>),
+    Flush(Sender<()>),
+}
+
+/// Asynchronous persistence wrapper around [`ChatStore`] that keeps in-memory
+/// `InvertedIndexFts` / `records` updates synchronous while offloading `syncplay_chat.bin`
+/// disk `append` + `sync_data()` and `/clear` compaction onto a lightweight `"syncverse-chat-io"`
+/// background worker thread that drains cleanly on [`Drop`].
+pub struct AsyncChatStore {
+    inner: ChatStore,
+    io_tx: Option<Sender<ChatIoJob>>,
+    io_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncChatStore {
+    /// Creates an in-memory chat store with no background disk writer.
+    pub fn new_in_memory() -> Self {
+        Self {
+            inner: ChatStore::new_in_memory(),
+            io_tx: None,
+            io_handle: None,
+        }
+    }
+
+    /// Opens `path`, recovers all valid persisted chat records into the synchronous in-memory
+    /// index, and spawns the `"syncverse-chat-io"` background thread to handle future disk writes.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ChatError> {
+        let mut storage = ChatLogStorage::open(path)?;
+        let (recovered, _stats) = storage.recover()?;
+
+        let mut inner = ChatStore::new_in_memory();
+        for rec in &recovered {
+            let _ = inner.append(rec);
+        }
+
+        let (tx, rx) = channel::<ChatIoJob>();
+        let handle = thread::Builder::new()
+            .name("syncverse-chat-io".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ChatIoJob::Append(rec) => {
+                            let _ = storage.append(&rec);
+                        }
+                        ChatIoJob::Rewrite(records) => {
+                            let _ = storage.rewrite(&records);
+                        }
+                        ChatIoJob::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Ok(Self {
+            inner,
+            io_tx: if handle.is_some() { Some(tx) } else { None },
+            io_handle: handle,
+        })
+    }
+
+    /// Synchronously indexes `record` in memory and enqueues its binary-log disk append on
+    /// the background I/O thread without stalling the caller.
+    pub fn append(&mut self, record: &ChatRecord) -> Result<u64, ChatError> {
+        let pos = self.inner.append(record)?;
+        if let Some(ref tx) = self.io_tx {
+            let _ = tx.send(ChatIoJob::Append(record.clone()));
+        }
+        Ok(pos)
+    }
+
+    /// Deduplicates `record`, synchronously indexes fresh records in memory, and enqueues
+    /// disk persistence on the background I/O thread.
+    pub fn append_deduplicated(
+        &mut self,
+        record: &ChatRecord,
+        dedup: &mut ChatDeduplicator,
+    ) -> Result<Option<u64>, ChatError> {
+        let res = self.inner.append_deduplicated(record, dedup)?;
+        if res.is_some() {
+            if let Some(ref tx) = self.io_tx {
+                let _ = tx.send(ChatIoJob::Append(record.clone()));
+            }
+        }
+        Ok(res)
+    }
+
+    /// Applies a `/clear` command synchronously to the in-memory index and enqueues log
+    /// compaction on the background I/O thread.
+    pub fn apply_clear_command(&mut self, input: &str) -> Result<ClearReport, ChatError> {
+        let report = self.inner.apply_clear_command(input)?;
+        if let Some(ref tx) = self.io_tx {
+            let _ = tx.send(ChatIoJob::Rewrite(self.inner.records().to_vec()));
+        }
+        Ok(report)
+    }
+
+    /// Blocks until all previously enqueued disk writes have completed on the background thread.
+    pub fn flush_pending_io(&self) {
+        if let Some(ref tx) = self.io_tx {
+            let (ack_tx, ack_rx) = channel();
+            if tx.send(ChatIoJob::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+
+    /// Returns all currently indexed chat records.
+    pub fn records(&self) -> &[ChatRecord] {
+        self.inner.records()
+    }
+
+    /// Returns the number of indexed chat records.
+    pub fn record_count(&self) -> usize {
+        self.inner.record_count()
+    }
+
+    /// Returns all live timeline bookmarks sorted chronologically.
+    pub fn bookmarks(&self) -> Vec<BookmarkEntry> {
+        self.inner.bookmarks()
+    }
+
+    /// Executes a synchronous full-text search against the in-memory inverted index.
+    pub fn search(&self, query: &str) -> Vec<SearchResult> {
+        self.inner.search(query)
+    }
+
+    /// Exports chat history to `path` in `format`.
+    pub fn export_to_path(&self, path: &Path, format: ExportFormat) -> Result<usize, ChatError> {
+        self.inner.export_to_path(path, format)
+    }
+
+    /// Mutable access to the slash-command dispatcher.
+    pub fn dispatcher_mut(&mut self) -> &mut SlashCommandDispatcher {
+        self.inner.dispatcher_mut()
+    }
+}
+
+impl Drop for AsyncChatStore {
+    fn drop(&mut self) {
+        self.io_tx.take();
+        if let Some(handle) = self.io_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Computes the linear ReplayGain / EBU R128 loudness normalization multiplier from optional
@@ -1562,14 +1803,21 @@ fn poll_seek_interrupt(
 }
 
 impl PlaybackSession {
-    /// Attempts to open a media file with default software decoding.
+    /// Attempts to open a media file with default software decoding and default language rules.
     #[allow(dead_code)]
     fn open(path: &PathBuf) -> Result<Self, CoreError> {
-        Self::open_with_hw(path, &HwdecConfig::default())
+        let default_subs = vec!["eng".to_string(), "en".to_string()];
+        Self::open_with_hw(path, &HwdecConfig::default(), &[], &default_subs)
     }
 
-    /// Attempts to open a media file and initialize demuxers, decoders (with `hwdec`), subtitle parsers, and pools.
-    fn open_with_hw(path: &PathBuf, hwdec: &HwdecConfig) -> Result<Self, CoreError> {
+    /// Attempts to open a media file and initialize demuxers, decoders (with `hwdec`),
+    /// language-prioritized audio/subtitle tracks, subtitle parsers, and pools.
+    fn open_with_hw(
+        path: &PathBuf,
+        hwdec: &HwdecConfig,
+        preferred_audio_langs: &[String],
+        preferred_sub_langs: &[String],
+    ) -> Result<Self, CoreError> {
         if !path.exists() {
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1628,7 +1876,9 @@ impl PlaybackSession {
             .iter()
             .find(|t| t.track_type == TrackType::Video)
             .cloned();
-        let at = available_audio_tracks.first().cloned();
+        let at = select_preferred_audio_track(&available_audio_tracks, preferred_audio_langs)
+            .and_then(|idx| available_audio_tracks.get(idx))
+            .cloned();
 
         let video_track_id = vt.as_ref().map(|t| t.track_id);
         let audio_track_id = at.as_ref().map(|t| t.track_id);
@@ -1648,11 +1898,11 @@ impl PlaybackSession {
             &stream_to_track_index,
         );
 
-        let selected_subtitle_track_index = choose_initial_subtitle_track(
+        let selected_subtitle_track_index = choose_initial_subtitle_track_with_prefs(
             &available_subtitle_tracks,
             &subtitle_embedded_flags,
             has_exact_stem_external_subtitle,
-            Some("en"),
+            preferred_sub_langs,
         );
         let subtitle_track_id = selected_subtitle_track_index.and_then(|idx| {
             let t = &available_subtitle_tracks[idx];
@@ -2979,7 +3229,9 @@ fn run_playback_worker_core(
         .as_ref()
         .map(|d| Settings::load(&d.settings_path()))
         .unwrap_or_default();
-    let mut replay_gain_mode = load_persisted_replay_gain_mode(user_dirs.as_ref());
+    let mut replay_gain_mode = parse_replay_gain_mode(settings.replay_gain_mode());
+    let preferred_audio_langs = settings.preferred_audio_langs();
+    let preferred_sub_langs = settings.preferred_sub_langs();
     let mut remember_settings = settings.get_bool(keys::REMEMBER_SETTINGS).unwrap_or(true);
     let mut remember_per_file = settings.get_bool(keys::REMEMBER_PER_FILE).unwrap_or(true);
     let mut resume_policy = settings
@@ -3000,14 +3252,15 @@ fn run_playback_worker_core(
     );
     resume_tracker.set_remember_per_file(remember_per_file);
 
-    // Open persistent local chat store (syncplay_chat.bin + InvertedIndexFts) and replay recent history.
+    // Open persistent local chat store (syncplay_chat.bin + InvertedIndexFts) with async background
+    // disk writer (`syncverse-chat-io`) and replay recent history.
     let mut chat_store = match user_dirs.as_ref() {
         Some(dirs) => {
             let _ = std::fs::create_dir_all(&dirs.state);
             let chat_path = dirs.state.join("syncplay_chat.bin");
-            ChatStore::open(&chat_path).unwrap_or_else(|_| ChatStore::new_in_memory())
+            AsyncChatStore::open(&chat_path).unwrap_or_else(|_| AsyncChatStore::new_in_memory())
         }
-        None => ChatStore::new_in_memory(),
+        None => AsyncChatStore::new_in_memory(),
     };
     let mut chat_dedup = ChatDeduplicator::default();
     {
@@ -3100,7 +3353,12 @@ fn run_playback_worker_core(
                     let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                     let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                     let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
-                    match PlaybackSession::open_with_hw(&path, &hwdec_config) {
+                    match PlaybackSession::open_with_hw(
+                        &path,
+                        &hwdec_config,
+                        &preferred_audio_langs,
+                        &preferred_sub_langs,
+                    ) {
                         Ok(mut new_session) => {
                             if let Some(notice) = new_session.fallback_notice.take() {
                                 let _ = event_tx.send(UiEvent::HudNotification {
@@ -3120,6 +3378,7 @@ fn run_playback_worker_core(
                             let open_decision = if let Ok(key) = FileKey::from_path(&path) {
                                 current_file_key = Some(key);
                                 let outcome = resume_tracker.on_open(key, dur_ms, in_party, now_ms);
+                                resume_tracker.set_current_path(&path);
                                 if let Some(mem) = outcome.memory {
                                     if mem.audio >= 0 {
                                         let _ = new_session.select_audio_track(mem.audio as u64);
@@ -7379,7 +7638,13 @@ fn run_playback_worker_core(
                     &current_aspect,
                 );
                 let now_ms = worker_start.elapsed().as_millis() as u64;
-                resume_tracker.on_tick(current_pts_ms.max(0.0) as u64, is_playing, &tick_mem, now_ms);
+                resume_tracker.record_progress(
+                    current_pts_ms.max(0.0) as u64,
+                    is_playing,
+                    &tick_mem,
+                    current_file_path.as_deref(),
+                    now_ms,
+                );
                 if let Some(err) = resume_tracker.take_error() {
                     let _ = event_tx.send(UiEvent::HudNotification {
                         text: format!("Resume save failed: {err}"),

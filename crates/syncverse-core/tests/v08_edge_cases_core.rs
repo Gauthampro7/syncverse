@@ -282,6 +282,7 @@ fn test_late_joiner_open_file_snaps_to_host_and_skips_solo_resume() {
         audio_delay_ms: 0,
         sub_delay_ms: 0,
         aspect: "auto".to_string(),
+        last_path: None,
     });
     rstore.save(&dirs.resume_path()).expect("save resume store");
 

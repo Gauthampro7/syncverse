@@ -344,7 +344,7 @@ pub struct SubtitleTrackCandidate {
 }
 
 /// Normalizes common ISO 639-1 / ISO 639-2 language codes to a canonical 2-letter tag.
-fn normalize_lang_tag(lang: &str) -> String {
+pub fn normalize_lang_tag(lang: &str) -> String {
     let base = lang
         .trim()
         .split(['-', '_'])
@@ -423,6 +423,63 @@ pub fn select_initial_subtitle_track(
         .or_else(|| pick_from_tier(&|c| c.is_external))
         .or_else(|| pick_from_tier(&|c| !c.is_external && c.is_forced))
         .or_else(|| pick_from_tier(&|c| !c.is_external && c.is_default))
+}
+
+/// Selects the initial subtitle track index using an ordered list of preferred ISO 639-1 /
+/// ISO 639-2 language codes (e.g., `["jpn", "ja", "eng", "en"]`).
+///
+/// Priority order:
+/// 1. External exact stem match (highest-priority preferred language first, else first exact match)
+/// 2. Any external sidecar (highest-priority preferred language first, else first external)
+/// 3. Embedded `is_forced` track (highest-priority preferred language first, else first forced)
+/// 4. Embedded track matching `preferred_langs` in priority order (preferring `is_default` on ties)
+/// 5. Embedded `is_default` track (fallback when no preferred language matches)
+///
+/// Returns `None` if no candidate satisfies any of the priority tiers.
+pub fn select_initial_subtitle_track_by_langs(
+    candidates: &[SubtitleTrackCandidate],
+    preferred_langs: &[String],
+) -> Option<usize> {
+    let pick_from_tier = |predicate: &dyn Fn(&SubtitleTrackCandidate) -> bool| -> Option<usize> {
+        for pref in preferred_langs {
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| predicate(c) && candidate_matches_lang(c, pref))
+            {
+                return Some(found.index);
+            }
+        }
+        candidates.iter().find(|c| predicate(c)).map(|c| c.index)
+    };
+
+    let pick_embedded_by_pref = || -> Option<usize> {
+        for pref in preferred_langs {
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| !c.is_external && c.is_default && candidate_matches_lang(c, pref))
+            {
+                return Some(found.index);
+            }
+            if let Some(found) = candidates
+                .iter()
+                .find(|c| !c.is_external && candidate_matches_lang(c, pref))
+            {
+                return Some(found.index);
+            }
+        }
+        None
+    };
+
+    pick_from_tier(&|c| c.is_external && c.exact_stem_match)
+        .or_else(|| pick_from_tier(&|c| c.is_external))
+        .or_else(|| pick_from_tier(&|c| !c.is_external && c.is_forced))
+        .or_else(pick_embedded_by_pref)
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|c| !c.is_external && c.is_default)
+                .map(|c| c.index)
+        })
 }
 
 #[cfg(test)]

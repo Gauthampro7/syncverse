@@ -214,7 +214,7 @@ fn should_attach_parent_console(args: &[String]) -> bool {
     }
     match args[1].as_str() {
         "--help" | "-h" | "help" | "version" | "--version" | "-v" | "-V" | "verify"
-        | "inspect" | "play" | "party" | "chat" => true,
+        | "diagnose" | "--diagnose" | "inspect" | "play" | "party" | "chat" => true,
         first if !first.starts_with('-') || is_play_option_flag(first) => {
             match parse_play_args(&args[1..]) {
                 Ok(opts) => opts.ticks.is_some() || opts.force_terminal,
@@ -300,6 +300,14 @@ fn main() {
                 std::process::exit(1);
             }
             run_verify_command();
+        }
+        "diagnose" | "--diagnose" => {
+            if args.len() > 2 {
+                eprintln!("[ERROR] Unknown argument '{}' for 'diagnose'.", args[2]);
+                print_usage();
+                std::process::exit(1);
+            }
+            run_diagnose_command();
         }
         "inspect" => {
             if args.len() < 3 {
@@ -498,6 +506,7 @@ fn format_usage(use_color: bool) -> String {
   {g}inspect{r} <FILE>                 Demux container headers, track inventory, and timescale metadata
   {g}party{r} [host|connect]           Run long-distance watch-party sync with NTP filter & PI PLL
   {g}chat{r} [demo|log|query|export]   Interact with or export the local 0xAA55 binary chat log
+  {g}diagnose{r}                       Print Markdown system diagnostics (HW decode, audio, display) (--diagnose)
   {g}verify{r}                         Run the Pi Framework Intent Verification Harness
   {g}version{r}                        Display engine version (-v, -V, --version)
   {g}help{r}                           Display this help message (-h, --help)
@@ -516,6 +525,7 @@ fn format_usage(use_color: bool) -> String {
   syncverse inspect video.mkv
   syncverse party host --port 18242
   syncverse chat export transcript.md
+  syncverse diagnose
   syncverse verify
 "
     )
@@ -524,6 +534,83 @@ fn format_usage(use_color: bool) -> String {
 /// Prints CLI usage instructions (with ANSI styling only on color-capable terminals).
 fn print_usage() {
     println!("{}", format_usage(stdout_supports_color()));
+}
+
+/// Builds a copy-pasteable Markdown diagnostic report covering Syncverse version,
+/// OS/architecture, detected hardware decode backends, audio output devices, and
+/// display server environment.
+pub fn format_diagnostic_report() -> String {
+    let mut out = String::new();
+    out.push_str("# Syncverse System Diagnostics\n\n");
+    out.push_str("## Environment\n");
+    out.push_str(&format!("- **Syncverse Version**: v{}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!(
+        "- **OS / Arch**: {} / {} ({})\n",
+        env::consts::OS,
+        env::consts::ARCH,
+        env::consts::FAMILY
+    ));
+
+    out.push_str("\n## Display Server\n");
+    #[cfg(windows)]
+    {
+        let session = env::var("SESSIONNAME").unwrap_or_else(|_| "Console".to_string());
+        out.push_str(&format!("- **Backend**: Windows Desktop (`SESSIONNAME={}`)\n", session));
+    }
+    #[cfg(not(windows))]
+    {
+        let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unset".to_string());
+        let wayland = env::var("WAYLAND_DISPLAY").unwrap_or_else(|_| "unset".to_string());
+        let x11 = env::var("DISPLAY").unwrap_or_else(|_| "unset".to_string());
+        let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unset".to_string());
+        out.push_str(&format!("- **XDG_SESSION_TYPE**: `{}`\n", session_type));
+        out.push_str(&format!("- **WAYLAND_DISPLAY**: `{}`\n", wayland));
+        out.push_str(&format!("- **DISPLAY (X11)**: `{}`\n", x11));
+        out.push_str(&format!("- **XDG_CURRENT_DESKTOP**: `{}`\n", desktop));
+    }
+
+    out.push_str("\n## Hardware Decode Backends\n");
+    let backends = syncverse_codecs::hwaccel::probe_available_backends();
+    for probe in backends {
+        let status = if probe.available {
+            "available"
+        } else {
+            "unavailable"
+        };
+        if let Some(ref dev) = probe.device_path {
+            out.push_str(&format!(
+                "- **{}**: {} (`{}`) — {}\n",
+                probe.backend.as_str(),
+                status,
+                dev.display(),
+                probe.detail
+            ));
+        } else {
+            out.push_str(&format!(
+                "- **{}**: {} — {}\n",
+                probe.backend.as_str(),
+                status,
+                probe.detail
+            ));
+        }
+    }
+
+    out.push_str("\n## Audio Output Devices\n");
+    let devices = syncverse_core::list_output_device_names();
+    if devices.is_empty() {
+        out.push_str("- *(none detected / headless audio environment)*\n");
+    } else {
+        for dev in devices {
+            out.push_str(&format!("- `{}`\n", dev));
+        }
+    }
+
+    out
+}
+
+/// Prints the copy-pasteable Markdown diagnostic report to stdout.
+fn run_diagnose_command() {
+    print!("{}", format_diagnostic_report());
 }
 
 /// Executes the Pi Framework Intent Verification Harness.
