@@ -32,13 +32,19 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Synchronized Shared Playlist Queue**: Host-authoritative room queue with `media_hash` matching so peers stay aligned across multi-file watch parties.
   - **Dual-Stack IPv6 & PCP (RFC 6887)**: Cross-platform dual-stack IPv6 sockets and Port Control Protocol firewall pinholes alongside UPnP/NAT-PMP.
   - **Decoupled Sync Worker**: Dedicated `syncverse-sync-worker` thread and non-blocking DNS resolution for jitter-free NTP/PLL synchronization.
+- **v1.3.0 Dual Subtitles, Studio Audio, Clips & Packaging Upgrades**:
+  - **Dual Subtitles & ASS Typesetting**: Simultaneous primary + secondary subtitle tracks (smart top/bottom non-overlapping layout), plus pure-Rust ASS `\move`, `\fs`, `\alpha`/`\1a`, `\k`/`\kf`/`\ko` karaoke sweeps, and `\clip` rectangular clipping.
+  - **Studio-Grade Audio & Hi-Res/Surround Output**: Native Hi-Res sample-rate preservation (`44.1`–`192 kHz` FLAC/PCM), Audio Output Modes (`Stereo`, `Dialogue Boost`, `5.1/7.1 Surround Passthrough`, `Mono`), Mid/Side Stereo Spatializer (`0%–200%`), and ITU-R BS.1770 K-weighted Momentary Loudness (`LUFS`) & peak metering.
+  - **Frame-Accurate Clip Export & A–B Loop Export**: Exact `[start, end]` frame-accurate export alongside lossless keyframe mode, live progress & cancellation, `/clip --accurate`, and 1-click A–B loop export.
+  - **Native Taskbar / Dock Progress**: Zero-dependency Win32 `ITaskbarList3` progress on Windows and D-Bus `Unity.LauncherEntry` dock progress on Linux.
+  - **SHA-256 Verified Updater & Packaging**: Pure-Rust FIPS 180-4 SHA-256 `SHA256SUMS.txt` release verification, plus Flatpak, AppImage, and FreeDesktop AppStream metadata.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
 
 ## 📥 Installation
 
-### Linux (Prebuilt Tarball, Native Build & RPM Spec)
+### Linux (Prebuilt Tarball, Flatpak, AppImage, RPM & Native Build)
 Download `syncverse-v1.0.0-linux-x86_64.tar.gz` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page, extract it, and run `./syncverse`.
 
 To build from source on Fedora Linux, install dependencies and run the local installer script:
@@ -46,7 +52,10 @@ To build from source on Fedora Linux, install dependencies and run the local ins
 sudo dnf install rust cargo clang-devel ffmpeg-free-devel alsa-lib-devel desktop-file-utils
 ./scripts/install_linux.sh
 ```
-This builds the optimized release binary, installs `~/.local/bin/syncverse`, validates and installs the `.desktop` entry and scalable SVG icon, and refreshes desktop caches. For native RPM packaging, see [`packaging/linux/syncverse.spec`](packaging/linux/syncverse.spec).
+This builds the optimized release binary, installs `~/.local/bin/syncverse`, validates and installs the `.desktop` entry and scalable SVG icon, and refreshes desktop caches. Additional Linux packaging assets are provided under `packaging/linux/`:
+- **Flatpak**: `com.syncverse.Syncverse.yml` (with FreeDesktop AppStream metadata `com.syncverse.Syncverse.metainfo.xml`)
+- **AppImage**: `build_appimage.sh`
+- **RPM**: [`packaging/linux/syncverse.spec`](packaging/linux/syncverse.spec)
 
 ### Windows (Inno Setup Installer)
 Download `Syncverse-Setup-v1.0.0-x64.exe` from the [GitHub Releases](https://github.com/Gauthampro7/syncverse/releases) page (built automatically via `.github/workflows/release-windows.yml`) and run it. The installer bundles the required runtime DLLs, configures Windows App Paths, optionally adds a Windows Defender Firewall rule for Watch Party UDP traffic, registers media file associations, and refreshes Explorer associations via `SHChangeNotify`.

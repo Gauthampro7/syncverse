@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+### Added
+- **Dual Subtitles & Advanced ASS Typesetting**: Added simultaneous primary + secondary subtitle tracks with smart top/bottom non-overlapping layout for language learning and dual-sub anime, plus pure-Rust ASS `\move(x1,y1,x2,y2[,t1,t2])` motion interpolation, `\fs` relative font scaling, `\alpha`/`\1a` per-span transparency, `\k`/`\kf`/`\ko` karaoke timing sweep highlights, and `\clip` rectangular clipping.
+- **Studio-Grade Audio & Hi-Res/Surround Output**: Added native Hi-Res sample-rate preservation (`44.1` / `48` / `88.2` / `96` / `192 kHz` FLAC/PCM without lossy resampling), selectable Audio Output Modes (`Stereo`, `Dialogue Boost`, `5.1/7.1 Surround Passthrough`, `Mono`), zero-allocation Mid/Side Stereo Spatializer (`0%–200%` width), and zero-allocation ITU-R BS.1770 K-weighted Momentary Loudness (`LUFS`) & peak metering.
+- **Frame-Accurate Smart Clip Export & A–B Loop Export**: Added exact `[start, end]` frame-accurate clip export mode alongside instant zero-reencode lossless keyframe mode, live export progress & cancellation, `/clip --accurate`, and 1-click A–B loop clip export from the controls bar.
+- **Native Taskbar / Dock Progress**: Added zero-dependency Win32 COM `ITaskbarList3` taskbar progress on Windows and `com.canonical.Unity.LauncherEntry` D-Bus dock progress on Linux (GNOME Dash-to-Dock / KDE Plasma).
+- **SHA-256 Verified Updater & Linux Packaging Ecosystem**: Added pure-Rust FIPS 180-4 SHA-256 `SHA256SUMS.txt` verification in the release updater, plus Flatpak manifest (`com.syncverse.Syncverse.yml`), FreeDesktop AppStream metadata (`com.syncverse.Syncverse.metainfo.xml`), and AppImage builder (`build_appimage.sh`).
+
+### Changed
+- Updated `README.md` with `v1.3.0` feature highlights and expanded Linux packaging documentation (Flatpak, AppImage, RPM, Tarball).
+
 ## [1.2.0] - 2026-12-25
 
 ### Added
