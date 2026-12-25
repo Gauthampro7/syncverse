@@ -229,6 +229,8 @@ struct Current {
     /// Last position reported (ms), flushed on stop/open-other.
     pos_ms: u64,
     memory: FileMemory,
+    /// Last-known filesystem path for this file (persisted in 10th TSV column).
+    last_path: Option<String>,
 }
 
 fn unix_secs() -> u64 {
@@ -350,6 +352,7 @@ impl ResumeTracker {
             },
             _ => ResumeDecision::None,
         };
+        let saved_last_path = saved.as_ref().and_then(|e| e.last_path.clone());
         let memory = saved
             .filter(|_| self.remember_per_file)
             .map(|e| FileMemory {
@@ -365,9 +368,37 @@ impl ResumeTracker {
             in_party,
             pos_ms: 0,
             memory: memory.clone().unwrap_or_default(),
+            last_path: saved_last_path,
         });
         self.last_save_ms = Some(now_ms);
         OpenOutcome { decision, memory }
+    }
+
+    /// Associates a filesystem path with the currently open media entry so subsequent
+    /// saves populate [`ResumeEntry::last_path`] for "Continue Watching".
+    pub fn set_current_path(&mut self, path: impl AsRef<Path>) {
+        if let Some(c) = &mut self.current {
+            let s = path.as_ref().to_string_lossy().into_owned();
+            if !s.is_empty() {
+                c.last_path = Some(s);
+            }
+        }
+    }
+
+    /// Records playback progress along with an optional filesystem path, populating
+    /// [`ResumeEntry::last_path`] and performing a throttled save identically to [`Self::on_tick`].
+    pub fn record_progress(
+        &mut self,
+        pos_ms: u64,
+        playing: bool,
+        memory: &FileMemory,
+        path: Option<&Path>,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(p) = path {
+            self.set_current_path(p);
+        }
+        self.on_tick(pos_ms, playing, memory, now_ms)
     }
 
     /// Periodic call (any rate) with the current position and presentation state.
@@ -451,6 +482,9 @@ impl ResumeTracker {
             e.audio_delay_ms = c.memory.audio_delay_ms;
             e.sub_delay_ms = c.memory.sub_delay_ms;
             e.aspect = c.memory.aspect.clone();
+        }
+        if let Some(ref p) = c.last_path {
+            e.last_path = Some(p.clone());
         }
         e.updated = unix_secs();
         // Nothing worth remembering: avoid polluting the store with default entries.

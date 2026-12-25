@@ -14,9 +14,12 @@ pub mod userdata;
 
 pub use crc::Crc32;
 pub use error::CommonError;
-pub use path::normalize_target_path;
+pub use path::{find_next_episode, normalize_target_path};
 pub use reader::{BitReader, ByteReader};
-pub use subtitles::{SubtitleCue, SubtitleSource, SubtitleTextSpan, SubtitleTrack};
+pub use subtitles::{
+    normalize_lang_tag, select_initial_subtitle_track_by_langs, SubtitleCue, SubtitleSource,
+    SubtitleTextSpan, SubtitleTrack,
+};
 pub use time::{MediaTime, WallTime};
 pub use userdata::{
     atomic_write, FileKey, ResumeEntry, ResumeStore, Settings, UserDataError, UserDirs,

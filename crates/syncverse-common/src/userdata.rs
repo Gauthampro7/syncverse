@@ -325,10 +325,26 @@ pub mod keys {
     pub const EQ: &str = "eq";
     /// ReplayGain loudness normalization mode (`"off"`, `"track"`, or `"album"`).
     pub const REPLAY_GAIN_MODE: &str = "replay_gain_mode";
+    /// Comma-separated preferred audio ISO 639-1/639-2 language codes (e.g. `"jpn,ja,eng,en"`).
+    pub const PREFERRED_AUDIO_LANGS: &str = "preferred_audio_langs";
+    /// Comma-separated preferred subtitle ISO 639-1/639-2 language codes (e.g. `"eng,en"`).
+    pub const PREFERRED_SUB_LANGS: &str = "preferred_sub_langs";
 }
 
 /// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
 pub const DEFAULT_REPLAY_GAIN_MODE: &str = "track";
+/// Default preferred audio languages when [`keys::PREFERRED_AUDIO_LANGS`] is unset (empty = container default).
+pub const DEFAULT_PREFERRED_AUDIO_LANGS: &str = "";
+/// Default preferred subtitle languages when [`keys::PREFERRED_SUB_LANGS`] is unset.
+pub const DEFAULT_PREFERRED_SUB_LANGS: &str = "eng,en";
+
+/// Parses a comma-separated ISO 639-1/639-2 language preference list into normalized lowercase codes.
+fn parse_lang_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|tok| tok.trim().to_ascii_lowercase())
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
 
 /// Versioned `key=value` settings with unknown-key preservation.
 ///
@@ -482,6 +498,38 @@ impl Settings {
         };
         self.set(keys::REPLAY_GAIN_MODE, normalized);
     }
+
+    /// Returns the ordered list of preferred audio ISO 639-1/639-2 language codes
+    /// (default: empty when [`keys::PREFERRED_AUDIO_LANGS`] is unset).
+    pub fn preferred_audio_langs(&self) -> Vec<String> {
+        let raw = self
+            .get(keys::PREFERRED_AUDIO_LANGS)
+            .unwrap_or(DEFAULT_PREFERRED_AUDIO_LANGS);
+        parse_lang_list(raw)
+    }
+
+    /// Sets [`keys::PREFERRED_AUDIO_LANGS`] from a comma-separated list of ISO 639-1/639-2 codes
+    /// (e.g. `"jpn,ja,eng,en"`).
+    pub fn set_preferred_audio_langs(&mut self, langs: &str) {
+        let normalized = parse_lang_list(langs).join(",");
+        self.set(keys::PREFERRED_AUDIO_LANGS, normalized);
+    }
+
+    /// Returns the ordered list of preferred subtitle ISO 639-1/639-2 language codes
+    /// (default: `["eng", "en"]` when [`keys::PREFERRED_SUB_LANGS`] is unset).
+    pub fn preferred_sub_langs(&self) -> Vec<String> {
+        let raw = self
+            .get(keys::PREFERRED_SUB_LANGS)
+            .unwrap_or(DEFAULT_PREFERRED_SUB_LANGS);
+        parse_lang_list(raw)
+    }
+
+    /// Sets [`keys::PREFERRED_SUB_LANGS`] from a comma-separated list of ISO 639-1/639-2 codes
+    /// (e.g. `"eng,en"`).
+    pub fn set_preferred_sub_langs(&mut self, langs: &str) {
+        let normalized = parse_lang_list(langs).join(",");
+        self.set(keys::PREFERRED_SUB_LANGS, normalized);
+    }
 }
 
 // ───────────────────────────── file key ─────────────────────────────
@@ -562,6 +610,8 @@ pub struct ResumeEntry {
     pub aspect: String,
     /// Unix seconds of last update.
     pub updated: u64,
+    /// Optional last-known filesystem path (backward-compatible 10th TSV column for "Continue Watching").
+    pub last_path: Option<String>,
 }
 
 impl ResumeEntry {
@@ -577,6 +627,7 @@ impl ResumeEntry {
             sub_delay_ms: 0,
             aspect: "auto".into(),
             updated: 0,
+            last_path: None,
         }
     }
 
@@ -597,18 +648,42 @@ impl ResumeEntry {
         } else {
             aspect
         };
-        format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            self.key.to_text(),
-            self.pos_ms,
-            self.dur_ms,
-            self.audio,
-            self.sub,
-            self.audio_delay_ms,
-            self.sub_delay_ms,
-            aspect,
-            self.updated
-        )
+        let sanitized_path = self
+            .last_path
+            .as_deref()
+            .map(|p| {
+                p.chars()
+                    .filter(|&c| c != '\t' && c != '\r' && c != '\n')
+                    .collect::<String>()
+            })
+            .filter(|p| !p.is_empty());
+        match sanitized_path {
+            Some(path) => format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.key.to_text(),
+                self.pos_ms,
+                self.dur_ms,
+                self.audio,
+                self.sub,
+                self.audio_delay_ms,
+                self.sub_delay_ms,
+                aspect,
+                self.updated,
+                path
+            ),
+            None => format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.key.to_text(),
+                self.pos_ms,
+                self.dur_ms,
+                self.audio,
+                self.sub,
+                self.audio_delay_ms,
+                self.sub_delay_ms,
+                aspect,
+                self.updated
+            ),
+        }
     }
 
     fn from_line(line: &str) -> Option<Self> {
@@ -616,6 +691,11 @@ impl ResumeEntry {
         if f.len() < 9 {
             return None;
         }
+        let last_path = f
+            .get(9)
+            .copied()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Some(Self {
             key: FileKey::parse(f[0])?,
             pos_ms: f[1].parse().ok()?,
@@ -626,6 +706,7 @@ impl ResumeEntry {
             sub_delay_ms: f[6].parse().ok()?,
             aspect: f[7].to_owned(),
             updated: f[8].parse().ok()?,
+            last_path,
         })
     }
 }
@@ -712,6 +793,23 @@ impl ResumeStore {
     /// Iterates entries, most recent first.
     pub fn iter(&self) -> impl Iterator<Item = &ResumeEntry> {
         self.entries.iter()
+    }
+
+    /// Returns up to `limit` unfinished entries eligible for "Continue Watching"
+    /// (`pos_ms >= 30_000 && pos_ms + 60_000 <= dur_ms`), sorted by `updated` descending.
+    pub fn continue_watching(&self, limit: usize) -> Vec<ResumeEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut items: Vec<ResumeEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.pos_ms >= 30_000 && e.pos_ms.saturating_add(60_000) <= e.dur_ms)
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.updated));
+        items.truncate(limit);
+        items
     }
 }
 
@@ -903,5 +1001,91 @@ mod tests {
         assert!(orphans.is_empty(), "unexpected orphan files: {orphans:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferred_language_settings_defaults_and_roundtrip() {
+        let mut s = Settings::default();
+        assert!(s.preferred_audio_langs().is_empty());
+        assert_eq!(s.preferred_sub_langs(), vec!["eng", "en"]);
+
+        s.set_preferred_audio_langs(" JPN , ja, , ENG ");
+        s.set_preferred_sub_langs("en, eng, fr");
+        assert_eq!(s.preferred_audio_langs(), vec!["jpn", "ja", "eng"]);
+        assert_eq!(s.preferred_sub_langs(), vec!["en", "eng", "fr"]);
+
+        let reparsed = Settings::parse(&s.to_text());
+        assert_eq!(reparsed.preferred_audio_langs(), vec!["jpn", "ja", "eng"]);
+        assert_eq!(reparsed.preferred_sub_langs(), vec!["en", "eng", "fr"]);
+    }
+
+    #[test]
+    fn resume_tsv_9col_backward_compat_and_10col_continue_watching() {
+        // Legacy 9-column resume.tsv parses cleanly with last_path = None.
+        let legacy = "# syncverse resume v1\n\
+            100-00000001-00000002\t45000\t300000\t-1\t-1\t0\t0\tauto\t1700000010\n";
+        let legacy_store = ResumeStore::parse(legacy);
+        let k_legacy = FileKey {
+            size: 100,
+            head_crc: 1,
+            tail_crc: 2,
+        };
+        let e_legacy = legacy_store.get(&k_legacy).expect("legacy entry parsed");
+        assert_eq!(e_legacy.last_path, None);
+        assert_eq!(e_legacy.pos_ms, 45_000);
+
+        // 10-column TSV roundtrips last_path and continue_watching filters/sorts properly.
+        let mut st = ResumeStore::new();
+        let mut e1 = ResumeEntry::new(FileKey {
+            size: 1,
+            head_crc: 1,
+            tail_crc: 1,
+        });
+        e1.pos_ms = 60_000;
+        e1.dur_ms = 600_000;
+        e1.updated = 100;
+        e1.last_path = Some("/videos/older_show.mkv".into());
+
+        let mut e2 = ResumeEntry::new(FileKey {
+            size: 2,
+            head_crc: 2,
+            tail_crc: 2,
+        });
+        e2.pos_ms = 120_000;
+        e2.dur_ms = 600_000;
+        e2.updated = 500;
+        e2.last_path = Some("/videos/newest_movie.mkv".into());
+
+        // Excluded: too close to start (<30s)
+        let mut e_early = ResumeEntry::new(FileKey {
+            size: 3,
+            head_crc: 3,
+            tail_crc: 3,
+        });
+        e_early.pos_ms = 29_999;
+        e_early.dur_ms = 600_000;
+        e_early.updated = 900;
+
+        // Excluded: within 60s of end
+        let mut e_finished = ResumeEntry::new(FileKey {
+            size: 4,
+            head_crc: 4,
+            tail_crc: 4,
+        });
+        e_finished.pos_ms = 540_001;
+        e_finished.dur_ms = 600_000;
+        e_finished.updated = 950;
+
+        st.put(e1);
+        st.put(e2);
+        st.put(e_early);
+        st.put(e_finished);
+
+        let roundtripped = ResumeStore::parse(&st.to_text());
+        let cw = roundtripped.continue_watching(10);
+        assert_eq!(cw.len(), 2);
+        assert_eq!(cw[0].last_path.as_deref(), Some("/videos/newest_movie.mkv"));
+        assert_eq!(cw[1].last_path.as_deref(), Some("/videos/older_show.mkv"));
+        assert_eq!(roundtripped.continue_watching(1).len(), 1);
     }
 }
