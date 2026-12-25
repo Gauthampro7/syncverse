@@ -4,6 +4,15 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-25
+
+### Added
+- **GPU Video Polish & HDR10**: Added CAS sharpening & debanding shader controls in the video settings UI, HDR10 BT.2390 tone-mapping with native P010LE planar upload, and Vulkan/CUDA hardware decode probing alongside VA-API/D3D11VA.
+- **Subtitles & MKV Fonts**: Extended ASS V4+ subtitle styling (`\pos`, `\fad`) and wired embedded MKV font attachment loading.
+- **Watch-Party Controls**: Added DJ lock, interactive `PollState` tallies, `HostHandoff` controls, and media-hash persistent bookmarks.
+- **Runtime & Desktop Integration**: Added audio/subtitle language preference rules, auto-next-episode queueing, continue watching persistence, async chat I/O, MPRIS2 desktop media controls, and `--diagnose` CLI diagnostics.
+- **UI & UX Polish**: Added theme presets, video zoom/pan controls, tap-to-sync shortcut, and draggable A-B repeat loop handles.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added

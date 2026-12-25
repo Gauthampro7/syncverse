@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Fri Dec 25 2026 Gautham - 1.1.0-1
+- v1.1.0 release: GPU CAS/deband shader controls, HDR10 BT.2390 with native P010LE, Vulkan/CUDA hwdec, ASS V4+ styling & MKV fonts, DJ lock/polls/host handoff, language rules, auto-next-episode, MPRIS2, --diagnose CLI, and UX polish
+
 * Thu Dec 24 2026 Gautham - 1.0.0-1
 - Stable v1.0.0 release: standalone native media player & synchronized watch-party platform with Windows native hardening, gateway discovery, and full cross-platform CI parity
 
