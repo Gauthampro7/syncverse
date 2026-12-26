@@ -14,6 +14,7 @@ pub mod render;
 pub mod scrubber;
 pub mod snapshot;
 pub mod stats_overlay;
+pub mod sync_graph;
 pub mod terminal;
 
 /// Re-exported `egui` crate for headless UI rendering and cross-crate integration tests.
@@ -59,6 +60,10 @@ pub use snapshot::{
 };
 pub use stats_overlay::{
     AudioStatsInfo, StatsOverlay, StatsOverlaySnapshot, SyncStatsInfo, VideoStatsInfo,
+};
+pub use sync_graph::{
+    render_sync_telemetry_graph, SyncTelemetryHistory, SyncTelemetrySample, SyncTelemetrySummary,
+    SYNC_HISTORY_LEN,
 };
 pub use terminal::{
     get_terminal_size, parse_key_sequence, render_hotkeys_footer, render_osd_hud,
