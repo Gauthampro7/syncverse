@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::ChatError;
-use crate::export::TranscriptFormat;
+use crate::export::{ChatExportFormat, TranscriptFormat};
 
 /// Export format for the `/export [md|json]` slash command (alias for [`TranscriptFormat`]).
 pub type ExportFormat = TranscriptFormat;
@@ -645,6 +645,145 @@ pub fn parse_export_command(input: &str) -> Option<Result<ExportFormat, ChatErro
     }
 }
 
+/// Moderation and chat-export slash commands parsed without breaking exhaustive matches on
+/// [`ParsedSlashCommand`] across sibling crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModerationOrExportCommand {
+    /// `/kick <user> [reason]`: Removes a participant from the room.
+    Kick {
+        /// Target participant username.
+        target: String,
+        /// Optional moderation reason.
+        reason: Option<String>,
+    },
+    /// `/ban <user> [reason]`: Bans a participant from rejoining the room.
+    Ban {
+        /// Target participant username.
+        target: String,
+        /// Optional moderation reason.
+        reason: Option<String>,
+    },
+    /// `/unban <user>`: Revokes an active ban for a participant username.
+    Unban {
+        /// Target participant username.
+        target: String,
+    },
+    /// `/lock` or `/unlock`: Locks or unlocks the room against new joins.
+    RoomLock {
+        /// `true` to lock the room, `false` to unlock it.
+        locked: bool,
+    },
+    /// `/export-chat [md|txt|jsonl|bookmarks]`: Exports chat transcript or bookmark cue sheet.
+    ExportChat {
+        /// Selected export format (defaults to [`ChatExportFormat::Markdown`]).
+        format: ChatExportFormat,
+    },
+}
+
+/// Splits a command argument tail into `(target_username, optional_reason)`, supporting double-quoted
+/// usernames containing spaces.
+fn parse_target_and_reason(rest: &str, usage: &str) -> Result<(String, Option<String>), ChatError> {
+    let s = rest.trim();
+    if s.is_empty() {
+        return Err(ChatError::InvalidCommand(usage.to_string()));
+    }
+
+    if let Some(after_open) = s.strip_prefix('"') {
+        let Some(close_idx) = after_open.find('"') else {
+            return Err(ChatError::InvalidCommand(format!(
+                "unterminated quote in target username ({})",
+                usage
+            )));
+        };
+        let target = after_open[..close_idx].trim();
+        if target.is_empty() {
+            return Err(ChatError::InvalidCommand(usage.to_string()));
+        }
+        let reason_str = after_open[close_idx + 1..].trim();
+        let reason = if reason_str.is_empty() {
+            None
+        } else {
+            Some(reason_str.to_string())
+        };
+        Ok((target.to_string(), reason))
+    } else {
+        let mut iter = s.splitn(2, char::is_whitespace);
+        let target = iter.next().unwrap_or("").trim();
+        if target.is_empty() {
+            return Err(ChatError::InvalidCommand(usage.to_string()));
+        }
+        let reason_str = iter.next().map(str::trim).unwrap_or("");
+        let reason = if reason_str.is_empty() {
+            None
+        } else {
+            Some(reason_str.to_string())
+        };
+        Ok((target.to_string(), reason))
+    }
+}
+
+/// Parses moderation and chat-export slash commands:
+/// - `/kick <user> [reason]`
+/// - `/ban <user> [reason]`
+/// - `/unban <user>`
+/// - `/lock`
+/// - `/unlock`
+/// - `/export-chat [md|txt|jsonl|bookmarks]`
+///
+/// Returns `None` if `input` does not match one of these commands.
+pub fn parse_moderation_or_export_command(
+    input: &str,
+) -> Option<Result<ModerationOrExportCommand, ChatError>> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let after_slash = trimmed[1..].trim_start();
+    let mut parts = after_slash.split_whitespace();
+    let cmd = parts.next()?;
+    let rest = after_slash[cmd.len()..].trim();
+
+    match cmd.to_ascii_lowercase().as_str() {
+        "kick" => {
+            let res = parse_target_and_reason(rest, "/kick requires a target username (e.g. /kick Alice [reason])")
+                .map(|(target, reason)| ModerationOrExportCommand::Kick { target, reason });
+            Some(res)
+        }
+        "ban" => {
+            let res = parse_target_and_reason(rest, "/ban requires a target username (e.g. /ban Bob [reason])")
+                .map(|(target, reason)| ModerationOrExportCommand::Ban { target, reason });
+            Some(res)
+        }
+        "unban" => {
+            let target = rest.trim_matches('"').trim();
+            if target.is_empty() {
+                Some(Err(ChatError::InvalidCommand(
+                    "/unban requires a target username (e.g. /unban Bob)".into(),
+                )))
+            } else {
+                Some(Ok(ModerationOrExportCommand::Unban {
+                    target: target.to_string(),
+                }))
+            }
+        }
+        "lock" => Some(Ok(ModerationOrExportCommand::RoomLock { locked: true })),
+        "unlock" => Some(Ok(ModerationOrExportCommand::RoomLock { locked: false })),
+        "export-chat" => match parts.next() {
+            None => Some(Ok(ModerationOrExportCommand::ExportChat {
+                format: ChatExportFormat::Markdown,
+            })),
+            Some(arg) => match ChatExportFormat::parse(arg) {
+                Some(format) => Some(Ok(ModerationOrExportCommand::ExportChat { format })),
+                None => Some(Err(ChatError::InvalidCommand(format!(
+                    "invalid /export-chat format: {} (expected 'md', 'txt', 'jsonl', or 'bookmarks')",
+                    arg
+                )))),
+            },
+        },
+        _ => None,
+    }
+}
+
 /// Helper parsing signed millisecond delay strings (e.g. `"+100"`, `"-50"`, `"150ms"`, `"+1.5s"`).
 pub fn parse_delay_ms(s: &str) -> Result<i64, ChatError> {
     let trimmed = s.trim();
@@ -813,6 +952,12 @@ pub fn format_help(command: Option<&str>) -> String {
         Some("sync-status") => "📖 /sync-status\nDisplays real-time synchronization metrics (phase error, RTT, PLL zone).".to_string(),
         Some("clear") | Some("cls") => "📖 /clear [all|compact]\nClears the local watch-party chat view, rotates/compacts syncplay_chat.bin (preserving bookmarks by default; pass 'all' to clear bookmarks too).".to_string(),
         Some("export") => "📖 /export [md|json]\nExports the room chat transcript to a Markdown (.md) or JSON (.json) file.\nExample: /export, /export md, /export json".to_string(),
+        Some("export-chat") => "📖 /export-chat [md|txt|jsonl|bookmarks]\nExports the room chat transcript or bookmarks cue sheet.\nExample: /export-chat, /export-chat jsonl, /export-chat bookmarks".to_string(),
+        Some("kick") => "📖 /kick <user> [reason]\nKicks a participant from the watch-party room (host/moderator only).\nExample: /kick Alice spamming".to_string(),
+        Some("ban") => "📖 /ban <user> [reason]\nBans a participant from rejoining the watch-party room (host/moderator only).\nExample: /ban Bob spoilers".to_string(),
+        Some("unban") => "📖 /unban <user>\nRemoves a ban for a participant username (host/moderator only).\nExample: /unban Bob".to_string(),
+        Some("lock") => "📖 /lock\nLocks the watch-party room against new joins.".to_string(),
+        Some("unlock") => "📖 /unlock\nUnlocks the watch-party room to allow new joins.".to_string(),
         Some("loop") | Some("repeat") => "📖 /loop [on|off|toggle]\nToggles or sets video repeat / loop playback mode.\nExample: /loop on, /loop off, /loop".to_string(),
         Some("who") | Some("users") | Some("members") => "📖 /who\nLists all connected watch-party participants, latency (RTT), and readiness.".to_string(),
         Some("mute") | Some("unmute") => "📖 /mute [on|off|toggle]\nMutes or unmutes local audio output.".to_string(),
