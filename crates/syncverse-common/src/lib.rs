@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod bookmarks;
 pub mod chapters;
 pub mod crc;
 pub mod error;
@@ -14,6 +15,11 @@ pub mod subtitle_search;
 pub mod subtitles;
 pub mod time;
 pub mod userdata;
+
+pub use bookmarks::{
+    build_unified_timeline, MediaBookmark, MediaBookmarkStore, TimelineEntryKind,
+    TimelineJumpEntry, MAX_BOOKMARKS_PER_MEDIA, MAX_BOOKMARK_MEDIA_KEYS,
+};
 
 pub use chapters::{
     classify_chapter_title, find_skippable_chapter, ChapterCategory, ChapterSkipDecision,
