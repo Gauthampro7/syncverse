@@ -21,9 +21,10 @@ pub use audio::{
     unpack_pcm, unpack_vorbis_audio_packet, AudioCodec, AudioDecoder, AudioDynamicsCompressor,
     AudioEqualizer10Band, AudioEqualizerConfig, AudioOutputMode, AudioStereoPan, EqualizerPreset,
     LinearResampler, LoudnessNormalizerConfig, MomentaryLoudnessMeter, OpusBandwidth, OpusMode,
-    OpusToc, PcmFormat, ReplayGainMetadata, ReplayGainMode, StereoSpatializer,
+    OpusToc, PcmFormat, ReplayGainMetadata, ReplayGainMode, SpectrumSnapshot, StereoSpatializer,
     UniversalAudioDecoder, UniversalAudioError, VorbisIdentificationHeader, WsolaTimeStretcher,
-    BAND_FREQUENCIES, WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
+    AudioSpectrumAnalyzer, BAND_FREQUENCIES, SPECTRUM_BAR_COUNT, SPECTRUM_FFT_SIZE,
+    WSOLA_MAX_SPEED, WSOLA_MIN_SPEED,
 };
 pub use color::{
     clamp_u8, convert_rgba_to_terminal, convert_yuv420p_to_rgba, convert_yuv420p_to_terminal,
