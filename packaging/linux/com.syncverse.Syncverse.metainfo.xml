@@ -34,6 +34,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.5.0" date="2026-12-26">
+      <description>
+        <p>
+          Syncverse v1.5.0 adds GPU video rotation, mirror flip, and single-pass
+          spatial deinterlacing, host watch-party moderation and room lock controls,
+          customizable keyboard shortcuts with presets, chat transcript and bookmark
+          export, and PLS/XSPF playlist support.
+        </p>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-26">
       <description>
         <p>
