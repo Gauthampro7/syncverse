@@ -75,6 +75,10 @@ pub struct HostPartyDialog {
     pub punch_status: Option<(String, bool)>,
     /// Optional UDP relay server address (`host:port`) for Symmetric NAT / CGNAT traversal.
     pub relay_addr: String,
+    /// Last invite URL encoded into `cached_qr` so per-frame rendering does zero encoding work.
+    cached_qr_url: String,
+    /// Cached pure-Rust QR code matrix for the current invite link.
+    cached_qr: Option<crate::qr_code::QrCode>,
     /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
     copy_feedback: CopyFeedback,
 }
@@ -101,6 +105,8 @@ impl Default for HostPartyDialog {
             is_hosting_pending: false,
             punch_status: None,
             relay_addr: String::new(),
+            cached_qr_url: String::new(),
+            cached_qr: None,
             copy_feedback: CopyFeedback::new(),
         }
     }
@@ -118,6 +124,29 @@ impl HostPartyDialog {
     /// Returns a reference to the transient copy confirmation tracker.
     pub fn copy_feedback(&self) -> &CopyFeedback {
         &self.copy_feedback
+    }
+
+    /// Returns the currently cached invite [`crate::qr_code::QrCode`], if encoded.
+    pub fn cached_qr(&self) -> Option<&crate::qr_code::QrCode> {
+        self.cached_qr.as_ref()
+    }
+
+    /// Returns the invite URL key currently stored in the QR cache.
+    pub fn cached_qr_url(&self) -> &str {
+        &self.cached_qr_url
+    }
+
+    /// Ensures the cached QR code matches `invite_url`, re-encoding only when the URL changes.
+    pub fn ensure_invite_qr_cached(
+        &mut self,
+        invite_url: &str,
+    ) -> Option<&crate::qr_code::QrCode> {
+        if self.cached_qr_url != invite_url {
+            self.cached_qr_url.clear();
+            self.cached_qr_url.push_str(invite_url);
+            self.cached_qr = crate::qr_code::QrCode::encode_str(invite_url).ok();
+        }
+        self.cached_qr.as_ref()
     }
 
     /// Builds a shareable [`RoomInvite`] from the dialog's public (STUN) or local LAN endpoint,
@@ -323,15 +352,16 @@ impl HostPartyDialog {
                     });
 
                     ui.add_space(4.0);
+                    let invite_uri = self.invite_link();
+                    self.ensure_invite_qr_cached(&invite_uri);
                     ui.horizontal_wrapped(|ui| {
-                        let invite_uri = self.invite_link();
                         if self
                             .copy_feedback
                             .copy_button(ui, "host_invite_link", "🔗 Copy Invite Link")
                             .on_hover_text(format!("Copy shareable invite code: {}", invite_uri))
                             .clicked()
                         {
-                            ui.ctx().copy_text(invite_uri);
+                            ui.ctx().copy_text(invite_uri.clone());
                             self.copy_feedback.trigger("host_invite_link");
                         }
                         ui.label(
@@ -339,6 +369,36 @@ impl HostPartyDialog {
                                 .small()
                                 .color(Color32::from_rgb(148, 163, 184)),
                         );
+                    });
+
+                    egui::CollapsingHeader::new(
+                        RichText::new("📱 Show Invite QR Code").strong(),
+                    )
+                    .id_salt("host_invite_qr_collapse")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let qr_size = (ui.available_width() - 16.0)
+                            .min((max_size.x - 48.0).max(88.0))
+                            .min((max_size.y * 0.55).max(88.0))
+                            .clamp(88.0, 180.0);
+                        if let Some(ref qr) = self.cached_qr {
+                            ui.vertical_centered(|ui| {
+                                crate::qr_code::render_qr_code(ui, qr, qr_size);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Scan to share syncverse:// invite link")
+                                        .small()
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            });
+                        } else {
+                            ui.label(
+                                RichText::new("Invite link exceeds QR code byte limit (271 bytes).")
+                                    .small()
+                                    .italics()
+                                    .color(Color32::from_rgb(251, 146, 60)),
+                            );
+                        }
                     });
 
                     ui.label(
@@ -1160,13 +1220,32 @@ impl OpenUrlDialog {
         cached_clipboard: Option<&str>,
         command_tx: &Sender<PlayerCommand>,
     ) -> Option<String> {
+        let mut empty = crate::gui::stream_bookmarks::StreamBookmarkStore::new();
+        self.show_with_bookmarks(ctx, cached_clipboard, command_tx, &mut empty)
+            .0
+    }
+
+    /// Renders the Open Network Stream URL modal dialog along with a scrollable
+    /// `"⭐ Saved & Recent Streams"` list backed by [`crate::gui::StreamBookmarkStore`].
+    ///
+    /// Returns `(submitted_url, bookmarks_mutated)` where `bookmarks_mutated` is `true`
+    /// when the user pinned, unpinned, or removed an entry so the caller can atomically
+    /// persist the updated store.
+    pub fn show_with_bookmarks(
+        &mut self,
+        ctx: &Context,
+        cached_clipboard: Option<&str>,
+        command_tx: &Sender<PlayerCommand>,
+        bookmarks: &mut crate::gui::stream_bookmarks::StreamBookmarkStore,
+    ) -> (Option<String>, bool) {
         if !self.is_open {
-            return None;
+            return (None, false);
         }
 
         let mut is_open = self.is_open;
         let mut close_clicked = false;
         let mut submitted_url: Option<String> = None;
+        let mut bookmarks_mutated = false;
         let screen = ctx.content_rect();
         let max_size = modal_max_size(ctx);
         let input_w = (max_size.x - 110.0).clamp(100.0, 360.0);
@@ -1243,6 +1322,136 @@ impl OpenUrlDialog {
                     );
                 }
 
+                // Compact scrollable "Saved & Recent Streams" list (pinned first, 1-click open, pin/remove)
+                if !bookmarks.entries().is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("⭐ Saved & Recent Streams")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                        ui.label(
+                            RichText::new(format!("({})", bookmarks.entries().len()))
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                    ui.add_space(2.0);
+
+                    let list_max_h = (max_size.y - 190.0).clamp(64.0, 180.0);
+                    let mut toggle_pin_url: Option<String> = None;
+                    let mut remove_url: Option<String> = None;
+                    let mut open_url: Option<String> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("open_url_bookmarks_scroll")
+                        .max_height(list_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (idx, entry) in bookmarks.entries().iter().enumerate() {
+                                ui.push_id(idx, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (pin_glyph, pin_color, pin_tip) = if entry.pinned {
+                                            (
+                                                "★",
+                                                Color32::from_rgb(250, 204, 21),
+                                                "Unpin stream",
+                                            )
+                                        } else {
+                                            (
+                                                "☆",
+                                                Color32::from_rgb(148, 163, 184),
+                                                "Pin stream to top",
+                                            )
+                                        };
+                                        if ui
+                                            .small_button(RichText::new(pin_glyph).color(pin_color))
+                                            .on_hover_text(pin_tip)
+                                            .clicked()
+                                        {
+                                            toggle_pin_url = Some(entry.url.clone());
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("×").color(
+                                                            Color32::from_rgb(148, 163, 184),
+                                                        ),
+                                                    )
+                                                    .on_hover_text("Remove stream")
+                                                    .clicked()
+                                                {
+                                                    remove_url = Some(entry.url.clone());
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let label_txt = format!(
+                                                            "{}  ·  {}",
+                                                            entry.name, entry.url
+                                                        );
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(label_txt)
+                                                                .small()
+                                                                .color(Color32::from_rgb(
+                                                                    226, 232, 240,
+                                                                )),
+                                                        )
+                                                        .truncate()
+                                                        .frame(false);
+                                                        if ui
+                                                            .add_sized(
+                                                                Vec2::new(
+                                                                    ui.available_width().max(40.0),
+                                                                    20.0,
+                                                                ),
+                                                                btn,
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "Click to open:\n{}",
+                                                                entry.url
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            open_url = Some(entry.url.clone());
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        });
+
+                    if let Some(url) = toggle_pin_url {
+                        if bookmarks.toggle_pin(&url).is_some() {
+                            bookmarks_mutated = true;
+                        }
+                    }
+                    if let Some(url) = remove_url {
+                        if bookmarks.remove(&url) {
+                            bookmarks_mutated = true;
+                        }
+                    }
+                    if let Some(url) = open_url {
+                        self.url_input = url;
+                        if let Ok(opened) = self.try_submit(command_tx) {
+                            submitted_url = Some(opened);
+                            close_clicked = true;
+                        }
+                    }
+                }
+
                 ui.add_space(10.0);
                 ui.separator();
 
@@ -1273,7 +1482,415 @@ impl OpenUrlDialog {
             });
 
         self.is_open = is_open && !close_clicked;
-        submitted_url
+        (submitted_url, bookmarks_mutated)
+    }
+}
+
+/// Converts UI overlay subtitle cues into [`syncverse_common::SubtitleCue`] items suitable for
+/// [`syncverse_common::search_subtitle_cues`] and [`syncverse_common::export_subtitles_to_path`].
+pub fn ui_cues_to_common(
+    cues: &[crate::gui::subtitle_overlay::SubtitleCue],
+) -> Vec<syncverse_common::SubtitleCue> {
+    cues.iter()
+        .map(|c| {
+            let start_ms = c.start_ms.max(0) as u64;
+            let end_ms = c.end_ms.max(c.start_ms).max(0) as u64;
+            syncverse_common::SubtitleCue::new(
+                syncverse_common::MediaTime::from_millis(start_ms),
+                syncverse_common::MediaTime::from_millis(end_ms),
+                c.text.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Action emitted by [`SubtitleSearchDialog::show`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleSearchAction {
+    /// Jump playback to the selected matching subtitle cue timestamp.
+    JumpToCue {
+        /// Presentation start timestamp in milliseconds.
+        start_ms: u64,
+        /// Formatted `HH:MM:SS` timecode for OSD toast feedback.
+        timecode: String,
+        /// Single-line subtitle preview text.
+        text: String,
+    },
+    /// Export the active subtitle track in the chosen format (`.srt`, `.vtt`, or `.txt`).
+    Export(syncverse_common::SubtitleExportFormat),
+}
+
+/// Modal dialog for instant Unicode/CJK subtitle dialogue search (`Ctrl+Shift+F`) and
+/// pure-Rust `.srt` / `.vtt` / `.txt` subtitle export.
+#[derive(Debug, Clone, Default)]
+pub struct SubtitleSearchDialog {
+    /// Whether the subtitle search modal is open.
+    pub is_open: bool,
+    /// Current search query entered by the user.
+    pub query: String,
+    /// Zero-based highlighted row index within `cached_hits`.
+    selected_index: usize,
+    /// Requests initial keyboard focus on the search `TextEdit` when freshly opened.
+    request_focus: bool,
+    /// Cached query key corresponding to `cached_hits`.
+    cached_query: String,
+    /// Cached cue slice length corresponding to `cached_hits`.
+    cached_cues_len: usize,
+    /// Lightweight O(1) boundary signature for `cues` to detect track switches of equal length.
+    cached_cues_sig: u64,
+    /// Whether `cached_hits` has been initialized at least once.
+    cache_initialized: bool,
+    /// Cached ranked search hits (recomputed only when `(query, cues_len, cues_sig)` changes).
+    cached_hits: Vec<syncverse_common::SubtitleSearchHit>,
+}
+
+impl SubtitleSearchDialog {
+    /// Maximum number of ranked search results retained in the scrollable list.
+    pub const MAX_RESULTS: usize = 250;
+
+    /// Constructs a new closed [`SubtitleSearchDialog`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens the dialog and focuses the search query input.
+    pub fn open(&mut self) {
+        self.is_open = true;
+        self.selected_index = 0;
+        self.request_focus = true;
+    }
+
+    /// Closes the dialog.
+    pub fn close(&mut self) {
+        self.is_open = false;
+        self.request_focus = false;
+    }
+
+    /// Toggles the dialog open/closed.
+    pub fn toggle(&mut self) {
+        if self.is_open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Replaces the current search query and resets row selection to the top hit.
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.selected_index = 0;
+    }
+
+    /// Returns the currently highlighted row index.
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    /// Returns the currently cached ranked search hits.
+    pub fn results(&self) -> &[syncverse_common::SubtitleSearchHit] {
+        &self.cached_hits
+    }
+
+    /// Computes an O(1) signature over the cue slice boundaries to detect track changes.
+    fn compute_cues_sig(cues: &[crate::gui::subtitle_overlay::SubtitleCue]) -> u64 {
+        let mut h: u64 = cues.len() as u64;
+        if let Some(first) = cues.first() {
+            h = h.rotate_left(13) ^ (first.start_ms as u64);
+            h = h.rotate_left(7) ^ (first.text.len() as u64);
+        }
+        if let Some(last) = cues.last() {
+            h = h.rotate_left(17) ^ (last.end_ms as u64);
+            h = h.rotate_left(5) ^ (last.text.len() as u64);
+        }
+        h
+    }
+
+    /// Refreshes cached search hits only when `(query, cues.len(), boundary_sig)` has changed.
+    pub fn refresh_results(&mut self, cues: &[crate::gui::subtitle_overlay::SubtitleCue]) {
+        let sig = Self::compute_cues_sig(cues);
+        if self.cache_initialized
+            && self.cached_query == self.query
+            && self.cached_cues_len == cues.len()
+            && self.cached_cues_sig == sig
+        {
+            return;
+        }
+        let common_cues = ui_cues_to_common(cues);
+        self.cached_hits =
+            syncverse_common::search_subtitle_cues(&common_cues, &self.query, Self::MAX_RESULTS);
+        self.cached_query.clear();
+        self.cached_query.push_str(&self.query);
+        self.cached_cues_len = cues.len();
+        self.cached_cues_sig = sig;
+        self.cache_initialized = true;
+        if self.cached_hits.is_empty() || self.selected_index >= self.cached_hits.len() {
+            self.selected_index = 0;
+        }
+    }
+
+    /// Renders the Subtitle Dialogue Search & Export modal window if open.
+    ///
+    /// Clamps cleanly to compact `480×360` viewports, supports `ArrowUp`/`ArrowDown`
+    /// navigation, `Enter` or row click to jump to `hit.start_ms`, and `.SRT`/`.VTT`/`.TXT`
+    /// export buttons in the footer.
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        track_label: Option<&str>,
+        cues: &[crate::gui::subtitle_overlay::SubtitleCue],
+    ) -> Option<SubtitleSearchAction> {
+        if !self.is_open {
+            return None;
+        }
+
+        self.refresh_results(cues);
+
+        // Handle keyboard navigation before widget rendering so Enter/Arrows work while focused.
+        let arrow_down = ctx.input(|i| i.key_pressed(egui::Key::ArrowDown));
+        let arrow_up = ctx.input(|i| i.key_pressed(egui::Key::ArrowUp));
+        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+
+        if !self.cached_hits.is_empty() {
+            if self.selected_index >= self.cached_hits.len() {
+                self.selected_index = self.cached_hits.len() - 1;
+            }
+            if arrow_down {
+                self.selected_index = (self.selected_index + 1) % self.cached_hits.len();
+            } else if arrow_up {
+                self.selected_index = if self.selected_index == 0 {
+                    self.cached_hits.len() - 1
+                } else {
+                    self.selected_index - 1
+                };
+            }
+            if enter_pressed {
+                let hit = &self.cached_hits[self.selected_index];
+                let action = SubtitleSearchAction::JumpToCue {
+                    start_ms: hit.start_ms,
+                    timecode: hit.timecode.clone(),
+                    text: hit.text.clone(),
+                };
+                self.close();
+                return Some(action);
+            }
+        }
+
+        let mut is_open = self.is_open;
+        let mut close_clicked = false;
+        let mut emitted: Option<SubtitleSearchAction> = None;
+
+        let screen = ctx.content_rect();
+        let max_size = modal_max_size(ctx);
+        let default_size = Vec2::new(520.0, 420.0).min(max_size);
+        let default_pos = screen.center() - default_size * 0.5;
+        let input_w = (max_size.x - 100.0).clamp(120.0, 420.0);
+
+        egui::Window::new("🔍 Search Subtitles & Export")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .movable(true)
+            .vscroll(false)
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .max_size(max_size)
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+                // Track info + hit count header
+                ui.horizontal_wrapped(|ui| {
+                    let track_txt = track_label.unwrap_or("No active subtitle track");
+                    ui.label(
+                        RichText::new(track_txt)
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "· {} match{} ({} cues)",
+                            self.cached_hits.len(),
+                            if self.cached_hits.len() == 1 { "" } else { "es" },
+                            cues.len()
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+
+                ui.add_space(4.0);
+
+                // Auto-focused search input bar
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text("Search subtitle dialogue (Unicode / CJK)...")
+                            .desired_width(input_w),
+                    );
+                    if self.request_focus {
+                        resp.request_focus();
+                        self.request_focus = false;
+                    }
+                    if resp.changed() {
+                        self.selected_index = 0;
+                        self.refresh_results(cues);
+                    }
+                    if !self.query.is_empty()
+                        && ui
+                            .small_button("✕")
+                            .on_hover_text("Clear search query")
+                            .clicked()
+                    {
+                        self.query.clear();
+                        self.selected_index = 0;
+                        self.refresh_results(cues);
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+
+                // Scrollable search results list clamped cleanly for 480×360 viewports
+                let list_h = (max_size.y - 165.0).clamp(64.0, 250.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("subtitle_search_results_scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if cues.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "No subtitle cues loaded. Select or load a subtitle track to search or export.",
+                                )
+                                .italics()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else if self.cached_hits.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No matching subtitle dialogue found.")
+                                    .italics()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            let row_w = ui.available_width().max(100.0);
+                            for (idx, hit) in self.cached_hits.iter().enumerate() {
+                                let is_selected = idx == self.selected_index;
+                                let row_fill = if is_selected {
+                                    Color32::from_rgba_unmultiplied(56, 189, 248, 36)
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let row_stroke = if is_selected {
+                                    egui::Stroke::new(1.0, Color32::from_rgb(56, 189, 248))
+                                } else {
+                                    egui::Stroke::NONE
+                                };
+
+                                let resp = egui::Frame::new()
+                                    .fill(row_fill)
+                                    .stroke(row_stroke)
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .inner_margin(egui::Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width((row_w - 14.0).max(80.0));
+                                        ui.horizontal(|ui| {
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    56, 189, 248, 28,
+                                                ))
+                                                .corner_radius(egui::CornerRadius::same(4))
+                                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("[{}]", hit.timecode))
+                                                            .small()
+                                                            .monospace()
+                                                            .strong()
+                                                            .color(Color32::from_rgb(
+                                                                125, 211, 252,
+                                                            )),
+                                                    );
+                                                });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&hit.text)
+                                                        .small()
+                                                        .color(Color32::from_rgb(226, 232, 240)),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click())
+                                    .on_hover_text(format!(
+                                        "Jump to [{}]\n{}",
+                                        hit.timecode, hit.text
+                                    ));
+
+                                if resp.clicked() {
+                                    emitted = Some(SubtitleSearchAction::JumpToCue {
+                                        start_ms: hit.start_ms,
+                                        timecode: hit.timecode.clone(),
+                                        text: hit.text.clone(),
+                                    });
+                                    close_clicked = true;
+                                } else if resp.hovered() {
+                                    self.selected_index = idx;
+                                }
+                            }
+                        }
+                    });
+
+                ui.separator();
+
+                // Footer export buttons (.SRT / .VTT / .TXT) + Close
+                let has_cues = !cues.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(has_cues, egui::Button::new("💾 .SRT"))
+                        .on_hover_text("Export active subtitle track as SubRip (.srt)")
+                        .on_disabled_hover_text("Load a subtitle track first")
+                        .clicked()
+                    {
+                        emitted = Some(SubtitleSearchAction::Export(
+                            syncverse_common::SubtitleExportFormat::Srt,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(has_cues, egui::Button::new(".VTT"))
+                        .on_hover_text("Export active subtitle track as WebVTT (.vtt)")
+                        .on_disabled_hover_text("Load a subtitle track first")
+                        .clicked()
+                    {
+                        emitted = Some(SubtitleSearchAction::Export(
+                            syncverse_common::SubtitleExportFormat::WebVtt,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(has_cues, egui::Button::new(".TXT"))
+                        .on_hover_text("Export active subtitle track as plain transcript (.txt)")
+                        .on_disabled_hover_text("Load a subtitle track first")
+                        .clicked()
+                    {
+                        emitted = Some(SubtitleSearchAction::Export(
+                            syncverse_common::SubtitleExportFormat::PlainTranscript,
+                        ));
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.is_open = is_open && !close_clicked;
+        emitted
     }
 }
 
@@ -1668,6 +2285,9 @@ impl ShortcutsDialog {
                                 ui.end_row();
                                 ui.label(RichText::new("Ctrl+K / Ctrl+Shift+P").monospace().strong());
                                 ui.label("Command Palette (Fuzzy Action Launcher)");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl+Shift+F").monospace().strong());
+                                ui.label("Search Subtitle Dialogue & Export (.srt / .vtt / .txt)");
                                 ui.end_row();
                                 ui.label(RichText::new("Ctrl+E / Ctrl+T / Ctrl+L / Ctrl+J").monospace().strong());
                                 ui.label("Effects · Jump Time · Playlist · Media Info");

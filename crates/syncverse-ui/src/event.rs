@@ -293,7 +293,7 @@ pub enum UiEvent {
     SecondarySubtitleTrackChanged(Option<usize>),
     /// Active secondary subtitle cues resolved at the current playback position for top-band rendering.
     SecondarySubtitleCues(Vec<crate::gui::subtitle_overlay::SubtitleCue>),
-    /// Live ITU-R BS.1770 momentary loudness, sample peak, and active output audio format telemetry (~10 Hz).
+    /// Live ITU-R BS.1770 momentary loudness, sample peak, AGC gain, and active output audio format telemetry (~10 Hz).
     AudioTelemetryUpdated {
         /// Momentary loudness in LUFS (`-70.0..=0.0`).
         momentary_lufs: f32,
@@ -303,6 +303,8 @@ pub enum UiEvent {
         sample_rate: u32,
         /// Active audio channel count (e.g. `1`, `2`, `6`, `8`).
         channels: u16,
+        /// Live ITU-R BS.1770 Auto-Leveler (AGC) applied gain in dB (`-12.0..=+15.0`, `0.0` when Off).
+        agc_gain_db: f32,
     },
     /// Live video hardware-decode backend and HW-to-system transfer telemetry (~4 Hz, emitted on change).
     VideoTelemetryUpdated {

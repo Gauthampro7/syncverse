@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, Vec2, Window};
 use syncverse_codecs::audio::{
-    AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, BAND_FREQUENCIES,
+    AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, LoudnessTarget, BAND_FREQUENCIES,
 };
 use crate::gui::cube_lut::{CubeLut3D, CubeLutPreset};
 use crate::gui::video_effects::{
@@ -93,6 +93,8 @@ pub enum EffectsAction {
     PreserveNativeSampleRateChanged(bool),
     /// Late-night dialogue boost + dynamic range control DSP preset toggled.
     NightModeChanged(bool),
+    /// ITU-R BS.1770 dynamic loudness leveler (AGC) target preset updated.
+    LoudnessTargetChanged(LoudnessTarget),
     /// Video picture color adjustments updated.
     VideoAdjustmentsChanged(VideoColorAdjustments),
     /// 3D Cube LUT or LUT blend intensity updated (`lut = None` disables LUT grading).
@@ -139,6 +141,10 @@ pub struct EffectsDialog {
     pub audio_output_mode: AudioOutputMode,
     /// Whether Hi-Res native sample-rate preservation is enabled (`true` = preserve native rate).
     pub preserve_native_sample_rate: bool,
+    /// Selected ITU-R BS.1770 dynamic loudness leveler (AGC) target preset.
+    pub loudness_target: LoudnessTarget,
+    /// Live AGC applied gain adjustment in decibels (`-12.0..=+15.0`).
+    pub agc_gain_db: f32,
     /// Live momentary loudness readout in LUFS (`-70.0..=0.0`).
     pub momentary_lufs: f32,
     /// Live sample peak readout in dBFS (`-120.0..=0.0`).
@@ -183,6 +189,8 @@ impl Default for EffectsDialog {
             stereo_width: 1.0,
             audio_output_mode: AudioOutputMode::Stereo,
             preserve_native_sample_rate: false,
+            loudness_target: LoudnessTarget::Off,
+            agc_gain_db: 0.0,
             momentary_lufs: -70.0,
             sample_peak_dbfs: -120.0,
             active_sample_rate: 48_000,
@@ -262,6 +270,7 @@ impl EffectsDialog {
             || (self.stereo_width - 1.0).abs() > 0.02
             || self.audio_output_mode != AudioOutputMode::Stereo
             || self.preserve_native_sample_rate
+            || self.loudness_target != LoudnessTarget::Off
     }
 
     /// Updates live loudness and active audio format telemetry delivered from the audio worker.
@@ -280,6 +289,24 @@ impl EffectsDialog {
         if channels > 0 {
             self.active_channels = channels;
         }
+    }
+
+    /// Updates the live ITU-R BS.1770 dynamic loudness leveler (AGC) gain readout in dB.
+    pub fn update_agc_gain_db(&mut self, agc_gain_db: f32) {
+        self.agc_gain_db = if agc_gain_db.is_finite() {
+            agc_gain_db.clamp(-12.0, 15.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Selects a [`LoudnessTarget`] preset and returns the corresponding [`EffectsAction::LoudnessTargetChanged`].
+    pub fn set_loudness_target(&mut self, target: LoudnessTarget) -> EffectsAction {
+        self.loudness_target = target;
+        if target == LoudnessTarget::Off {
+            self.agc_gain_db = 0.0;
+        }
+        EffectsAction::LoudnessTargetChanged(target)
     }
 
     /// Returns `true` if any audio or video effect (including an active 3D Cube LUT) is active.
@@ -451,7 +478,7 @@ impl EffectsDialog {
         let max_size = (screen.size() - Vec2::new(24.0, 24.0))
             .max(Vec2::splat(64.0))
             .min(screen.size());
-        let default_size = Vec2::new(560.0, 560.0).min(max_size);
+        let default_size = Vec2::new(560.0, 640.0).min(max_size);
         let default_pos = screen.center() - default_size * 0.5;
 
         Window::new("🎛 Effects and Adjustments")
@@ -896,6 +923,61 @@ impl EffectsDialog {
                                             ),
                                         );
                                     }
+                                });
+
+                                ui.add_space(4.0);
+
+                                // ITU-R BS.1770 Dynamic Loudness Leveler (AGC) selector + live gain readout
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Auto-Leveler (AGC):")
+                                            .small()
+                                            .color(Color32::from_rgb(180, 180, 195)),
+                                    );
+                                    ComboBox::from_id_salt("effects_audio_loudness_target")
+                                        .selected_text(self.loudness_target.label())
+                                        .show_ui(ui, |ui| {
+                                            for target in LoudnessTarget::ALL {
+                                                let selected = self.loudness_target == target;
+                                                if ui
+                                                    .selectable_label(selected, target.label())
+                                                    .clicked()
+                                                    && !selected
+                                                {
+                                                    actions.push(self.set_loudness_target(target));
+                                                }
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(
+                                            "Real-time ITU-R BS.1770 loudness leveling with 150ms attack, 1200ms release, -55 LUFS noise gate, and brickwall true-peak limiter.",
+                                        );
+
+                                    let (agc_text, agc_color) =
+                                        if self.loudness_target == LoudnessTarget::Off {
+                                            (
+                                                "0.0 dB".to_string(),
+                                                Color32::from_rgb(130, 130, 145),
+                                            )
+                                        } else {
+                                            let g = self.agc_gain_db;
+                                            let color = if g > 0.25 {
+                                                Color32::from_rgb(74, 222, 128)
+                                            } else if g < -0.25 {
+                                                Color32::from_rgb(250, 204, 21)
+                                            } else {
+                                                Color32::from_rgb(186, 230, 253)
+                                            };
+                                            (format!("{g:+.1} dB"), color)
+                                        };
+                                    ui.label(
+                                        RichText::new(agc_text)
+                                            .small()
+                                            .monospace()
+                                            .strong()
+                                            .color(agc_color),
+                                    )
+                                    .on_hover_text("Live dynamic loudness leveler gain adjustment");
                                 });
 
                                 ui.add_space(6.0);

@@ -257,7 +257,8 @@ impl PlayerCoordinator {
             | PlayerCommand::CancelClipExport
             | PlayerCommand::SetRelayAddr(_)
             | PlayerCommand::SyncSharedPlaylist { .. }
-            | PlayerCommand::SetAudioVisualizerEnabled(_) => {
+            | PlayerCommand::SetAudioVisualizerEnabled(_)
+            | PlayerCommand::SetLoudnessTarget(_) => {
                 // Handled in watch-party networking integration / playback runtime
             }
         }

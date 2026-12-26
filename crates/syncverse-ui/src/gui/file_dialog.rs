@@ -281,6 +281,61 @@ impl FileDialogManager {
         Some(path)
     }
 
+    /// Opens the native system save file dialog to choose the output path for an exported
+    /// subtitle file (`.srt`, `.vtt`, or `.txt` transcript) and remembers the last directory.
+    pub fn pick_save_subtitle_export(&mut self, default_name: &str, ext: &str) -> Option<PathBuf> {
+        let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+        let ext_str = if clean_ext.is_empty() {
+            "srt"
+        } else {
+            clean_ext.as_str()
+        };
+        let trimmed_name = default_name.trim();
+        let file_name = if trimmed_name.is_empty() {
+            format!("subtitles.{ext_str}")
+        } else if trimmed_name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{ext_str}"))
+        {
+            trimmed_name.to_string()
+        } else {
+            format!("{trimmed_name}.{ext_str}")
+        };
+
+        let (title, filter_label) = match ext_str {
+            "srt" => (
+                "Export SubRip Subtitles (.srt) — Syncverse",
+                "SubRip Subtitles (*.srt)",
+            ),
+            "vtt" => (
+                "Export WebVTT Subtitles (.vtt) — Syncverse",
+                "WebVTT Subtitles (*.vtt)",
+            ),
+            "txt" => (
+                "Export Plain Transcript (.txt) — Syncverse",
+                "Plain Text Transcript (*.txt)",
+            ),
+            _ => (
+                "Export Subtitles — Syncverse",
+                "Subtitle Files",
+            ),
+        };
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(&file_name)
+            .add_filter(filter_label, &[ext_str])
+            .add_filter("All Files (*)", &["*"]);
+
+        if let Some(ref dir) = self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.save_file()?;
+        self.record_path_dir(&path);
+        Some(path)
+    }
+
     /// Polls for completed file dialog result without blocking.
     ///
     /// Returns `Some(FileDialogResult)` when dialog completes with selection, or `None` if pending/dismissed.

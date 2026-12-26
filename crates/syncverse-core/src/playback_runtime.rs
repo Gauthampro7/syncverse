@@ -28,9 +28,10 @@ use syncverse_chat::{
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::audio::{
-    compute_replay_gain_linear, AudioOutputMode, AudioSpectrumAnalyzer, LinearResampler,
-    LoudnessNormalizerConfig, MomentaryLoudnessMeter, ReplayGainMetadata, ReplayGainMode,
-    SpectrumSnapshot, StereoSpatializer, WsolaTimeStretcher, WSOLA_MIN_SPEED,
+    compute_replay_gain_linear, AudioOutputMode, AudioSpectrumAnalyzer, DynamicLoudnessLeveler,
+    LinearResampler, LoudnessNormalizerConfig, LoudnessTarget, MomentaryLoudnessMeter,
+    ReplayGainMetadata, ReplayGainMode, SpectrumSnapshot, StereoSpatializer, WsolaTimeStretcher,
+    WSOLA_MIN_SPEED,
 };
 use syncverse_codecs::frame::{PlanarFramePool, RgbaFramePool};
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
@@ -933,6 +934,8 @@ pub enum AudioWorkerCommand {
     SwitchDevice(Option<String>),
     /// Enable or disable zero-allocation 512-point FFT audio spectrum analysis on the audio worker.
     SetVisualizerEnabled(bool),
+    /// Update the zero-allocation ITU-R BS.1770 dynamic loudness leveler (AGC) target preset.
+    SetLoudnessTarget(LoudnessTarget),
     /// Cleanly terminates the audio worker thread.
     Shutdown,
 }
@@ -1155,6 +1158,7 @@ fn handle_audio_worker_command(
     compressor: &mut Option<syncverse_codecs::audio::AudioDynamicsCompressor>,
     night_mode: &mut NightModeProcessor,
     spatializer: &mut StereoSpatializer,
+    loudness_leveler: &mut DynamicLoudnessLeveler,
     lufs_meter: &mut MomentaryLoudnessMeter,
     spectrum_analyzer: &mut AudioSpectrumAnalyzer,
     visualizer_active: &AtomicBool,
@@ -1181,6 +1185,7 @@ fn handle_audio_worker_command(
                 c.reset();
             }
             night_mode.reset();
+            loudness_leveler.reset();
             lufs_meter.reset();
             spectrum_analyzer.reset();
             if *spectrum_has_energy {
@@ -1215,6 +1220,9 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::SetStereoWidth(width) => {
             spatializer.set_width(width);
+        }
+        AudioWorkerCommand::SetLoudnessTarget(target) => {
+            loudness_leveler.set_target(target);
         }
         AudioWorkerCommand::SetVisualizerEnabled(enabled) => {
             visualizer_active.store(enabled, Ordering::Release);
@@ -1255,6 +1263,7 @@ fn handle_audio_worker_command(
                 *night_mode = NightModeProcessor::new(sr);
                 night_mode.set_enabled(was_night_enabled);
                 *lufs_meter = MomentaryLoudnessMeter::new(sr);
+                loudness_leveler.set_sample_rate(sr);
                 spectrum_analyzer.set_sample_rate(sr);
                 *needs_fade_in = true;
                 if let Some(tx) = event_tx {
@@ -1263,6 +1272,7 @@ fn handle_audio_worker_command(
                         sample_peak_dbfs: lufs_meter.sample_peak_dbfs(),
                         sample_rate: sr,
                         channels: ch,
+                        agc_gain_db: loudness_leveler.current_gain_db(),
                     });
                 }
             }
@@ -1424,6 +1434,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     let mut spatializer = StereoSpatializer::default();
     let mut active_sample_rate: u32 = sink.sample_rate().max(8_000);
     let mut active_channels: u16 = sink.channels().clamp(1, 8);
+    let mut loudness_leveler = DynamicLoudnessLeveler::new(active_sample_rate, LoudnessTarget::Off);
     let mut lufs_meter = MomentaryLoudnessMeter::new(active_sample_rate);
     let mut spectrum_analyzer = AudioSpectrumAnalyzer::new(active_sample_rate);
     let visualizer_active = AtomicBool::new(false);
@@ -1457,6 +1468,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                 &mut compressor,
                 &mut night_mode,
                 &mut spatializer,
+                &mut loudness_leveler,
                 &mut lufs_meter,
                 &mut spectrum_analyzer,
                 &visualizer_active,
@@ -1526,6 +1538,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut compressor,
                         &mut night_mode,
                         &mut spatializer,
+                        &mut loudness_leveler,
                         &mut lufs_meter,
                         &mut spectrum_analyzer,
                         &visualizer_active,
@@ -1585,6 +1598,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut compressor,
                         &mut night_mode,
                         &mut spatializer,
+                        &mut loudness_leveler,
                         &mut lufs_meter,
                         &mut spectrum_analyzer,
                         &visualizer_active,
@@ -1657,6 +1671,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut compressor,
                         &mut night_mode,
                         &mut spatializer,
+                        &mut loudness_leveler,
                         &mut lufs_meter,
                         &mut spectrum_analyzer,
                         &visualizer_active,
@@ -1740,6 +1755,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                     }
                 }
 
+                // Zero-allocation ITU-R BS.1770 dynamic loudness leveler (AGC, 1..=8ch inline; instant bypass when Off)
+                loudness_leveler.process(&mut samples, active_channels);
+
                 // Zero-allocation ITU-R BS.1770-4 momentary loudness & peak metering (1..=8ch inline)
                 lufs_meter.process(&samples, active_channels);
                 if let Some(ref tx) = event_tx {
@@ -1750,6 +1768,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                             sample_peak_dbfs: lufs_meter.sample_peak_dbfs(),
                             sample_rate: active_sample_rate,
                             channels: active_channels,
+                            agc_gain_db: loudness_leveler.current_gain_db(),
                         });
                     }
                 }
@@ -1833,6 +1852,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                                         &mut compressor,
                                         &mut night_mode,
                                         &mut spatializer,
+                                        &mut loudness_leveler,
                                         &mut lufs_meter,
                                         &mut spectrum_analyzer,
                                         &visualizer_active,
@@ -7661,6 +7681,9 @@ fn run_playback_worker_core(
                         user_visualizer_enabled || media_is_audio_only,
                     ));
                 }
+                PlayerCommand::SetLoudnessTarget(target) => {
+                    let _ = audio_tx.send(AudioWorkerCommand::SetLoudnessTarget(target));
+                }
                 PlayerCommand::ExportSmartClip {
                     start_ms,
                     end_ms,
@@ -10815,6 +10838,7 @@ mod tests {
         let mut night_mode = NightModeProcessor::new(48_000);
         night_mode.set_enabled(false);
         let mut spatializer = StereoSpatializer::default();
+        let mut loudness_leveler = DynamicLoudnessLeveler::new(48_000, LoudnessTarget::Off);
         let mut lufs_meter = MomentaryLoudnessMeter::new(48_000);
         let mut spectrum_analyzer = AudioSpectrumAnalyzer::new(48_000);
         let visualizer_active = AtomicBool::new(false);
@@ -10841,6 +10865,7 @@ mod tests {
             &mut comp,
             &mut night_mode,
             &mut spatializer,
+            &mut loudness_leveler,
             &mut lufs_meter,
             &mut spectrum_analyzer,
             &visualizer_active,
@@ -10872,6 +10897,7 @@ mod tests {
             &mut comp,
             &mut night_mode,
             &mut spatializer,
+            &mut loudness_leveler,
             &mut lufs_meter,
             &mut spectrum_analyzer,
             &visualizer_active,
@@ -10901,6 +10927,7 @@ mod tests {
             &mut comp,
             &mut night_mode,
             &mut spatializer,
+            &mut loudness_leveler,
             &mut lufs_meter,
             &mut spectrum_analyzer,
             &visualizer_active,
@@ -10930,6 +10957,7 @@ mod tests {
             &mut comp,
             &mut night_mode,
             &mut spatializer,
+            &mut loudness_leveler,
             &mut lufs_meter,
             &mut spectrum_analyzer,
             &visualizer_active,
@@ -10959,6 +10987,7 @@ mod tests {
             &mut comp,
             &mut night_mode,
             &mut spatializer,
+            &mut loudness_leveler,
             &mut lufs_meter,
             &mut spectrum_analyzer,
             &visualizer_active,

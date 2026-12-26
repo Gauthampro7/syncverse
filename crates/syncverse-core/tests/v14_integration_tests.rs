@@ -125,6 +125,7 @@ fn test_shift_i_toggles_stats_overlay_and_renders_cleanly_at_1280x720_and_480x36
             sample_peak_dbfs: -1.5,
             sample_rate: 48_000,
             channels: 2,
+            agc_gain_db: 0.0,
         })
         .expect("send AudioTelemetryUpdated");
 

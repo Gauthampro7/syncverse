@@ -272,6 +272,8 @@ pub enum PaletteAction {
     CycleCubeLutPreset,
     /// Toggle audio dynamic range compression (Night Mode).
     ToggleNightMode,
+    /// Cycle ITU-R BS.1770 dynamic loudness leveler (AGC) target preset (Off, Web, Cinema, Broadcast).
+    CycleLoudnessTarget,
     /// Cycle audio channel downmix / output mode (Stereo, 5.1, Mono).
     CycleAudioOutputMode,
     /// Toggle hi-res exclusive / passthrough audio processing mode.
@@ -280,6 +282,8 @@ pub enum PaletteAction {
     LoadExternalAudio,
     /// Cycle through available embedded and external subtitle tracks.
     CycleSubtitleTrack,
+    /// Open the subtitle dialogue search and `.srt`/`.vtt`/`.txt` export dialog (`Ctrl+Shift+F`).
+    OpenSubtitleSearch,
     /// Toggle automatic intro/outro chapter skip policy.
     ToggleChapterSkipPolicy,
     /// Arm the sleep timer for 15 minutes.
@@ -441,6 +445,13 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         shortcut: "",
     },
     PaletteEntry {
+        action: PaletteAction::CycleLoudnessTarget,
+        category: "Audio",
+        title: "Cycle Auto-Leveler (AGC Loudness Target)",
+        keywords: "agc loudness leveler lufs normalize web cinema broadcast auto gain",
+        shortcut: "",
+    },
+    PaletteEntry {
         action: PaletteAction::CycleAudioOutputMode,
         category: "Audio",
         title: "Cycle Audio Output Mode",
@@ -475,6 +486,13 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         title: "Cycle Subtitle Track",
         keywords: "subtitle captions srt ass pgs track language cc",
         shortcut: "V",
+    },
+    PaletteEntry {
+        action: PaletteAction::OpenSubtitleSearch,
+        category: "Subtitles",
+        title: "Search Subtitle Dialogue & Export...",
+        keywords: "subtitle search find dialogue transcript export srt vtt txt cues",
+        shortcut: "Ctrl+Shift+F",
     },
     // --- Watch Party ---
     PaletteEntry {

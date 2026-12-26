@@ -169,6 +169,8 @@ pub enum PlayerCommand {
     },
     /// Enable or disable the real-time zero-allocation FFT audio spectrum visualizer overlay.
     SetAudioVisualizerEnabled(bool),
+    /// Set the zero-allocation ITU-R BS.1770 dynamic loudness leveler (AGC) target preset.
+    SetLoudnessTarget(syncverse_codecs::LoudnessTarget),
 }
 
 #[cfg(test)]

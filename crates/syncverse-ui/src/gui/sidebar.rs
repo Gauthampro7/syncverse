@@ -265,6 +265,10 @@ pub struct SidebarState {
     pub request_rejoin: bool,
     /// Shareable `syncverse://...` invite link for the active hosted room (if any).
     pub active_invite_link: Option<String>,
+    /// Last invite URL string encoded into `cached_invite_qr` (re-encoded only on URL change).
+    cached_invite_qr_url: String,
+    /// Cached pure-Rust QR code matrix for `active_invite_link` (zero per-frame encoding work).
+    cached_invite_qr: Option<crate::qr_code::QrCode>,
     /// Visual confirmation timer for the in-session "Copy Invite" button.
     pub invite_copy_feedback: crate::gui::theme::CopyFeedback,
     /// Local user readiness state ("Ready to Watch" checkbox).
@@ -332,6 +336,8 @@ impl Default for SidebarState {
             request_open_connect_dialog: false,
             request_rejoin: false,
             active_invite_link: None,
+            cached_invite_qr_url: String::new(),
+            cached_invite_qr: None,
             invite_copy_feedback: crate::gui::theme::CopyFeedback::new(),
             local_ready: false,
             force_play: false,
@@ -372,6 +378,16 @@ impl SidebarState {
         if self.is_expanded {
             self.unread_count = 0;
         }
+    }
+
+    /// Returns the cached invite QR code for `invite_uri`, re-encoding only when the URL changes.
+    fn ensure_invite_qr_cached(&mut self, invite_uri: &str) -> Option<&crate::qr_code::QrCode> {
+        if self.cached_invite_qr_url != invite_uri {
+            self.cached_invite_qr_url.clear();
+            self.cached_invite_qr_url.push_str(invite_uri);
+            self.cached_invite_qr = crate::qr_code::QrCode::encode_str(invite_uri).ok();
+        }
+        self.cached_invite_qr.as_ref()
     }
 
     /// Returns `true` when the local user is currently hosting, connected to a room, or actively connecting/reconnecting.
@@ -658,6 +674,8 @@ impl SidebarState {
                                 let _ = command_tx.send(PlayerCommand::DisconnectParty);
                                 self.party_connection_state = None;
                                 self.active_invite_link = None;
+                                self.cached_invite_qr_url.clear();
+                                self.cached_invite_qr = None;
                                 self.host_locked = false;
                                 self.room_locked = false;
                                 self.sync_telemetry_history.clear();
@@ -669,6 +687,36 @@ impl SidebarState {
                                 )];
                             }
                         });
+
+                        // Compact collapsible scannable QR code for the active host invite link
+                        if is_host {
+                            if let Some(invite_uri) = self.active_invite_link.clone() {
+                                self.ensure_invite_qr_cached(&invite_uri);
+                                egui::CollapsingHeader::new(
+                                    egui::RichText::new("📱 Invite QR").small().strong(),
+                                )
+                                .id_salt("sidebar_invite_qr_collapse")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    let qr_size =
+                                        (ui.available_width() - 8.0).clamp(80.0, 152.0);
+                                    if let Some(ref qr) = self.cached_invite_qr {
+                                        ui.vertical_centered(|ui| {
+                                            crate::qr_code::render_qr_code(ui, qr, qr_size);
+                                        });
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Invite link too long for QR code",
+                                            )
+                                            .small()
+                                            .italics()
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    }
+                                });
+                            }
+                        }
 
                         // DJ Mode & Room Lock badges + Host 1-click toggles
                         if self.host_locked || self.room_locked || is_host {

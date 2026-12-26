@@ -382,11 +382,13 @@ fn test_v13_player_commands_end_to_end_playback_and_audio_workers() {
             sample_peak_dbfs,
             sample_rate,
             channels,
+            agc_gain_db,
         }) = a_ev_rx.recv_timeout(Duration::from_millis(25))
         {
             if sample_rate == 96_000 && channels == 6 {
                 assert!(momentary_lufs.is_finite());
                 assert!(sample_peak_dbfs.is_finite());
+                assert!(agc_gain_db.is_finite());
                 got_telemetry = true;
             }
         }

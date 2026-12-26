@@ -21,9 +21,11 @@ use crate::gui::contact_sheet::{
 };
 use crate::gui::controls::{ControlsBarAction, ControlsBarState, PlaybackControlsBar};
 use crate::gui::dialogs::{
-    egui_key_to_logical_key, validate_stream_url, AboutDialog, ConnectPartyDialog, HostPartyDialog,
-    OpenUrlDialog, ShortcutsDialog,
+    egui_key_to_logical_key, ui_cues_to_common, validate_stream_url, AboutDialog,
+    ConnectPartyDialog, HostPartyDialog, OpenUrlDialog, ShortcutsDialog, SubtitleSearchAction,
+    SubtitleSearchDialog,
 };
+use crate::gui::stream_bookmarks::StreamBookmarkStore;
 use crate::gui::video_effects::VideoDeinterlaceMode;
 use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset};
 use crate::gui::drag_drop::{DragDropHandler, DroppedFileAction};
@@ -245,6 +247,8 @@ pub struct SyncverseApp {
     last_sync_telemetry_sample_at: Option<Instant>,
     last_cube_lut_label: Option<String>,
     command_palette: CommandPalette,
+    subtitle_search_dialog: SubtitleSearchDialog,
+    stream_bookmarks: StreamBookmarkStore,
     audio_visualizer_enabled: bool,
     active_contact_sheet_export: Option<ActiveContactSheetExport>,
 }
@@ -376,6 +380,8 @@ impl Default for SyncverseApp {
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
             command_palette: CommandPalette::new(),
+            subtitle_search_dialog: SubtitleSearchDialog::new(),
+            stream_bookmarks: StreamBookmarkStore::new(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -661,6 +667,10 @@ impl SyncverseApp {
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
             command_palette: CommandPalette::new(),
+            subtitle_search_dialog: SubtitleSearchDialog::new(),
+            stream_bookmarks: StreamBookmarkStore::default_path()
+                .map(|p| StreamBookmarkStore::load(&p))
+                .unwrap_or_default(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -842,6 +852,8 @@ impl SyncverseApp {
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
             command_palette: CommandPalette::new(),
+            subtitle_search_dialog: SubtitleSearchDialog::new(),
+            stream_bookmarks: StreamBookmarkStore::new(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -854,6 +866,7 @@ impl SyncverseApp {
     /// Returns `true` if any of the application's modal configuration/dialog windows are open.
     pub fn is_any_modal_open(&self) -> bool {
         self.command_palette.is_open()
+            || self.subtitle_search_dialog.is_open
             || self.host_dialog.is_open
             || self.connect_dialog.is_open
             || self.open_url_dialog.is_open
@@ -877,6 +890,80 @@ impl SyncverseApp {
     /// Returns a mutable reference to the fuzzy Command Palette (`Ctrl+K`).
     pub fn command_palette_mut(&mut self) -> &mut CommandPalette {
         &mut self.command_palette
+    }
+
+    /// Returns a reference to the Subtitle Dialogue Search & Export dialog (`Ctrl+Shift+F`).
+    pub fn subtitle_search_dialog(&self) -> &SubtitleSearchDialog {
+        &self.subtitle_search_dialog
+    }
+
+    /// Returns a mutable reference to the Subtitle Dialogue Search & Export dialog (`Ctrl+Shift+F`).
+    pub fn subtitle_search_dialog_mut(&mut self) -> &mut SubtitleSearchDialog {
+        &mut self.subtitle_search_dialog
+    }
+
+    /// Returns a reference to the saved stream bookmarks & recent network URL store.
+    pub fn stream_bookmarks(&self) -> &StreamBookmarkStore {
+        &self.stream_bookmarks
+    }
+
+    /// Returns a mutable reference to the saved stream bookmarks & recent network URL store.
+    pub fn stream_bookmarks_mut(&mut self) -> &mut StreamBookmarkStore {
+        &mut self.stream_bookmarks
+    }
+
+    /// Atomically persists `stream_bookmarks` to disk when running in persistent desktop mode.
+    fn persist_stream_bookmarks(&self) {
+        if self.persist_user_settings {
+            if let Some(path) = StreamBookmarkStore::default_path() {
+                let _ = self.stream_bookmarks.save(&path);
+            }
+        }
+    }
+
+    /// Records a played network stream URL in `stream_bookmarks` and atomically saves on desktop.
+    fn record_stream_url_played(&mut self, url: &str) {
+        let epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if self.stream_bookmarks.record_played(url, None, epoch_secs) {
+            self.persist_stream_bookmarks();
+        }
+    }
+
+    /// Resolves the active subtitle track label and cue slice for dialogue search & export.
+    fn active_subtitle_cues_for_search(&self) -> (Option<String>, &[SubtitleCue]) {
+        if let Some(idx) = self.subtitle_track_index {
+            if let Some(track) = self.subtitle_track_data.get(idx) {
+                if !track.cues.is_empty() {
+                    return (Some(track.title.clone()), &track.cues);
+                }
+                if !self.active_subtitle_cues.is_empty() {
+                    return (Some(track.title.clone()), &self.active_subtitle_cues);
+                }
+                return (Some(track.title.clone()), &track.cues);
+            }
+        }
+        if !self.active_subtitle_cues.is_empty() {
+            return (Some("Active Subtitles".to_string()), &self.active_subtitle_cues);
+        }
+        if let Some(track) = self.subtitle_track_data.first() {
+            return (Some(track.title.clone()), &track.cues);
+        }
+        (None, &[])
+    }
+
+    /// Exports the active subtitle track's cues to `path` in the requested
+    /// [`syncverse_common::SubtitleExportFormat`] using crash-safe atomic write.
+    pub fn export_active_subtitles_to_path(
+        &self,
+        path: &std::path::Path,
+        format: syncverse_common::SubtitleExportFormat,
+    ) -> Result<usize, syncverse_common::UserDataError> {
+        let (_, cues) = self.active_subtitle_cues_for_search();
+        let common_cues = ui_cues_to_common(cues);
+        syncverse_common::export_subtitles_to_path(path, &common_cues, format)
     }
 
     /// Returns a reference to the Connect Watch Party dialog.
@@ -1345,6 +1432,22 @@ impl SyncverseApp {
                     now,
                 );
             }
+            PaletteAction::CycleLoudnessTarget => {
+                let all = syncverse_codecs::LoudnessTarget::ALL;
+                let cur_idx = all
+                    .iter()
+                    .position(|&t| t == self.effects_dialog.loudness_target)
+                    .unwrap_or(0);
+                let next = all[(cur_idx + 1) % all.len()];
+                let _ = self.effects_dialog.set_loudness_target(next);
+                let _ = self
+                    .command_tx
+                    .send(PlayerCommand::SetLoudnessTarget(next));
+                self.osd_overlay.show_notification(
+                    format!("🎚 Auto-Leveler (AGC): {}", next.label()),
+                    now,
+                );
+            }
             PaletteAction::CycleAudioOutputMode => {
                 let next = match self.effects_dialog.audio_output_mode {
                     syncverse_codecs::AudioOutputMode::Stereo => {
@@ -1408,6 +1511,11 @@ impl SyncverseApp {
                 let _ = self.command_tx.send(PlayerCommand::CycleSubtitleTrack);
                 self.osd_overlay
                     .show_notification("💬 Cycling Subtitle Track...".to_string(), now);
+            }
+            PaletteAction::OpenSubtitleSearch => {
+                self.subtitle_search_dialog.open();
+                self.osd_overlay
+                    .show_notification("🔍 Search Subtitles".to_string(), now);
             }
             PaletteAction::ToggleChapterSkipPolicy => {
                 let next = match self.chapter_skip_policy {
@@ -3017,6 +3125,8 @@ impl SyncverseApp {
         if !is_stream {
             self.recent_files.add_file(&path);
             self.refresh_recent_resume_progress();
+        } else {
+            self.record_stream_url_played(&path_str);
         }
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
         self.current_file = Some(path.clone());
@@ -3794,6 +3904,7 @@ impl SyncverseApp {
                     sample_peak_dbfs,
                     sample_rate,
                     channels,
+                    agc_gain_db,
                 } => {
                     self.effects_dialog.update_audio_telemetry(
                         momentary_lufs,
@@ -3801,6 +3912,7 @@ impl SyncverseApp {
                         sample_rate,
                         channels,
                     );
+                    self.effects_dialog.update_agc_gain_db(agc_gain_db);
                     if self.effects_dialog.is_open || self.stats_overlay.is_visible() {
                         ctx.request_repaint();
                     }
@@ -4214,6 +4326,8 @@ impl SyncverseApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.command_palette.is_open() {
                 self.command_palette.close();
+            } else if self.subtitle_search_dialog.is_open {
+                self.subtitle_search_dialog.close();
             } else if self.effects_dialog.is_open {
                 self.effects_dialog.close();
             } else if self.jump_time_dialog.is_open {
@@ -4277,6 +4391,31 @@ impl SyncverseApp {
             })
         {
             self.command_palette.toggle();
+            ctx.request_repaint();
+        }
+
+        // Ctrl+Shift+F opens/toggles the Subtitle Dialogue Search & Export dialog
+        if !self.shortcuts_dialog.is_capturing()
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    if let egui::Event::Key {
+                        key: egui::Key::F,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                        let alt = modifiers.alt || i.modifiers.alt;
+                        let shift = modifiers.shift || i.modifiers.shift;
+                        ctrl && shift && !alt
+                    } else {
+                        false
+                    }
+                })
+            })
+        {
+            self.subtitle_search_dialog.toggle();
             ctx.request_repaint();
         }
 
@@ -4760,6 +4899,7 @@ impl SyncverseApp {
                     if trimmed.starts_with("syncverse://") {
                         self.open_connect_with_invite(trimmed, now);
                     } else if let Ok(stream_url) = validate_stream_url(trimmed) {
+                        self.record_stream_url_played(&stream_url);
                         let _ = self
                             .command_tx
                             .send(PlayerCommand::OpenFile(PathBuf::from(&stream_url)));
@@ -5568,6 +5708,7 @@ impl SyncverseApp {
                                 if trimmed.starts_with("syncverse://") {
                                     self.open_connect_with_invite(trimmed, now);
                                 } else if let Ok(stream_url) = validate_stream_url(trimmed) {
+                                    self.record_stream_url_played(&stream_url);
                                     let _ = self
                                         .command_tx
                                         .send(PlayerCommand::OpenFile(PathBuf::from(&stream_url)));
@@ -6946,6 +7087,10 @@ impl SyncverseApp {
                             }
                         });
                         ui.separator();
+                        if ui.button("🔍 Search Subtitles... (Ctrl+Shift+F)").clicked() {
+                            ui.close();
+                            self.subtitle_search_dialog.open();
+                        }
                         if ui.button("Subtitle Settings & Delay...").clicked() {
                             ui.close();
                             self.controls_state.subtitle_dialog.open();
@@ -7511,12 +7656,94 @@ impl SyncverseApp {
         // 12. Modal Dialogs
         self.host_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
         self.connect_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
-        if let Some(url) =
-            self.open_url_dialog
-                .show(&ctx, self.cached_clipboard.as_deref(), &self.command_tx)
-        {
+        let (opened_url, bookmarks_mutated) = self.open_url_dialog.show_with_bookmarks(
+            &ctx,
+            self.cached_clipboard.as_deref(),
+            &self.command_tx,
+            &mut self.stream_bookmarks,
+        );
+        if bookmarks_mutated {
+            self.persist_stream_bookmarks();
+        }
+        if let Some(url) = opened_url {
+            self.record_stream_url_played(&url);
             self.osd_overlay
                 .show_notification(format!("Opening network stream: {}", url), now);
+        }
+
+        if self.subtitle_search_dialog.is_open {
+            let (track_label, cues_slice): (Option<&str>, &[SubtitleCue]) =
+                if let Some(track) = self
+                    .subtitle_track_index
+                    .and_then(|idx| self.subtitle_track_data.get(idx))
+                {
+                    if !track.cues.is_empty() {
+                        (Some(track.title.as_str()), &track.cues)
+                    } else if !self.active_subtitle_cues.is_empty() {
+                        (Some(track.title.as_str()), &self.active_subtitle_cues)
+                    } else {
+                        (Some(track.title.as_str()), &track.cues)
+                    }
+                } else if !self.active_subtitle_cues.is_empty() {
+                    (Some("Active Subtitles"), &self.active_subtitle_cues)
+                } else if let Some(track) = self.subtitle_track_data.first() {
+                    (Some(track.title.as_str()), &track.cues)
+                } else {
+                    (None, &[])
+                };
+            if let Some(search_action) =
+                self.subtitle_search_dialog
+                    .show(&ctx, track_label, cues_slice)
+            {
+                match search_action {
+                    SubtitleSearchAction::JumpToCue {
+                        start_ms,
+                        timecode,
+                        text,
+                    } => {
+                        let snippet: String = text.chars().take(48).collect();
+                        self.seek_to(
+                            start_ms,
+                            now,
+                            Some(format!("🔍 [{timecode}] {snippet}")),
+                        );
+                    }
+                    SubtitleSearchAction::Export(format) => {
+                        let default_stem = self
+                            .current_file
+                            .as_ref()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("subtitles");
+                        if let Some(dest) = self
+                            .file_dialog
+                            .pick_save_subtitle_export(default_stem, format.extension())
+                        {
+                            match self.export_active_subtitles_to_path(&dest, format) {
+                                Ok(count) => {
+                                    let fname = dest
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("subtitles");
+                                    self.osd_overlay.show_notification(
+                                        format!(
+                                            "💾 Exported {count} subtitle cues → {fname}"
+                                        ),
+                                        now,
+                                    );
+                                }
+                                Err(err) => {
+                                    self.osd_overlay.show_notification(
+                                        format!("⚠ Subtitle export failed: {err}"),
+                                        now,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let shortcuts_res = self
             .shortcuts_dialog
@@ -7750,6 +7977,15 @@ impl SyncverseApp {
                         } else {
                             "🌙 Night Mode: Off".to_string()
                         },
+                        now,
+                    );
+                }
+                crate::gui::EffectsAction::LoudnessTargetChanged(target) => {
+                    let _ = self
+                        .command_tx
+                        .send(PlayerCommand::SetLoudnessTarget(target));
+                    self.osd_overlay.show_notification(
+                        format!("🎚 Auto-Leveler (AGC): {}", target.label()),
                         now,
                     );
                 }
@@ -8031,6 +8267,10 @@ impl SyncverseApp {
 
         ui.separator();
 
+        if ui.button("🔍 Search Subtitles... (Ctrl+Shift+F)").clicked() {
+            ui.close();
+            self.subtitle_search_dialog.open();
+        }
         if ui.button("Subtitle Styling & Synchronization...").clicked() {
             ui.close();
             self.controls_state.subtitle_dialog.open();
