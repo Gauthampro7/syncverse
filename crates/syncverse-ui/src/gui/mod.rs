@@ -3,6 +3,7 @@
 pub mod ab_loop;
 pub mod app;
 pub mod aspect_ratio;
+pub mod contact_sheet;
 pub mod controls;
 pub mod cube_lut;
 pub mod dialogs;
@@ -34,6 +35,10 @@ pub use app::{
     SyncplayApp, SyncverseApp,
 };
 pub use aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
+pub use contact_sheet::{
+    compute_sample_timestamps_ms, export_contact_sheet_png, render_contact_sheet_rgba,
+    ContactSheetConfig, ContactSheetError, ContactSheetResult,
+};
 pub use controls::{
     style as controls_style, ControlsBarAction, ControlsBarState, PlaybackControlsBar,
     VolumeControlState, SUPPORTED_SPEEDS,
