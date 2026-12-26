@@ -11,7 +11,7 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 ];
 
 /// Supported playlist file extensions.
-pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
+pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8", "pls", "xspf"];
 
 /// Supported subtitle file extensions.
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "sub"];
@@ -27,7 +27,7 @@ pub fn is_supported_media(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Checks if the given path is a supported playlist file (.m3u, .m3u8).
+/// Checks if the given path is a supported playlist file (`.m3u`, `.m3u8`, `.pls`, `.xspf`).
 pub fn is_supported_playlist(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -43,6 +43,19 @@ pub fn is_supported_subtitle(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Classifies a single dropped file path into a [`DroppedFileAction`], or `None` if unsupported.
+pub fn classify_dropped_file(path: &Path) -> Option<DroppedFileAction> {
+    if is_supported_playlist(path) {
+        Some(DroppedFileAction::LoadPlaylist(path.to_path_buf()))
+    } else if is_supported_media(path) {
+        Some(DroppedFileAction::OpenMedia(path.to_path_buf()))
+    } else if is_supported_subtitle(path) {
+        Some(DroppedFileAction::LoadSubtitle(path.to_path_buf()))
+    } else {
+        None
+    }
+}
+
 /// Action determined from a dropped file in the window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DroppedFileAction {
@@ -50,7 +63,7 @@ pub enum DroppedFileAction {
     OpenMedia(PathBuf),
     /// Load an external subtitle file for the current media.
     LoadSubtitle(PathBuf),
-    /// Load an external M3U playlist file into the playlist queue.
+    /// Load an external playlist file (`.m3u`, `.m3u8`, `.pls`, `.xspf`) into the playlist queue.
     LoadPlaylist(PathBuf),
 }
 

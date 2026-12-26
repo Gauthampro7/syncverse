@@ -152,7 +152,7 @@ impl FileDialogManager {
         });
     }
 
-    /// Opens the native system file dialog asynchronously to pick an M3U / M3U8 playlist file.
+    /// Opens the native system file dialog asynchronously to pick a playlist file (`.m3u`, `.m3u8`, `.pls`, `.xspf`).
     pub fn open_load_m3u_dialog(&mut self) {
         if self.is_dialog_active {
             return;
@@ -166,7 +166,10 @@ impl FileDialogManager {
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Load Playlist File — Syncverse")
-                .add_filter("Playlist Files (*.m3u, *.m3u8)", &["m3u", "m3u8"])
+                .add_filter(
+                    "Playlist Files (*.m3u, *.m3u8, *.pls, *.xspf)",
+                    &["m3u", "m3u8", "pls", "xspf"],
+                )
                 .add_filter("All Files (*)", &["*"]);
 
             if let Some(dir) = initial_dir {
@@ -182,7 +185,7 @@ impl FileDialogManager {
         });
     }
 
-    /// Opens the native system file dialog asynchronously to save the current playlist to an M3U file.
+    /// Opens the native system file dialog asynchronously to save the current playlist (`.m3u`, `.m3u8`, `.pls`, `.xspf`).
     pub fn open_save_m3u_dialog(&mut self) {
         if self.is_dialog_active {
             return;
@@ -197,7 +200,13 @@ impl FileDialogManager {
             let mut dialog = rfd::FileDialog::new()
                 .set_title("Save Playlist As — Syncverse")
                 .set_file_name("playlist.m3u")
+                .add_filter(
+                    "Playlist Files (*.m3u, *.m3u8, *.pls, *.xspf)",
+                    &["m3u", "m3u8", "pls", "xspf"],
+                )
                 .add_filter("M3U Playlist (*.m3u)", &["m3u"])
+                .add_filter("PLS Playlist (*.pls)", &["pls"])
+                .add_filter("XSPF Playlist (*.xspf)", &["xspf"])
                 .add_filter("All Files (*)", &["*"]);
 
             if let Some(dir) = initial_dir {
@@ -211,6 +220,25 @@ impl FileDialogManager {
                 });
             }
         });
+    }
+
+    /// Opens the native system file dialog to pick an external audio track file and remembers the last directory.
+    pub fn pick_external_audio_file(&mut self) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load External Audio Track — Syncverse")
+            .add_filter(
+                "External Audio Files (*.mka, *.flac, *.aac, *.m4a, *.mp3, *.opus, *.ogg, *.wav, *.ac3, *.dts)",
+                &["mka", "flac", "aac", "m4a", "mp3", "opus", "ogg", "wav", "ac3", "dts"],
+            )
+            .add_filter("All Files (*)", &["*"]);
+
+        if let Some(ref dir) = self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.pick_file()?;
+        self.record_path_dir(&path);
+        Some(path)
     }
 
     /// Polls for completed file dialog result without blocking.
