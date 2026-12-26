@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-26
+
+### Added
+- **GPU Video Transforms & Single-Pass Deinterlacing**: Live `0°/90°/180°/270°` user video rotation (additive to container display matrix), zero-cost Horizontal/Vertical mirror flip, and single-pass GPU spatial bob/weave anti-combing deinterlacing (`VideoDeinterlaceMode::BobSpatial`) inside `GPU_VIDEO_WGSL` with zero overhead when off.
+- **Watch-Party Moderation & Room Lock**: Host `/kick <user> [reason]`, `/ban <user> [reason]`, `/unban <user>`, and `/lock` / `/unlock` room controls backed by `PacketType::ModerationNotice (0x14)`, `HelloStatus::{Banned, RoomLocked}`, and `ByeReason::{Kicked, Banned}` with peer-IP and username banlist enforcement.
+- **Customizable Keyboard Shortcuts & Presets**: Zero-allocation `KeyBindings` registry with built-in **Syncverse Default**, **mpv**, **VLC**, and **YouTube** presets, live conflict detection/displacement, and atomic persistence in `settings.cfg`.
+- **Chat Transcript & Bookmarks Export**: Pure-Rust zero-dependency `/export-chat [md|txt|jsonl|bookmarks]` exporter generating Markdown timelines, plain text, RFC 8259 JSON Lines, and chronological bookmark jump sheets.
+- **PLS & XSPF Playlist Support**: Pure-Rust `.pls` (Shoutcast/Icecast) and `.xspf` (VLC XML) playlist parsers/exporters with automatic drag-and-drop format detection.
+
+### Changed
+- Updated `README.md` with `v1.5.0` feature highlights and new watch-party moderation/export slash commands.
+
 ## [1.4.0] - 2026-12-26
 
 ### Added

@@ -44,6 +44,11 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Windows Global Media Keys**: Zero-dependency Win32 `HWND_MESSAGE` listener (`WM_HOTKEY` / `WM_APPCOMMAND`) alongside Linux MPRIS2.
   - **HW Decode Probe & Diagnostics**: Enhanced `syncverse --diagnose` with VA-API / Vulkan Video / CUDA / D3D11VA probing, `/dev/dri/renderD*` discovery, and rolling HW→SW transfer telemetry (`HwTransferStats`).
   - **Micro-Benchmarks & Adversarial Fuzzing**: Zero-dependency `cargo bench` suites (`syncverse-codecs`, `syncverse-sync`) and 10,000+ iteration deterministic fuzzing of demuxers, subtitles, and wire decoders.
+- **v1.5.0 GPU Transforms, Moderation, Keybindings & Exports**:
+  - **GPU Video Transforms & Deinterlacing**: Live `0°/90°/180°/270°` rotation (additive to container display matrix), zero-cost H/V mirror flip, and single-pass GPU spatial bob/weave deinterlacing (`VideoDeinterlaceMode::BobSpatial`) inside `GPU_VIDEO_WGSL`.
+  - **Watch-Party Moderation & Room Lock**: Host `/kick`, `/ban`, `/unban`, and `/lock` / `/unlock` controls with peer-IP and username banlist enforcement.
+  - **Customizable Keybindings & Presets**: Zero-allocation `KeyBindings` registry with **Syncverse Default**, **mpv**, **VLC**, and **YouTube** presets, live conflict detection, and atomic `settings.cfg` persistence.
+  - **Chat Transcript & Playlist Support**: Pure-Rust `/export-chat [md|txt|jsonl|bookmarks]` exporter and `.pls` / `.xspf` playlist parsers/exporters with automatic drag-and-drop detection.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -201,6 +206,9 @@ Type these commands into the chat bar during playback:
 - `/clip <start> <end> <title>`: Marks an in-player highlight clip (e.g. `/clip 10:00 10:45 Epic Intro`).
 - `/poll <question> | <opt1> | <opt2>`: Broadcasts an in-player voting poll card to all room participants.
 - `/sync-status`: Displays detailed network telemetry (RTT, phase drift, PLL multiplier, dispersion).
+- `/export-chat [md|txt|jsonl|bookmarks]`: Exports the chat transcript or a chronological bookmark jump sheet.
+- `/kick <user> [reason]` / `/ban <user> [reason]` / `/unban <user>`: Host moderation controls with peer-IP and username banlist enforcement.
+- `/lock` / `/unlock`: Host toggle to prevent or allow new peers joining the room.
 
 ---
 
