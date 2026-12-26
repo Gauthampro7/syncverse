@@ -10,6 +10,7 @@ pub mod error;
 pub mod keybindings;
 pub mod path;
 pub mod reader;
+pub mod subtitle_search;
 pub mod subtitles;
 pub mod time;
 pub mod userdata;
@@ -25,6 +26,10 @@ pub use error::CommonError;
 pub use keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
 pub use path::{find_next_episode, normalize_target_path};
 pub use reader::{BitReader, ByteReader};
+pub use subtitle_search::{
+    export_subtitles, export_subtitles_to_path, format_hms_timestamp, format_srt_timestamp,
+    format_vtt_timestamp, search_subtitle_cues, SubtitleExportFormat, SubtitleSearchHit,
+};
 pub use subtitles::{
     normalize_lang_tag, select_initial_subtitle_track_by_langs, SubtitleCue, SubtitleSource,
     SubtitleTextSpan, SubtitleTrack,
