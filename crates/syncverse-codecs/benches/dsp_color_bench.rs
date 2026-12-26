@@ -6,6 +6,8 @@
 //! - [`NightModeProcessor::process`] (1024 stereo frames)
 //! - [`StereoSpatializer::process`] (1024 stereo frames)
 //! - [`MomentaryLoudnessMeter::process`] (1024 stereo frames)
+//! - [`AudioSpectrumAnalyzer::push_samples`] (512-pt FFT, 1024 stereo frames)
+//! - [`DynamicLoudnessLeveler::process`] (`LoudnessTarget::Web`, 1024 stereo frames)
 
 #![deny(warnings)]
 #![deny(missing_docs)]
@@ -16,8 +18,9 @@ use std::time::Instant;
 
 use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::{
-    AudioEqualizer10Band, AudioEqualizerConfig, Bt709Converter, ColorSpaceConverter,
-    EqualizerPreset, MomentaryLoudnessMeter, StereoSpatializer, VideoFrameRGBA, VideoFrameYUV420p,
+    AudioEqualizer10Band, AudioEqualizerConfig, AudioSpectrumAnalyzer, Bt709Converter,
+    ColorSpaceConverter, DynamicLoudnessLeveler, EqualizerPreset, LoudnessTarget,
+    MomentaryLoudnessMeter, StereoSpatializer, VideoFrameRGBA, VideoFrameYUV420p,
 };
 
 const COLOR_ITERS: u64 = 50;
@@ -196,6 +199,61 @@ fn bench_momentary_loudness_meter() {
     );
 }
 
+fn bench_audio_spectrum_analyzer() {
+    let mut analyzer = AudioSpectrumAnalyzer::new(SAMPLE_RATE);
+    let buf = make_stereo_sine_buffer();
+
+    // Warmup
+    for _ in 0..200 {
+        black_box(analyzer.push_samples(black_box(&buf), 2));
+        black_box(analyzer.snapshot().rms_level);
+    }
+
+    let start = Instant::now();
+    for _ in 0..DSP_ITERS {
+        black_box(analyzer.push_samples(black_box(&buf), 2));
+        black_box(analyzer.snapshot().rms_level);
+    }
+    let elapsed = start.elapsed();
+    let secs = elapsed.as_secs_f64();
+    let ns_per_op = elapsed.as_nanos() as f64 / DSP_ITERS as f64;
+    let msamples_per_s = (DSP_ITERS as f64 * DSP_STEREO_SAMPLES as f64) / secs / 1_000_000.0;
+
+    println!(
+        "AudioSpectrumAnalyzer (512 FFT): {:>10.1} ns/op | {:>7.2} Msamples/s ({} iters, {:?})",
+        ns_per_op, msamples_per_s, DSP_ITERS, elapsed
+    );
+}
+
+fn bench_dynamic_loudness_leveler() {
+    let mut leveler = DynamicLoudnessLeveler::new(SAMPLE_RATE, LoudnessTarget::Web);
+    let template = make_stereo_sine_buffer();
+    let mut buf = template.clone();
+
+    // Warmup
+    for _ in 0..200 {
+        buf.copy_from_slice(&template);
+        leveler.process(black_box(&mut buf), 2);
+        black_box(buf[0]);
+    }
+
+    let start = Instant::now();
+    for _ in 0..DSP_ITERS {
+        buf.copy_from_slice(&template);
+        leveler.process(black_box(&mut buf), 2);
+        black_box(buf[0]);
+    }
+    let elapsed = start.elapsed();
+    let secs = elapsed.as_secs_f64();
+    let ns_per_op = elapsed.as_nanos() as f64 / DSP_ITERS as f64;
+    let msamples_per_s = (DSP_ITERS as f64 * DSP_STEREO_SAMPLES as f64) / secs / 1_000_000.0;
+
+    println!(
+        "DynamicLoudnessLeveler (Web)   : {:>10.1} ns/op | {:>7.2} Msamples/s ({} iters, {:?})",
+        ns_per_op, msamples_per_s, DSP_ITERS, elapsed
+    );
+}
+
 fn main() {
     println!("=== syncverse-codecs pure-Rust microbenchmarks ===");
     bench_bt709_1080p();
@@ -203,4 +261,6 @@ fn main() {
     bench_night_mode_processor();
     bench_stereo_spatializer();
     bench_momentary_loudness_meter();
+    bench_audio_spectrum_analyzer();
+    bench_dynamic_loudness_leveler();
 }
