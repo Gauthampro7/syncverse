@@ -7,8 +7,9 @@
 pub mod aggregator;
 pub mod audio_sink;
 pub mod coordinator;
-pub mod frame_step;
 pub mod error;
+pub mod external_audio;
+pub mod frame_step;
 pub mod interactive;
 pub mod playback_runtime;
 pub mod resume;
@@ -23,6 +24,10 @@ pub use audio_sink::{
 };
 pub use coordinator::{MediaInfo, PartyRole, PlayerCoordinator};
 pub use error::CoreError;
+pub use external_audio::{
+    scan_external_audio_tracks, ExternalAudioError, ExternalAudioSource, ExternalAudioTrackInfo,
+    EXTERNAL_AUDIO_EXTENSIONS,
+};
 pub use interactive::{InteractivePlayer, PlayerInputMode};
 pub use playback_runtime::{
     compute_playback_idle_timeout, compute_session_replay_gain_linear,
