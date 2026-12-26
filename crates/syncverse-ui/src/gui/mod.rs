@@ -21,6 +21,7 @@ pub mod playlist;
 pub mod reactions;
 pub mod recent_files;
 pub mod sidebar;
+pub mod stream_bookmarks;
 pub mod subtitle_overlay;
 pub mod taskbar;
 pub mod theme;
@@ -76,6 +77,7 @@ pub use sidebar::{
     evaluate_file_match, evaluate_file_match_with_hash, format_duration_hms, FileMatchStatus,
     RoomMember, SidebarState,
 };
+pub use stream_bookmarks::{StreamBookmark, StreamBookmarkStore};
 pub use subtitle_overlay::{
     compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
     ActiveSubtitleTrack, BitmapSubtitleOverlay, StyledSpan, SubtitleCue, SubtitleOverlay,
