@@ -6,6 +6,7 @@
 
 pub mod aggregator;
 pub mod audio_sink;
+pub mod cli_tools;
 pub mod coordinator;
 pub mod error;
 pub mod external_audio;
