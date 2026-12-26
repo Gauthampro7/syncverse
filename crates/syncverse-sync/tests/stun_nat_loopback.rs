@@ -231,9 +231,9 @@ fn binding_retries_after_dropped_requests_and_times_out() {
     // The client returns Timeout immediately after the 4th wait expires; on a
     // constrained 2-vCPU runner the FakeStun thread may not have drained the
     // 4th UDP datagram yet. Poll briefly before asserting the exact count.
-    let wait_deadline = Instant::now() + Duration::from_secs(1);
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
     while dead.seen.load(Ordering::SeqCst) < 4 && Instant::now() < wait_deadline {
-        thread::yield_now();
+        thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(dead.seen.load(Ordering::SeqCst), 4, "four transmissions");
     assert!(start.elapsed() >= Duration::from_millis(390));

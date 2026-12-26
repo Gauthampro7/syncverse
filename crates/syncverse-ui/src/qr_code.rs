@@ -230,8 +230,7 @@ fn gf_mul(a: u8, b: u8) -> u8 {
 fn rs_generator_poly(ec_len: usize) -> Vec<u8> {
     let mut poly = vec![1u8];
     poly.reserve(ec_len);
-    for i in 0..ec_len {
-        let root = GF_TABLES.0[i];
+    for &root in GF_TABLES.0.iter().take(ec_len) {
         let mut next = vec![0u8; poly.len() + 1];
         for (j, &coeff) in poly.iter().enumerate() {
             next[j] ^= coeff;
