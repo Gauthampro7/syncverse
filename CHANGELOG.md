@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-27
+
+### Added
+- **Developer CLI Media Toolkit (`probe`, `clip`, `contact-sheet`)**: Built-in headless CLI subcommands turning `syncverse` into a standalone media utility — `syncverse probe <file|url> [--json]` (pure-Rust stream/codec/chapter inspection), `syncverse clip <file> --start ... --end ... -o <out> [--accurate]`, and `syncverse contact-sheet <file> -o <out.png> [--cols 4 --rows 4]`.
+- **Zero-Allocation Real-Time Video Luma/RGB Histogram (`Shift+W`)**: Stride-subsampled 64-bin Luma and RGB Parade waveform overlay (< 0.1 ms even at 4K, 0 heap allocations) with black-crush and highlight-clipping indicators for LUT/HDR tuning.
+- **Saved Watch-Party Rooms & Favorite Servers**: Atomic TSV-persisted `RecentRoomStore` inside the Join Watch Party dialog (pin/unpin, rename, relay-aware 1-click reconnect, zero passcodes stored on disk).
+- **Persistent Media Bookmarks & Unified Chapters/Bookmarks Drawer (`Ctrl+Shift+B`)**: Per-media atomic `MediaBookmarkStore` with 1-click bookmarking (`B`), unified chronological Chapters + Bookmarks jump drawer, and Markdown chapter-list export.
+- **Expanded DSP Benchmarks & v1.8 Adversarial Fuzzing**: Added 512-pt FFT & BS.1770 AGC micro-benchmarks plus 17,000+ deterministic fuzz iterations hardening QR encoding, stream bookmarks, subtitle search/export, and the loudness leveler.
+
+### Changed
+- Updated `README.md` with `v1.9.0` feature highlights, CLI media toolkit commands (`probe`, `clip`, `contact-sheet`), and `Shift+W` / `Ctrl+Shift+B` shortcuts.
+
 ## [1.8.0] - 2026-12-26
 
 ### Added

@@ -67,6 +67,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Subtitle Dialogue Search (`Ctrl+Shift+F`) & Export**: Instant multi-token & CJK subtitle search modal with click-to-seek, plus 1-click export to `.srt`, `.vtt`, or `.txt` transcript.
   - **Saved Stream Bookmarks & Recent URL History (`Ctrl+U`)**: Pinned and recent HTTP(S)/HLS/DASH/RTSP stream bookmarks persisted atomically in the Open Network URL dialog.
   - **CI Resilience & Fuzz Hardening**: OS-assigned ephemeral `:0` UDP test bindings and 15,000+ deterministic fuzz iterations hardening `fuzzy_score`, Contact Sheet rendering, and the 512-pt FFT spectrum analyzer.
+- **v1.9.0 Developer CLI Toolkit, Video Histogram, Saved Rooms & Bookmarks Drawer**:
+  - **Developer CLI Media Toolkit**: Built-in headless `probe <file|url> [--json]`, `clip <file> --start ... --end ... -o <out> [--accurate]`, and `contact-sheet <file> -o <out.png> [--cols 4 --rows 4]` subcommands.
+  - **Video Luma/RGB Histogram (`Shift+W`)**: Zero-allocation stride-subsampled 64-bin Luma & RGB Parade overlay (< 0.1 ms at 4K) with black-crush and highlight-clipping indicators.
+  - **Saved Watch-Party Rooms**: Atomic TSV-persisted `RecentRoomStore` inside Join Watch Party with pin/unpin, rename, relay-aware 1-click reconnect, and zero passcodes on disk.
+  - **Persistent Media Bookmarks & Drawer (`Ctrl+Shift+B`)**: Per-media `MediaBookmarkStore` with 1-click bookmarking (`B`), unified Chapters + Bookmarks jump drawer, and Markdown chapter export.
+  - **DSP Benchmarks & Fuzz Hardening**: 512-pt FFT & BS.1770 AGC micro-benchmarks plus 17,000+ deterministic fuzz iterations covering QR encoding, stream bookmarks, subtitle search/export, and the loudness leveler.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -147,6 +153,8 @@ syncverse play ~/Videos/movie.mkv --terminal
 | **Queue dialog** | — | <kbd>Ctrl</kbd> + <kbd>L</kbd> |
 | **Media info and codec statistics** | — | <kbd>Ctrl</kbd> + <kbd>I</kbd> or <kbd>Ctrl</kbd> + <kbd>J</kbd> |
 | **Stats for Nerds telemetry HUD** | — | <kbd>Shift</kbd> + <kbd>I</kbd> |
+| **Video Luma/RGB Histogram overlay** | — | <kbd>Shift</kbd> + <kbd>W</kbd> |
+| **Chapters & Bookmarks drawer** | — | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>B</kbd> |
 | **Command Palette (fuzzy action launcher)** | — | <kbd>Ctrl</kbd> + <kbd>K</kbd> |
 | **Subtitle Dialogue Search** | — | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> |
 | **Effects (equalizer, video adjustments)** | — | <kbd>Ctrl</kbd> + <kbd>E</kbd> |
@@ -248,6 +256,11 @@ Type these commands into the chat bar during playback:
 ```bash
 # Inspect container headers, timescale, and audio/video tracks:
 syncverse inspect /path/to/media.mkv
+
+# Headless media toolkit: probe (JSON/human), clip export, and contact sheet PNG:
+syncverse probe /path/to/media.mkv --json
+syncverse clip /path/to/media.mkv --start 00:01:00 --end 00:01:30 -o clip.mp4 --accurate
+syncverse contact-sheet /path/to/media.mkv -o sheet.png --cols 4 --rows 4
 
 # Run 5-tick non-interactive playback simulation:
 syncverse play /path/to/media.mkv --ticks 5
