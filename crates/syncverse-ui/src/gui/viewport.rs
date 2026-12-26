@@ -9,7 +9,9 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
-use syncverse_codecs::{VideoColorimetry, VideoFramePlanar, VideoFrameRGBA};
+use syncverse_codecs::{
+    SpectrumSnapshot, VideoColorimetry, VideoFramePlanar, VideoFrameRGBA, SPECTRUM_BAR_COUNT,
+};
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 use crate::gui::cube_lut::CubeLut3D;
 use crate::gui::gpu_video::{
@@ -508,6 +510,8 @@ pub struct VideoViewport {
     bitmap_subtitle: Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>,
     bitmap_subtitle_generation: u64,
     bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay,
+    audio_spectrum: SpectrumSnapshot,
+    audio_visualizer_enabled: bool,
 }
 
 impl Default for VideoViewport {
@@ -547,6 +551,174 @@ impl VideoViewport {
             bitmap_subtitle: None,
             bitmap_subtitle_generation: 0,
             bitmap_subtitle_renderer: crate::gui::subtitle_overlay::SubtitleOverlay::default(),
+            audio_spectrum: SpectrumSnapshot::default(),
+            audio_visualizer_enabled: false,
+        }
+    }
+
+    /// Updates the latest 32-band FFT audio spectrum snapshot rendered by the visualizer.
+    pub fn set_audio_spectrum(&mut self, snapshot: SpectrumSnapshot) {
+        self.audio_spectrum = snapshot;
+    }
+
+    /// Returns the latest 32-band FFT audio spectrum snapshot.
+    pub fn audio_spectrum(&self) -> &SpectrumSnapshot {
+        &self.audio_spectrum
+    }
+
+    /// Enables or disables the translucent bottom audio spectrum visualizer overlay during video playback.
+    pub fn set_audio_visualizer_enabled(&mut self, enabled: bool) {
+        self.audio_visualizer_enabled = enabled;
+        if !enabled {
+            self.audio_spectrum = SpectrumSnapshot::default();
+        }
+    }
+
+    /// Returns `true` when the optional video-overlay audio spectrum visualizer is enabled.
+    pub fn is_audio_visualizer_enabled(&self) -> bool {
+        self.audio_visualizer_enabled
+    }
+
+    /// Paints a sleek 32-bar gradient audio spectrum with floating peak-hold ticks and subtle RMS
+    /// pulse strictly inside `rect`.
+    pub fn paint_spectrum_bars(
+        painter: &egui::Painter,
+        rect: Rect,
+        snapshot: &SpectrumSnapshot,
+        translucent_backdrop: bool,
+    ) {
+        if !rect.width().is_finite()
+            || !rect.height().is_finite()
+            || rect.width() < 24.0
+            || rect.height() < 10.0
+        {
+            return;
+        }
+
+        let rms = if snapshot.rms_level.is_finite() {
+            snapshot.rms_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let bar_area = if translucent_backdrop {
+            let border_alpha = (55.0 + rms * 115.0).round().clamp(0.0, 255.0) as u8;
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(10, 14, 24, 160),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(56, 189, 248, border_alpha)),
+                StrokeKind::Inside,
+            );
+            rect.shrink2(Vec2::new(8.0, 6.0))
+        } else {
+            rect
+        };
+
+        if bar_area.width() < 16.0 || bar_area.height() < 6.0 {
+            return;
+        }
+
+        // Subtle RMS-reactive baseline glow
+        let base_alpha = (45.0 + rms * 145.0).round().clamp(0.0, 255.0) as u8;
+        painter.line_segment(
+            [
+                egui::pos2(bar_area.left(), bar_area.bottom()),
+                egui::pos2(bar_area.right(), bar_area.bottom()),
+            ],
+            Stroke::new(
+                1.0 + rms * 1.2,
+                Color32::from_rgba_unmultiplied(56, 189, 248, base_alpha),
+            ),
+        );
+
+        let count = SPECTRUM_BAR_COUNT;
+        let gap = if bar_area.width() >= 220.0 { 2.0 } else { 1.0 };
+        let total_gap = gap * (count.saturating_sub(1) as f32);
+        let bar_w = ((bar_area.width() - total_gap) / (count as f32)).max(1.0);
+        let max_h = (bar_area.height() - 3.0).max(2.0);
+        let denom = (count.saturating_sub(1)).max(1) as f32;
+
+        for idx in 0..count {
+            let raw_bar = snapshot.bars[idx];
+            let level = if raw_bar.is_finite() {
+                raw_bar.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let raw_peak = snapshot.peaks[idx];
+            let peak = if raw_peak.is_finite() {
+                raw_peak.clamp(level, 1.0)
+            } else {
+                level
+            };
+
+            let x0 = bar_area.left() + (idx as f32) * (bar_w + gap);
+            let x1 = (x0 + bar_w).min(bar_area.right());
+            if x1 <= x0 {
+                continue;
+            }
+
+            // Frequency-band gradient: cyan (#38BDF8) -> indigo (#818CF8) -> fuchsia (#E879F9)
+            let t = (idx as f32) / denom;
+            let (r, g, b) = if t < 0.5 {
+                let u = t * 2.0;
+                (
+                    56.0 + (129.0 - 56.0) * u,
+                    189.0 + (140.0 - 189.0) * u,
+                    248.0,
+                )
+            } else {
+                let u = (t - 0.5) * 2.0;
+                (
+                    129.0 + (232.0 - 129.0) * u,
+                    140.0 + (121.0 - 140.0) * u,
+                    248.0 + (249.0 - 248.0) * u,
+                )
+            };
+
+            if level > 0.002 {
+                let bar_h = (level * max_h).clamp(2.0, max_h);
+                let bar_rect = Rect::from_min_max(
+                    egui::pos2(x0, bar_area.bottom() - bar_h),
+                    egui::pos2(x1, bar_area.bottom()),
+                );
+                let fill_alpha = (165.0 + level * 85.0).round().clamp(0.0, 255.0) as u8;
+                painter.rect_filled(
+                    bar_rect,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(r as u8, g as u8, b as u8, fill_alpha),
+                );
+            } else {
+                // Quiet anchor pip so the 32-band analyzer remains crisp at rest
+                let pip_rect = Rect::from_min_max(
+                    egui::pos2(x0, bar_area.bottom() - 2.0),
+                    egui::pos2(x1, bar_area.bottom()),
+                );
+                painter.rect_filled(
+                    pip_rect,
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 52),
+                );
+            }
+
+            if peak > 0.01 {
+                let peak_y = (bar_area.bottom() - peak * max_h - 2.0)
+                    .clamp(bar_area.top(), bar_area.bottom() - 2.0);
+                let tick_rect = Rect::from_min_max(
+                    egui::pos2(x0, peak_y),
+                    egui::pos2(x1, (peak_y + 2.0).min(bar_area.bottom())),
+                );
+                painter.rect_filled(
+                    tick_rect,
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(241, 245, 249, 232),
+                );
+            }
         }
     }
 
@@ -1472,6 +1644,23 @@ impl VideoViewport {
                     self.bitmap_subtitle_renderer.render_bitmap(ui, v_rect, view);
                 }
             }
+            // Optional translucent bottom audio spectrum overlay when toggled on during video playback
+            if self.audio_visualizer_enabled && available_w >= 80.0 && available_h >= 64.0 {
+                let pad_x = 12.0;
+                let max_w = (available_w - pad_x * 2.0).max(40.0);
+                let overlay_w = (available_w * 0.68).clamp(140.0, 560.0).min(max_w);
+                let overlay_h = (available_h * 0.16).clamp(32.0, 74.0).min((available_h - 16.0).max(24.0));
+                let overlay_rect = Rect::from_min_size(
+                    egui::pos2(
+                        rect.center().x - overlay_w * 0.5,
+                        (rect.bottom() - overlay_h - 12.0).max(rect.top() + 4.0),
+                    ),
+                    Vec2::new(overlay_w, overlay_h),
+                )
+                .intersect(rect);
+                let painter = ui.painter().with_clip_rect(rect);
+                Self::paint_spectrum_bars(&painter, overlay_rect, &self.audio_spectrum, true);
+            }
             // Grab / Grabbing cursor cue when zoomed and panning
             if self.zoom_mode != ZoomMode::Fit {
                 if response.dragged() {
@@ -1601,24 +1790,34 @@ impl VideoViewport {
 
         let has_cover = audio.cover_texture.is_some();
         let card_w = if has_cover && !compact {
-            avail_w.min(520.0)
+            avail_w.min(540.0)
         } else {
-            avail_w.min(460.0)
+            avail_w.min(480.0)
         };
+        let spectrum_h = if compact { 32.0 } else { 54.0 };
+        let show_spectrum = avail_h >= 120.0;
+        let extra_spec_h = if show_spectrum { spectrum_h + 10.0 } else { 0.0 };
         let desired_h = if compact {
-            avail_h.min(if has_cover { 155.0 } else { 130.0 })
+            avail_h.min((if has_cover { 155.0 } else { 130.0 }) + extra_spec_h)
         } else if has_cover {
-            avail_h.min(196.0)
+            avail_h.min(196.0 + extra_spec_h)
         } else if audio.stream_spec.is_some() {
-            avail_h.min(180.0)
+            avail_h.min(180.0 + extra_spec_h)
         } else {
-            avail_h.min(150.0)
+            avail_h.min(150.0 + extra_spec_h)
         };
         let card_rect = Rect::from_center_size(viewport_rect.center(), Vec2::new(card_w, desired_h))
             .intersect(viewport_rect);
 
+        let rms_pulse = if self.audio_spectrum.rms_level.is_finite() {
+            self.audio_spectrum.rms_level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let border_color = if audio.is_playing {
-            Color32::from_rgb(56, 189, 248)
+            let r = (56.0 + rms_pulse * 75.0).round().clamp(0.0, 255.0) as u8;
+            let g = (189.0 + rms_pulse * 35.0).round().clamp(0.0, 255.0) as u8;
+            Color32::from_rgb(r, g, 248)
         } else {
             Color32::from_rgb(71, 85, 105)
         };
@@ -1632,7 +1831,7 @@ impl VideoViewport {
         painter.rect_stroke(
             card_rect,
             CornerRadius::same(14),
-            Stroke::new(1.25, border_color),
+            Stroke::new(1.25 + rms_pulse * 0.85, border_color),
             StrokeKind::Inside,
         );
 
@@ -1641,6 +1840,19 @@ impl VideoViewport {
         if inner_rect.width() < 24.0 || inner_rect.height() < 24.0 {
             return;
         }
+
+        let (meta_rect, spec_rect) = if show_spectrum && inner_rect.height() >= spectrum_h + 44.0 {
+            let split_y = inner_rect.bottom() - spectrum_h;
+            (
+                Rect::from_min_max(inner_rect.min, egui::pos2(inner_rect.right(), split_y - 8.0)),
+                Some(Rect::from_min_max(
+                    egui::pos2(inner_rect.left(), split_y),
+                    inner_rect.max,
+                )),
+            )
+        } else {
+            (inner_rect, None)
+        };
 
         let render_meta = |ui: &mut Ui| {
             ui.label(
@@ -1705,19 +1917,19 @@ impl VideoViewport {
             );
         };
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-            ui.shrink_clip_rect(inner_rect.intersect(viewport_rect));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(meta_rect), |ui| {
+            ui.shrink_clip_rect(meta_rect.intersect(viewport_rect));
             if let Some(tex_id) = audio.cover_texture {
                 if compact {
                     ui.vertical_centered(|ui| {
-                        let art_size = (inner_rect.height() * 0.36).clamp(32.0, 56.0);
+                        let art_size = (meta_rect.height() * 0.36).clamp(32.0, 56.0);
                         paint_cover(ui, tex_id, art_size, 8);
                         ui.add_space(4.0);
                         render_meta(ui);
                     });
                 } else {
                     ui.horizontal_centered(|ui| {
-                        let art_size = (inner_rect.height() - 8.0).clamp(64.0, 128.0);
+                        let art_size = (meta_rect.height() - 8.0).clamp(64.0, 128.0);
                         paint_cover(ui, tex_id, art_size, 10);
                         ui.add_space(16.0);
                         ui.vertical(|ui| {
@@ -1732,6 +1944,12 @@ impl VideoViewport {
                 });
             }
         });
+
+        if let Some(s_rect) = spec_rect {
+            let clipped = s_rect.intersect(viewport_rect);
+            let spec_painter = ui.painter().with_clip_rect(viewport_rect);
+            Self::paint_spectrum_bars(&spec_painter, clipped, &self.audio_spectrum, false);
+        }
     }
 
     /// Renders the responsive empty-state Interactive Welcome Hub clipped cleanly inside `viewport_rect`.

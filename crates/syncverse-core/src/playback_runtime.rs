@@ -28,9 +28,9 @@ use syncverse_chat::{
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::audio::{
-    compute_replay_gain_linear, AudioOutputMode, LinearResampler, LoudnessNormalizerConfig,
-    MomentaryLoudnessMeter, ReplayGainMetadata, ReplayGainMode, StereoSpatializer,
-    WsolaTimeStretcher, WSOLA_MIN_SPEED,
+    compute_replay_gain_linear, AudioOutputMode, AudioSpectrumAnalyzer, LinearResampler,
+    LoudnessNormalizerConfig, MomentaryLoudnessMeter, ReplayGainMetadata, ReplayGainMode,
+    SpectrumSnapshot, StereoSpatializer, WsolaTimeStretcher, WSOLA_MIN_SPEED,
 };
 use syncverse_codecs::frame::{PlanarFramePool, RgbaFramePool};
 use syncverse_codecs::hwaccel::{HwdecConfig, HwdecPolicy};
@@ -59,10 +59,11 @@ use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::wire::{HelloStatus, ModerationAction};
 use syncverse_sync::{
     bind_dual_stack_udp, probe_failure, room_token_from_room, spawn_upnp_mapping, ClientNode,
-    HostServer, MediaFingerprint, NatMapping, NatMux, PacketPayload, PeerControlAction,
-    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ProbeFailure, PunchConfig,
-    PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState, SharedPlaylistItem, StunConfig,
-    SyncError, DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
+    HostServer, LanBeaconPacket, LanRoomAnnouncer, MediaFingerprint, NatMapping, NatMux,
+    PacketPayload, PeerControlAction, PeerStatusPayload, PlaylistStatePayload, PollStatePayload,
+    ProbeFailure, PunchConfig, PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState,
+    SharedPlaylistItem, StunConfig, SyncError, DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_STUN_SERVERS,
+    KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
 use syncverse_ui::gui::sidebar::extract_basename;
@@ -930,6 +931,8 @@ pub enum AudioWorkerCommand {
     SetAudioDelay(i64),
     /// Switch live audio output device (`None` = system default).
     SwitchDevice(Option<String>),
+    /// Enable or disable zero-allocation 512-point FFT audio spectrum analysis on the audio worker.
+    SetVisualizerEnabled(bool),
     /// Cleanly terminates the audio worker thread.
     Shutdown,
 }
@@ -1135,6 +1138,9 @@ struct PendingAudioChunk {
 /// Minimum interval between `UiEvent::AudioTelemetryUpdated` emissions (~10 Hz).
 const AUDIO_TELEMETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Minimum interval between `UiEvent::AudioSpectrumUpdated` emissions (~30 Hz max).
+const AUDIO_SPECTRUM_INTERVAL: Duration = Duration::from_millis(33);
+
 /// Dispatches a single [`AudioWorkerCommand`] inside [`run_audio_sink_worker_with_sink`].
 ///
 /// Returns `false` when [`AudioWorkerCommand::Shutdown`] is received.
@@ -1150,6 +1156,9 @@ fn handle_audio_worker_command(
     night_mode: &mut NightModeProcessor,
     spatializer: &mut StereoSpatializer,
     lufs_meter: &mut MomentaryLoudnessMeter,
+    spectrum_analyzer: &mut AudioSpectrumAnalyzer,
+    visualizer_active: &AtomicBool,
+    spectrum_has_energy: &mut bool,
     active_sample_rate: &mut u32,
     active_channels: &mut u16,
     stereo_pan: &mut f32,
@@ -1173,6 +1182,13 @@ fn handle_audio_worker_command(
             }
             night_mode.reset();
             lufs_meter.reset();
+            spectrum_analyzer.reset();
+            if *spectrum_has_energy {
+                *spectrum_has_energy = false;
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(UiEvent::AudioSpectrumUpdated(SpectrumSnapshot::default()));
+                }
+            }
             resampler.reset();
             wsola.reset();
             let _ = sink.flush();
@@ -1199,6 +1215,18 @@ fn handle_audio_worker_command(
         }
         AudioWorkerCommand::SetStereoWidth(width) => {
             spatializer.set_width(width);
+        }
+        AudioWorkerCommand::SetVisualizerEnabled(enabled) => {
+            visualizer_active.store(enabled, Ordering::Release);
+            if !enabled {
+                spectrum_analyzer.reset();
+                if *spectrum_has_energy {
+                    *spectrum_has_energy = false;
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(UiEvent::AudioSpectrumUpdated(SpectrumSnapshot::default()));
+                    }
+                }
+            }
         }
         AudioWorkerCommand::ConfigureFormat {
             sample_rate,
@@ -1227,6 +1255,7 @@ fn handle_audio_worker_command(
                 *night_mode = NightModeProcessor::new(sr);
                 night_mode.set_enabled(was_night_enabled);
                 *lufs_meter = MomentaryLoudnessMeter::new(sr);
+                spectrum_analyzer.set_sample_rate(sr);
                 *needs_fade_in = true;
                 if let Some(tx) = event_tx {
                     let _ = tx.send(UiEvent::AudioTelemetryUpdated {
@@ -1396,7 +1425,13 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     let mut active_sample_rate: u32 = sink.sample_rate().max(8_000);
     let mut active_channels: u16 = sink.channels().clamp(1, 8);
     let mut lufs_meter = MomentaryLoudnessMeter::new(active_sample_rate);
+    let mut spectrum_analyzer = AudioSpectrumAnalyzer::new(active_sample_rate);
+    let visualizer_active = AtomicBool::new(false);
+    let mut spectrum_has_energy = false;
     let mut last_telemetry_emit = Instant::now();
+    let mut last_spectrum_emit = Instant::now()
+        .checked_sub(AUDIO_SPECTRUM_INTERVAL)
+        .unwrap_or_else(Instant::now);
     let mut stereo_pan: f32 = 0.0;
     let mut volume: f32 = 1.0;
     let mut replay_gain: f32 = 1.0;
@@ -1423,6 +1458,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                 &mut night_mode,
                 &mut spatializer,
                 &mut lufs_meter,
+                &mut spectrum_analyzer,
+                &visualizer_active,
+                &mut spectrum_has_energy,
                 &mut active_sample_rate,
                 &mut active_channels,
                 &mut stereo_pan,
@@ -1469,7 +1507,14 @@ pub fn run_audio_sink_worker_with_sink_and_events(
 
         // 2. If clock is not playing, wait event-driven on command channel (instant wakeup on Resume/Reset/etc.)
         if !clock.is_playing() {
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            let decaying_spectrum =
+                visualizer_active.load(Ordering::Acquire) && spectrum_has_energy;
+            let wait_timeout = if decaying_spectrum {
+                AUDIO_SPECTRUM_INTERVAL
+            } else {
+                Duration::from_millis(50)
+            };
+            match rx.recv_timeout(wait_timeout) {
                 Ok(cmd) => {
                     if !handle_audio_worker_command(
                         cmd,
@@ -1482,6 +1527,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut night_mode,
                         &mut spatializer,
                         &mut lufs_meter,
+                        &mut spectrum_analyzer,
+                        &visualizer_active,
+                        &mut spectrum_has_energy,
                         &mut active_sample_rate,
                         &mut active_channels,
                         &mut stereo_pan,
@@ -1506,6 +1554,20 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                     thread::sleep(Duration::from_millis(20));
                 }
             }
+            if visualizer_active.load(Ordering::Acquire)
+                && spectrum_has_energy
+                && last_spectrum_emit.elapsed() >= AUDIO_SPECTRUM_INTERVAL
+            {
+                spectrum_analyzer.decay_silence();
+                last_spectrum_emit = Instant::now();
+                let snap = spectrum_analyzer.snapshot();
+                spectrum_has_energy = snap.rms_level > 0.0
+                    || snap.bars.iter().any(|&v| v > 0.0)
+                    || snap.peaks.iter().any(|&v| v > 0.0);
+                if let Some(ref tx) = event_tx {
+                    let _ = tx.send(UiEvent::AudioSpectrumUpdated(snap));
+                }
+            }
             continue;
         }
 
@@ -1524,6 +1586,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut night_mode,
                         &mut spatializer,
                         &mut lufs_meter,
+                        &mut spectrum_analyzer,
+                        &visualizer_active,
+                        &mut spectrum_has_energy,
                         &mut active_sample_rate,
                         &mut active_channels,
                         &mut stereo_pan,
@@ -1593,6 +1658,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         &mut night_mode,
                         &mut spatializer,
                         &mut lufs_meter,
+                        &mut spectrum_analyzer,
+                        &visualizer_active,
+                        &mut spectrum_has_energy,
                         &mut active_sample_rate,
                         &mut active_channels,
                         &mut stereo_pan,
@@ -1686,6 +1754,21 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                     }
                 }
 
+                // Zero-allocation 512-point radix-2 FFT audio spectrum analysis (0% CPU when visualizer off)
+                if visualizer_active.load(Ordering::Acquire)
+                    && spectrum_analyzer.push_samples(&samples, active_channels)
+                {
+                    spectrum_has_energy = true;
+                    if let Some(ref tx) = event_tx {
+                        if last_spectrum_emit.elapsed() >= AUDIO_SPECTRUM_INTERVAL {
+                            last_spectrum_emit = Instant::now();
+                            let _ = tx.send(UiEvent::AudioSpectrumUpdated(
+                                spectrum_analyzer.snapshot(),
+                            ));
+                        }
+                    }
+                }
+
                 // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
                 // low-latency linear resampling for subtle +/-4% PLL micro-speed steering;
                 // transparent passthrough at 1.0x.
@@ -1751,6 +1834,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                                         &mut night_mode,
                                         &mut spatializer,
                                         &mut lufs_meter,
+                                        &mut spectrum_analyzer,
+                                        &visualizer_active,
+                                        &mut spectrum_has_energy,
                                         &mut active_sample_rate,
                                         &mut active_channels,
                                         &mut stereo_pan,
@@ -4169,6 +4255,8 @@ fn run_playback_worker_core(
     let mut last_audio_format: (u32, u16) = (48_000, 2);
     let mut last_emitted_secondary_cues: Vec<syncverse_ui::SubtitleCue> = Vec::new();
     let mut active_clip_export: Option<ActiveClipExport> = None;
+    let mut user_visualizer_enabled: bool = false;
+    let mut media_is_audio_only: bool = false;
 
     while running.load(Ordering::Relaxed) {
         // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
@@ -4471,6 +4559,11 @@ fn run_playback_worker_core(
                             });
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
                                 new_session.active_audio_replay_gain(replay_gain_mode),
+                            ));
+                            media_is_audio_only = new_session.video_decoder.is_none()
+                                && new_session.audio_track_id.is_some();
+                            let _ = audio_tx.send(AudioWorkerCommand::SetVisualizerEnabled(
+                                user_visualizer_enabled || media_is_audio_only,
                             ));
 
                             session = Some(new_session);
@@ -6968,6 +7061,7 @@ fn run_playback_worker_core(
                                 pending_commit_unpause_ms: None,
                                 barrier_committed: false,
                                 room_sequence: 1,
+                                lan_announcer: LanRoomAnnouncer::new().ok(),
                             };
                             active_relay_room = Some(room_for_relay.clone());
                             relay_fallback_requested.store(false, Ordering::Release);
@@ -7560,6 +7654,12 @@ fn run_playback_worker_core(
                         1.0
                     };
                     let _ = audio_tx.send(AudioWorkerCommand::SetStereoWidth(clamped));
+                }
+                PlayerCommand::SetAudioVisualizerEnabled(enabled) => {
+                    user_visualizer_enabled = enabled;
+                    let _ = audio_tx.send(AudioWorkerCommand::SetVisualizerEnabled(
+                        user_visualizer_enabled || media_is_audio_only,
+                    ));
                 }
                 PlayerCommand::ExportSmartClip {
                     start_ms,
@@ -8261,11 +8361,12 @@ fn run_playback_worker_core(
                 upnp_guard: _,
                 last_upnp_error: _,
                 last_upnp_poll: _,
-                upnp_port: _,
-                _crypto: _,
+                upnp_port,
+                _crypto: host_crypto,
                 pending_commit_unpause_ms,
                 barrier_committed,
                 room_sequence,
+                lan_announcer,
             } => {
                 // Poll incoming UDP datagrams
                 while let Ok(Some((pkt, sender_addr))) = server.poll_and_process() {
@@ -8571,6 +8672,25 @@ fn run_playback_worker_core(
                 }
 
                 let now = Instant::now();
+                // Broadcast zero-config SVLAN1 LAN discovery beacon every 1500ms (never carries secrets)
+                if let Some(ref mut announcer) = lan_announcer {
+                    let host_port = server
+                        .local_addr()
+                        .map(|a| a.port())
+                        .unwrap_or(*upnp_port);
+                    let peer_count = (server.clients().len() + 1).min(usize::from(u16::MAX)) as u16;
+                    let beacon = LanBeaconPacket::new(
+                        host_port,
+                        peer_count,
+                        server.is_room_locked(),
+                        host_crypto.is_some(),
+                        server.is_relay_active(),
+                        local_username.as_str(),
+                        current_file_name.as_deref().unwrap_or(""),
+                    );
+                    announcer.announce_if_due(&beacon, now, DEFAULT_ANNOUNCE_INTERVAL);
+                }
+
                 // Send NTP probes to clients (~1 Hz) to measure RTT
                 if now.duration_since(*last_probe_sent) >= Duration::from_millis(1000) {
                     *last_probe_sent = now;
@@ -9298,6 +9418,7 @@ fn run_playback_worker_core(
                                 barrier_committed: false,
                                 room_sequence: 1u64
                                     .max(promo.timeline.last_room_sequence.saturating_add(1)),
+                                lan_announcer: LanRoomAnnouncer::new().ok(),
                             };
                             gate_blocked = false;
                             auto_paused_for_buffering = false;
@@ -10695,6 +10816,9 @@ mod tests {
         night_mode.set_enabled(false);
         let mut spatializer = StereoSpatializer::default();
         let mut lufs_meter = MomentaryLoudnessMeter::new(48_000);
+        let mut spectrum_analyzer = AudioSpectrumAnalyzer::new(48_000);
+        let visualizer_active = AtomicBool::new(false);
+        let mut spectrum_has_energy = false;
         let mut active_sr = 48_000u32;
         let mut active_ch = 2u16;
         let mut pan = 0.0f32;
@@ -10718,6 +10842,9 @@ mod tests {
             &mut night_mode,
             &mut spatializer,
             &mut lufs_meter,
+            &mut spectrum_analyzer,
+            &visualizer_active,
+            &mut spectrum_has_energy,
             &mut active_sr,
             &mut active_ch,
             &mut pan,
@@ -10746,6 +10873,9 @@ mod tests {
             &mut night_mode,
             &mut spatializer,
             &mut lufs_meter,
+            &mut spectrum_analyzer,
+            &visualizer_active,
+            &mut spectrum_has_energy,
             &mut active_sr,
             &mut active_ch,
             &mut pan,
@@ -10772,6 +10902,9 @@ mod tests {
             &mut night_mode,
             &mut spatializer,
             &mut lufs_meter,
+            &mut spectrum_analyzer,
+            &visualizer_active,
+            &mut spectrum_has_energy,
             &mut active_sr,
             &mut active_ch,
             &mut pan,
@@ -10798,6 +10931,9 @@ mod tests {
             &mut night_mode,
             &mut spatializer,
             &mut lufs_meter,
+            &mut spectrum_analyzer,
+            &visualizer_active,
+            &mut spectrum_has_energy,
             &mut active_sr,
             &mut active_ch,
             &mut pan,
@@ -10824,6 +10960,9 @@ mod tests {
             &mut night_mode,
             &mut spatializer,
             &mut lufs_meter,
+            &mut spectrum_analyzer,
+            &visualizer_active,
+            &mut spectrum_has_energy,
             &mut active_sr,
             &mut active_ch,
             &mut pan,

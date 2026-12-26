@@ -256,7 +256,8 @@ impl PlayerCoordinator {
             | PlayerCommand::ExportSmartClip { .. }
             | PlayerCommand::CancelClipExport
             | PlayerCommand::SetRelayAddr(_)
-            | PlayerCommand::SyncSharedPlaylist { .. } => {
+            | PlayerCommand::SyncSharedPlaylist { .. }
+            | PlayerCommand::SetAudioVisualizerEnabled(_) => {
                 // Handled in watch-party networking integration / playback runtime
             }
         }

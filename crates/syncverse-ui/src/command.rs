@@ -167,6 +167,8 @@ pub enum PlayerCommand {
         /// Active item index in `items` (`usize::MAX` if no item is currently active).
         active_index: usize,
     },
+    /// Enable or disable the real-time zero-allocation FFT audio spectrum visualizer overlay.
+    SetAudioVisualizerEnabled(bool),
 }
 
 #[cfg(test)]

@@ -3,9 +3,11 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, RichText, Vec2};
 use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
 use syncverse_sync::invite::{InviteError, RoomInvite, INVITE_SCHEME};
+use syncverse_sync::{DiscoveredLanRoom, LanRoomScanner, LAN_DISCOVERY_PORT};
 
 use crate::command::PlayerCommand;
 use crate::gui::aspect_ratio::AspectRatioOverride;
@@ -514,7 +516,6 @@ impl HostPartyDialog {
 }
 
 /// Modal dialog for connecting to a remote watch-party host.
-#[derive(Debug, Clone)]
 pub struct ConnectPartyDialog {
     /// Whether the dialog window is open.
     pub is_open: bool,
@@ -550,6 +551,57 @@ pub struct ConnectPartyDialog {
     pub relay_addr: String,
     /// Transient `"✓ Copied"` button confirmation feedback tracker (1.8s morph).
     copy_feedback: CopyFeedback,
+    /// Active non-blocking UDP LAN room scanner (bound ONLY while `is_open == true`).
+    lan_scanner: Option<LanRoomScanner>,
+    /// Prevents re-attempting UDP bind every frame if port is busy/sandboxed during one open cycle.
+    lan_scanner_attempted: bool,
+    /// Latest discovered local-network watch-party rooms.
+    discovered_lan_rooms: Vec<DiscoveredLanRoom>,
+    /// When `true`, `discovered_lan_rooms` was explicitly injected (e.g. deterministic UI tests)
+    /// and must not be overwritten by live UDP polling until re-opened.
+    manual_lan_rooms: bool,
+}
+
+impl std::fmt::Debug for ConnectPartyDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectPartyDialog")
+            .field("is_open", &self.is_open)
+            .field("host_addr", &self.host_addr)
+            .field("room_name", &self.room_name)
+            .field("username", &self.username)
+            .field("relay_addr", &self.relay_addr)
+            .field("lan_scanner_active", &self.lan_scanner.is_some())
+            .field("discovered_lan_rooms", &self.discovered_lan_rooms)
+            .finish()
+    }
+}
+
+impl Clone for ConnectPartyDialog {
+    fn clone(&self) -> Self {
+        Self {
+            is_open: self.is_open,
+            host_addr: self.host_addr.clone(),
+            room_name: self.room_name.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            error_msg: self.error_msg.clone(),
+            nat_kind: self.nat_kind,
+            public_addr: self.public_addr.clone(),
+            nat_error: self.nat_error.clone(),
+            use_hole_punch: self.use_hole_punch,
+            is_probing_stun: self.is_probing_stun,
+            invite_link_input: self.invite_link_input.clone(),
+            invite_parsed: self.invite_parsed,
+            invite_error: self.invite_error.clone(),
+            is_connecting_pending: self.is_connecting_pending,
+            relay_addr: self.relay_addr.clone(),
+            copy_feedback: self.copy_feedback.clone(),
+            lan_scanner: None,
+            lan_scanner_attempted: false,
+            discovered_lan_rooms: self.discovered_lan_rooms.clone(),
+            manual_lan_rooms: self.manual_lan_rooms,
+        }
+    }
 }
 
 impl Default for ConnectPartyDialog {
@@ -572,17 +624,47 @@ impl Default for ConnectPartyDialog {
             is_connecting_pending: false,
             relay_addr: String::new(),
             copy_feedback: CopyFeedback::new(),
+            lan_scanner: None,
+            lan_scanner_attempted: false,
+            discovered_lan_rooms: Vec::new(),
+            manual_lan_rooms: false,
         }
     }
 }
 
 impl ConnectPartyDialog {
-    /// Opens the connection dialog.
+    /// Opens the connection dialog and starts non-blocking LAN room discovery on [`LAN_DISCOVERY_PORT`].
     pub fn open(&mut self) {
         self.is_open = true;
         self.error_msg = None;
         self.invite_error = None;
         self.is_connecting_pending = false;
+        self.manual_lan_rooms = false;
+        self.lan_scanner_attempted = true;
+        self.lan_scanner = LanRoomScanner::bind(LAN_DISCOVERY_PORT).ok();
+    }
+
+    /// Closes the connection dialog and releases any active LAN discovery UDP socket immediately.
+    pub fn close(&mut self) {
+        self.is_open = false;
+        self.lan_scanner = None;
+        self.lan_scanner_attempted = false;
+    }
+
+    /// Injects an explicit list of discovered LAN watch-party rooms for deterministic testing.
+    pub fn set_discovered_lan_rooms(&mut self, rooms: Vec<DiscoveredLanRoom>) {
+        self.discovered_lan_rooms = rooms;
+        self.manual_lan_rooms = true;
+    }
+
+    /// Returns the currently displayed list of discovered LAN watch-party rooms.
+    pub fn discovered_lan_rooms(&self) -> &[DiscoveredLanRoom] {
+        &self.discovered_lan_rooms
+    }
+
+    /// Returns `true` when a live non-blocking [`LanRoomScanner`] UDP socket is currently bound.
+    pub fn has_active_lan_scanner(&self) -> bool {
+        self.lan_scanner.is_some()
     }
 
     /// Parses a `syncverse://...` room invite code and auto-fills host address, port,
@@ -675,7 +757,21 @@ impl ConnectPartyDialog {
         command_tx: &Sender<PlayerCommand>,
     ) {
         if !self.is_open {
+            self.lan_scanner = None;
+            self.lan_scanner_attempted = false;
             return;
+        }
+
+        if !self.manual_lan_rooms {
+            if self.lan_scanner.is_none() && !self.lan_scanner_attempted {
+                self.lan_scanner_attempted = true;
+                self.lan_scanner = LanRoomScanner::bind(LAN_DISCOVERY_PORT).ok();
+            }
+            if let Some(ref mut scanner) = self.lan_scanner {
+                scanner.poll(Instant::now());
+                self.discovered_lan_rooms = scanner.rooms();
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
         }
 
         let mut is_open = self.is_open;
@@ -702,6 +798,85 @@ impl ConnectPartyDialog {
                         .color(Color32::from_rgb(156, 163, 175)),
                 );
                 ui.separator();
+
+                // Zero-config LAN Watch-Party Discovery list (visible immediately without scrolling)
+                ui.group(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("🏠 Local Rooms on LAN")
+                                .strong()
+                                .color(Color32::from_rgb(125, 211, 252)),
+                        );
+                        if !self.discovered_lan_rooms.is_empty() {
+                            ui.label(
+                                RichText::new(format!("({})", self.discovered_lan_rooms.len()))
+                                    .small()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        }
+                    });
+                    if self.discovered_lan_rooms.is_empty() {
+                        ui.label(
+                            RichText::new("Scanning local network for hosted rooms...")
+                                .small()
+                                .italics()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    } else {
+                        let lan_list_h = (max_size.y * 0.22).clamp(48.0, 96.0);
+                        let mut clicked_addr: Option<String> = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("connect_party_lan_rooms_scroll")
+                            .max_height(lan_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for room in &self.discovered_lan_rooms {
+                                    let title_label = if room.media_title.trim().is_empty() {
+                                        "No media loaded"
+                                    } else {
+                                        room.media_title.trim()
+                                    };
+                                    let mut badges = format!("👥 {}", room.peer_count);
+                                    if room.room_locked {
+                                        badges.push_str(" 🔒");
+                                    }
+                                    if room.has_passcode {
+                                        badges.push_str(" 🔑");
+                                    }
+                                    let row_text = format!(
+                                        "{} · {}  [{}]",
+                                        room.host_username, title_label, badges
+                                    );
+                                    let is_selected =
+                                        self.host_addr.trim() == room.connect_addr.to_string();
+                                    let btn = egui::Button::new(
+                                        RichText::new(row_text).small().color(if is_selected {
+                                            Color32::from_rgb(125, 211, 252)
+                                        } else {
+                                            Color32::from_rgb(226, 232, 240)
+                                        }),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Truncate)
+                                    .min_size(Vec2::new(ui.available_width().max(80.0), 22.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_text(format!(
+                                            "Click to fill {} ({})",
+                                            room.connect_addr, title_label
+                                        ))
+                                        .clicked()
+                                    {
+                                        clicked_addr = Some(room.connect_addr.to_string());
+                                    }
+                                }
+                            });
+                        if let Some(addr) = clicked_addr {
+                            self.host_addr = addr;
+                            self.error_msg = None;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
 
                 // Quick-paste syncverse:// invite link row
                 ui.horizontal_wrapped(|ui| {
@@ -895,6 +1070,10 @@ impl ConnectPartyDialog {
             });
 
         self.is_open = is_open && !close_clicked;
+        if !self.is_open {
+            self.lan_scanner = None;
+            self.lan_scanner_attempted = false;
+        }
     }
 }
 
@@ -1486,6 +1665,9 @@ impl ShortcutsDialog {
                                 ui.end_row();
                                 ui.label(RichText::new("Middle Click Viewport").monospace().strong());
                                 ui.label("Toggle Audio Mute");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl+K / Ctrl+Shift+P").monospace().strong());
+                                ui.label("Command Palette (Fuzzy Action Launcher)");
                                 ui.end_row();
                                 ui.label(RichText::new("Ctrl+E / Ctrl+T / Ctrl+L / Ctrl+J").monospace().strong());
                                 ui.label("Effects · Jump Time · Playlist · Media Info");

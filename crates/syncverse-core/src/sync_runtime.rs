@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use syncverse_chat::{ChatRecord, RoomAnnouncement};
 use syncverse_clock::MasterClock;
 use syncverse_sync::{
-    ClientNode, HostServer, PeerControlAction, PeerStatusPayload, RoomCryptoSession,
-    UpnpMappingGuard, UpnpStatus,
+    ClientNode, HostServer, LanRoomAnnouncer, PeerControlAction, PeerStatusPayload,
+    RoomCryptoSession, UpnpMappingGuard, UpnpStatus,
 };
 use syncverse_ui::UiEvent;
 
@@ -54,6 +54,8 @@ pub(crate) enum WatchPartyRole {
         barrier_committed: bool,
         /// Current authoritative room state broadcast sequence number (mirrors `HostServer`).
         room_sequence: u64,
+        /// Optional non-blocking `SVLAN1` UDP LAN discovery beacon broadcaster.
+        lan_announcer: Option<LanRoomAnnouncer>,
     },
     /// Watch-party client synchronized against a remote host server.
     Client {

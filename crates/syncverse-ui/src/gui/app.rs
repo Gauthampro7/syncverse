@@ -3,17 +3,22 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Context, CornerRadius, Stroke, ViewportBuilder, ViewportCommand};
 use syncverse_chat::ChatRecord;
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
-use syncverse_codecs::{VideoFramePlanar, VideoFrameRGBA};
+use syncverse_codecs::{SpectrumSnapshot, VideoFramePlanar, VideoFrameRGBA};
 
 use crate::command::PlayerCommand;
+use crate::command_palette::{CommandPalette, PaletteAction};
 use crate::event::{SubtitleBitmapCue, TrackSubtitleEvent, UiEvent};
+use crate::gui::contact_sheet::{
+    export_contact_sheet_png, ContactSheetConfig, ContactSheetError, ContactSheetResult,
+};
 use crate::gui::controls::{ControlsBarAction, ControlsBarState, PlaybackControlsBar};
 use crate::gui::dialogs::{
     egui_key_to_logical_key, validate_stream_url, AboutDialog, ConnectPartyDialog, HostPartyDialog,
@@ -118,6 +123,14 @@ pub struct ResumeBannerState {
     pub duration_ms: u64,
     /// Instant when the banner was shown.
     pub shown_at: Instant,
+}
+
+/// State tracking an in-flight asynchronous video contact sheet PNG export thread.
+struct ActiveContactSheetExport {
+    cancel_flag: Arc<AtomicBool>,
+    progress_pct: Arc<AtomicU8>,
+    result_rx: Receiver<Result<ContactSheetResult, ContactSheetError>>,
+    last_toast_pct: u8,
 }
 
 /// Canonical desktop player graphical application state implementing `eframe::App`.
@@ -231,6 +244,9 @@ pub struct SyncverseApp {
     sleep_timer_last_sent_volume: Option<f32>,
     last_sync_telemetry_sample_at: Option<Instant>,
     last_cube_lut_label: Option<String>,
+    command_palette: CommandPalette,
+    audio_visualizer_enabled: bool,
+    active_contact_sheet_export: Option<ActiveContactSheetExport>,
 }
 
 /// Backwards-compatible type alias for [`SyncverseApp`].
@@ -359,6 +375,9 @@ impl Default for SyncverseApp {
             sleep_timer_last_sent_volume: None,
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
+            command_palette: CommandPalette::new(),
+            audio_visualizer_enabled: false,
+            active_contact_sheet_export: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -641,6 +660,9 @@ impl SyncverseApp {
             sleep_timer_last_sent_volume: None,
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
+            command_palette: CommandPalette::new(),
+            audio_visualizer_enabled: false,
+            active_contact_sheet_export: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -819,6 +841,9 @@ impl SyncverseApp {
             sleep_timer_last_sent_volume: None,
             last_sync_telemetry_sample_at: None,
             last_cube_lut_label: None,
+            command_palette: CommandPalette::new(),
+            audio_visualizer_enabled: false,
+            active_contact_sheet_export: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -828,7 +853,8 @@ impl SyncverseApp {
 
     /// Returns `true` if any of the application's modal configuration/dialog windows are open.
     pub fn is_any_modal_open(&self) -> bool {
-        self.host_dialog.is_open
+        self.command_palette.is_open()
+            || self.host_dialog.is_open
             || self.connect_dialog.is_open
             || self.open_url_dialog.is_open
             || self.shortcuts_dialog.is_open
@@ -841,6 +867,590 @@ impl SyncverseApp {
             || self.effects_dialog.is_open
             || self.jump_time_dialog.is_open
             || self.preferences_dialog.is_open
+    }
+
+    /// Returns a reference to the fuzzy Command Palette (`Ctrl+K`).
+    pub fn command_palette(&self) -> &CommandPalette {
+        &self.command_palette
+    }
+
+    /// Returns a mutable reference to the fuzzy Command Palette (`Ctrl+K`).
+    pub fn command_palette_mut(&mut self) -> &mut CommandPalette {
+        &mut self.command_palette
+    }
+
+    /// Returns a reference to the Connect Watch Party dialog.
+    pub fn connect_dialog(&self) -> &ConnectPartyDialog {
+        &self.connect_dialog
+    }
+
+    /// Returns a mutable reference to the Connect Watch Party dialog.
+    pub fn connect_dialog_mut(&mut self) -> &mut ConnectPartyDialog {
+        &mut self.connect_dialog
+    }
+
+    /// Returns `true` when the real-time audio spectrum visualizer is explicitly enabled by the user.
+    pub fn is_audio_visualizer_enabled(&self) -> bool {
+        self.audio_visualizer_enabled
+    }
+
+    /// Enables or disables the real-time zero-allocation FFT audio spectrum visualizer and notifies core.
+    pub fn set_audio_visualizer_enabled(&mut self, enabled: bool, now: Instant) {
+        self.audio_visualizer_enabled = enabled;
+        self.viewport.set_audio_visualizer_enabled(enabled);
+        let _ = self
+            .command_tx
+            .send(PlayerCommand::SetAudioVisualizerEnabled(enabled));
+        self.osd_overlay.show_notification(
+            if enabled {
+                "🎵 Audio Visualizer: On".to_string()
+            } else {
+                "🎵 Audio Visualizer: Off".to_string()
+            },
+            now,
+        );
+    }
+
+    /// Toggles the real-time zero-allocation FFT audio spectrum visualizer.
+    pub fn toggle_audio_visualizer(&mut self, now: Instant) {
+        let next = !self.audio_visualizer_enabled;
+        self.set_audio_visualizer_enabled(next, now);
+    }
+
+    /// Returns `true` while an asynchronous video contact sheet PNG export thread is in flight.
+    pub fn is_contact_sheet_export_running(&self) -> bool {
+        self.active_contact_sheet_export.is_some()
+    }
+
+    /// Returns the latest monotonic percentage (`0..=100`) of an active contact sheet export, if any.
+    pub fn contact_sheet_export_progress(&self) -> Option<u8> {
+        self.active_contact_sheet_export
+            .as_ref()
+            .map(|e| e.progress_pct.load(Ordering::Acquire).min(100))
+    }
+
+    /// Spawns a non-blocking background `"syncverse-contact-sheet"` thread to export a PNG
+    /// video contact sheet / storyboard without stalling the GUI loop.
+    pub fn start_contact_sheet_export(
+        &mut self,
+        media_path: PathBuf,
+        output_path: PathBuf,
+        config: ContactSheetConfig,
+        now: Instant,
+    ) -> bool {
+        if self.active_contact_sheet_export.is_some() {
+            self.osd_overlay.show_notification(
+                "🖼 Contact sheet export already in progress".to_string(),
+                now,
+            );
+            return false;
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let progress_pct = Arc::new(AtomicU8::new(0));
+        let (result_tx, result_rx) = channel();
+
+        let worker_cancel = Arc::clone(&cancel_flag);
+        let worker_progress = Arc::clone(&progress_pct);
+        match std::thread::Builder::new()
+            .name("syncverse-contact-sheet".to_string())
+            .spawn(move || {
+                let res = export_contact_sheet_png(
+                    &media_path,
+                    &output_path,
+                    &config,
+                    Some(&worker_cancel),
+                    Some(&worker_progress),
+                );
+                let _ = result_tx.send(res);
+            }) {
+            Ok(_) => {
+                self.active_contact_sheet_export = Some(ActiveContactSheetExport {
+                    cancel_flag,
+                    progress_pct,
+                    result_rx,
+                    last_toast_pct: 0,
+                });
+                self.osd_overlay
+                    .show_notification("🖼 Exporting contact sheet (0%)...".to_string(), now);
+                true
+            }
+            Err(err) => {
+                self.osd_overlay.show_notification(
+                    format!("❌ Failed to start contact sheet export: {err}"),
+                    now,
+                );
+                false
+            }
+        }
+    }
+
+    /// Cooperatively cancels any currently running background contact sheet export.
+    pub fn cancel_contact_sheet_export(&mut self, now: Instant) -> bool {
+        if let Some(ref exp) = self.active_contact_sheet_export {
+            exp.cancel_flag.store(true, Ordering::Release);
+            self.osd_overlay
+                .show_notification("🖼 Cancelling contact sheet export...".to_string(), now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Polls any in-flight background contact sheet export non-blockingly and reports live
+    /// progress, completion, cancellation, or error toasts.
+    pub fn poll_contact_sheet_export(&mut self, ctx: &Context, now: Instant) {
+        let Some(ref mut exp) = self.active_contact_sheet_export else {
+            return;
+        };
+
+        match exp.result_rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.active_contact_sheet_export = None;
+                let fname = res
+                    .output_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("contact_sheet.png");
+                self.osd_overlay.show_notification(
+                    format!(
+                        "🖼 Contact sheet saved: {} ({}×{}, {} frames)",
+                        fname, res.width, res.height, res.frames_captured
+                    ),
+                    now,
+                );
+                ctx.request_repaint();
+            }
+            Ok(Err(ContactSheetError::Cancelled)) => {
+                self.active_contact_sheet_export = None;
+                self.osd_overlay
+                    .show_notification("🖼 Contact sheet export cancelled".to_string(), now);
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                self.active_contact_sheet_export = None;
+                self.osd_overlay
+                    .show_notification(format!("❌ Contact sheet export failed: {err}"), now);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.active_contact_sheet_export = None;
+                self.osd_overlay
+                    .show_notification("❌ Contact sheet export interrupted".to_string(), now);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Empty) => {
+                let pct = exp.progress_pct.load(Ordering::Acquire).min(100);
+                if pct >= exp.last_toast_pct.saturating_add(20) || (pct >= 95 && exp.last_toast_pct < 95) {
+                    exp.last_toast_pct = pct;
+                    self.osd_overlay.show_notification(
+                        format!("🖼 Exporting contact sheet ({pct}%)..."),
+                        now,
+                    );
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Prompts for a save location via [`FileDialogManager::pick_save_contact_sheet_png`] and
+    /// spawns a background contact sheet export for the currently loaded media file.
+    fn trigger_export_contact_sheet(&mut self, now: Instant) {
+        if self.active_contact_sheet_export.is_some() {
+            self.osd_overlay.show_notification(
+                "🖼 Contact sheet export already in progress".to_string(),
+                now,
+            );
+            return;
+        }
+        let Some(media_path) = self.current_file.clone() else {
+            self.osd_overlay.show_notification(
+                "❌ No media file loaded for contact sheet".to_string(),
+                now,
+            );
+            return;
+        };
+        let stem = media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video");
+        let default_name = format!("{stem}_contact_sheet.png");
+        if let Some(output_path) = self.file_dialog.pick_save_contact_sheet_png(&default_name) {
+            self.start_contact_sheet_export(
+                media_path,
+                output_path,
+                ContactSheetConfig::default(),
+                now,
+            );
+        } else {
+            self.osd_overlay
+                .show_notification("🖼 Contact sheet export cancelled".to_string(), now);
+        }
+    }
+
+    /// Exhaustively dispatches a [`PaletteAction`] selected from [`CommandPalette`] to its live
+    /// application handler with clear OSD micro-feedback.
+    pub fn execute_palette_action(
+        &mut self,
+        action: PaletteAction,
+        ctx: &Context,
+        snapshot: &PlayerUiSnapshot,
+        now: Instant,
+    ) {
+        match action {
+            PaletteAction::OpenFile => {
+                self.file_dialog.open_file_dialog();
+                self.osd_overlay
+                    .show_notification("📂 Open Media File...".to_string(), now);
+            }
+            PaletteAction::OpenNetworkUrl => {
+                self.open_url_dialog.open();
+                self.osd_overlay
+                    .show_notification("🌐 Open Network Stream URL".to_string(), now);
+            }
+            PaletteAction::TogglePlayPause => {
+                let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                let (glyph_kind, label) = if snapshot.is_playing() {
+                    (TransportGlyphKind::Pause, "⏸ Paused")
+                } else {
+                    (TransportGlyphKind::Play, "▶ Playing")
+                };
+                self.trigger_transport_glyph(glyph_kind, now);
+                self.osd_overlay.show_notification(label.to_string(), now);
+            }
+            PaletteAction::Stop => {
+                self.is_loading_file = None;
+                self.clear_thumbnail_preview();
+                self.viewport.set_audio_spectrum(SpectrumSnapshot::default());
+                let _ = self.command_tx.send(PlayerCommand::Stop);
+                self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
+                self.osd_overlay
+                    .show_notification("⏹ Stopped".to_string(), now);
+            }
+            PaletteAction::ToggleMute => {
+                self.toggle_mute_optimistic(now);
+            }
+            PaletteAction::ToggleFullscreen => {
+                self.controls_state.is_fullscreen = !self.controls_state.is_fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+                    self.controls_state.is_fullscreen,
+                ));
+                self.osd_overlay.show_notification(
+                    if self.controls_state.is_fullscreen {
+                        "⛶ Fullscreen: On".to_string()
+                    } else {
+                        "⛶ Fullscreen: Off".to_string()
+                    },
+                    now,
+                );
+            }
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_state.toggle();
+                self.osd_overlay.show_notification(
+                    if self.sidebar_state.is_expanded {
+                        "Watch-Party Sidebar: Shown".to_string()
+                    } else {
+                        "Watch-Party Sidebar: Hidden".to_string()
+                    },
+                    now,
+                );
+            }
+            PaletteAction::ToggleStatsHud => {
+                let now_visible = self.stats_overlay.toggle();
+                if now_visible {
+                    self.show_stats_overlay = false;
+                }
+                self.osd_overlay.show_notification(
+                    if now_visible {
+                        "⚡ Stats for Nerds HUD: On".to_string()
+                    } else {
+                        "⚡ Stats for Nerds HUD: Off".to_string()
+                    },
+                    now,
+                );
+            }
+            PaletteAction::ToggleAudioVisualizer => {
+                self.toggle_audio_visualizer(now);
+            }
+            PaletteAction::OpenEffectsDialog => {
+                self.effects_dialog
+                    .open(crate::gui::effects_dialog::EffectsTab::Video);
+                self.osd_overlay
+                    .show_notification("🎛 Effects & Adjustments".to_string(), now);
+            }
+            PaletteAction::OpenShortcutsDialog => {
+                self.shortcuts_dialog.open();
+                self.osd_overlay
+                    .show_notification("⌨ Keyboard Shortcuts".to_string(), now);
+            }
+            PaletteAction::OpenPlaylistDialog => {
+                self.playlist_dialog.open();
+                self.osd_overlay
+                    .show_notification("📑 Playlist Queue".to_string(), now);
+            }
+            PaletteAction::OpenMediaInfo => {
+                self.media_info_dialog.open();
+                self.osd_overlay
+                    .show_notification("ℹ Media & Codec Information".to_string(), now);
+            }
+            PaletteAction::OpenJumpToTime => {
+                let current_ms = snapshot.media_position_pts / 1_000_000;
+                self.jump_time_dialog.open(current_ms);
+                self.osd_overlay
+                    .show_notification("⏱ Jump to Specific Time".to_string(), now);
+            }
+            PaletteAction::HostWatchParty => {
+                self.host_dialog.open();
+                self.osd_overlay
+                    .show_notification("🌐 Host Watch Party Room".to_string(), now);
+            }
+            PaletteAction::JoinWatchParty => {
+                self.connect_dialog.open();
+                self.osd_overlay
+                    .show_notification("🔗 Join Watch Party Room".to_string(), now);
+            }
+            PaletteAction::DisconnectWatchParty => {
+                let _ = self.command_tx.send(PlayerCommand::DisconnectParty);
+                self.sidebar_state.party_connection_state = None;
+                self.sidebar_state.sync_telemetry_history.clear();
+                self.last_sync_telemetry_sample_at = None;
+                self.sidebar_state.members = vec![crate::gui::sidebar::RoomMember::new(
+                    self.sidebar_state.local_username.clone(),
+                    true,
+                    false,
+                    0.0,
+                )];
+                self.osd_overlay
+                    .show_notification("Disconnected from Watch Party".to_string(), now);
+            }
+            PaletteAction::ExportChatMarkdown => {
+                let _ = self
+                    .command_tx
+                    .send(PlayerCommand::ExecuteSlashCommand("/export-chat md".to_string()));
+                self.osd_overlay.show_notification(
+                    "💾 Exporting Chat Transcript (Markdown)...".to_string(),
+                    now,
+                );
+            }
+            PaletteAction::ExportContactSheet => {
+                self.trigger_export_contact_sheet(now);
+            }
+            PaletteAction::ExportAbClip => {
+                if let (Some(a_ms), Some(b_ms)) =
+                    (self.ab_repeat.point_a(), self.ab_repeat.point_b())
+                {
+                    if b_ms > a_ms {
+                        let _ = self.command_tx.send(PlayerCommand::ExportSmartClip {
+                            start_ms: a_ms,
+                            end_ms: b_ms,
+                            frame_accurate: false,
+                        });
+                        self.osd_overlay.show_notification(
+                            format!(
+                                "✂ Exporting A-B Clip ({} – {})...",
+                                ControlsBarState::format_timestamp(a_ms),
+                                ControlsBarState::format_timestamp(b_ms)
+                            ),
+                            now,
+                        );
+                    } else {
+                        self.osd_overlay.show_notification(
+                            "✂ Invalid A-B loop range (B must be after A)".to_string(),
+                            now,
+                        );
+                    }
+                } else {
+                    self.osd_overlay.show_notification(
+                        "✂ Set A-B loop points first (Shift+L) to export a clip".to_string(),
+                        now,
+                    );
+                }
+            }
+            PaletteAction::CycleAspectRatio => {
+                let new_ar = self.viewport.cycle_aspect_override();
+                self.apply_aspect_ratio(new_ar, true);
+                self.osd_overlay
+                    .show_notification(format!("Aspect Ratio: {}", new_ar.display_name()), now);
+            }
+            PaletteAction::CycleZoomMode => {
+                let zm = self.viewport.cycle_zoom_mode();
+                self.osd_overlay
+                    .show_notification(format!("Zoom: {}", zm.display_name()), now);
+            }
+            PaletteAction::RotateVideo90 => {
+                self.rotate_video_cw_90(ctx, now);
+            }
+            PaletteAction::FlipHorizontal => {
+                self.toggle_video_flip_horizontal(ctx, now);
+            }
+            PaletteAction::FlipVertical => {
+                self.toggle_video_flip_vertical(ctx, now);
+            }
+            PaletteAction::ToggleDeinterlace => {
+                let next = match self.effects_dialog.video_adjustments.deinterlace {
+                    VideoDeinterlaceMode::Off => VideoDeinterlaceMode::BobSpatial,
+                    VideoDeinterlaceMode::BobSpatial => VideoDeinterlaceMode::Off,
+                };
+                self.set_video_deinterlace(ctx, next, now);
+            }
+            PaletteAction::ToggleBicubicUpscaling => {
+                let next = match self.effects_dialog.video_adjustments.scaling_filter {
+                    crate::gui::video_effects::VideoScalingFilter::Bilinear => {
+                        self.effects_dialog.video_adjustments.enabled = true;
+                        crate::gui::video_effects::VideoScalingFilter::BicubicCatmullRom
+                    }
+                    crate::gui::video_effects::VideoScalingFilter::BicubicCatmullRom => {
+                        crate::gui::video_effects::VideoScalingFilter::Bilinear
+                    }
+                };
+                self.effects_dialog.video_adjustments.scaling_filter = next;
+                let adj = self.effects_dialog.video_adjustments;
+                self.viewport.set_video_adjustments(ctx, adj);
+                self.osd_overlay
+                    .show_notification(format!("GPU Upscaling: {}", next.label()), now);
+            }
+            PaletteAction::CycleCubeLutPreset => {
+                let all = crate::gui::cube_lut::CubeLutPreset::ALL;
+                let cur_idx = all
+                    .iter()
+                    .position(|&p| p == self.effects_dialog.cube_lut_preset)
+                    .unwrap_or(0);
+                let next_preset = all[(cur_idx + 1) % all.len()];
+                self.effects_dialog.cube_lut_preset = next_preset;
+                let lut = next_preset.generate_lut().map(Arc::new);
+                let label = if next_preset == crate::gui::cube_lut::CubeLutPreset::None {
+                    None
+                } else {
+                    Some(next_preset.label().to_string())
+                };
+                self.effects_dialog.active_cube_lut = lut.clone();
+                self.effects_dialog.cube_lut_label = label.clone();
+                let intensity = self.effects_dialog.cube_lut_intensity.clamp(0.0, 1.0);
+                self.viewport.set_cube_lut(ctx, lut, intensity);
+                self.last_cube_lut_label = label;
+                self.osd_overlay
+                    .show_notification(format!("🎨 3D Cube LUT: {}", next_preset.label()), now);
+            }
+            PaletteAction::ToggleNightMode => {
+                let next = !self.effects_dialog.night_mode_enabled;
+                self.effects_dialog.night_mode_enabled = next;
+                let _ = self.command_tx.send(PlayerCommand::SetNightMode(next));
+                self.osd_overlay.show_notification(
+                    if next {
+                        "🌙 Night Mode: On (Dialogue Boost)".to_string()
+                    } else {
+                        "🌙 Night Mode: Off".to_string()
+                    },
+                    now,
+                );
+            }
+            PaletteAction::CycleAudioOutputMode => {
+                let next = match self.effects_dialog.audio_output_mode {
+                    syncverse_codecs::AudioOutputMode::Stereo => {
+                        syncverse_codecs::AudioOutputMode::StereoDialogueBoost
+                    }
+                    syncverse_codecs::AudioOutputMode::StereoDialogueBoost => {
+                        syncverse_codecs::AudioOutputMode::SurroundPassthrough
+                    }
+                    syncverse_codecs::AudioOutputMode::SurroundPassthrough => {
+                        syncverse_codecs::AudioOutputMode::Mono
+                    }
+                    syncverse_codecs::AudioOutputMode::Mono => {
+                        syncverse_codecs::AudioOutputMode::Stereo
+                    }
+                };
+                self.effects_dialog.audio_output_mode = next;
+                let _ = self
+                    .command_tx
+                    .send(PlayerCommand::SetAudioOutputMode(next));
+                self.osd_overlay.show_notification(
+                    format!(
+                        "Audio Output: {}",
+                        crate::gui::effects_dialog::audio_output_mode_label(next)
+                    ),
+                    now,
+                );
+            }
+            PaletteAction::ToggleHiResAudio => {
+                let next = !self.effects_dialog.preserve_native_sample_rate;
+                self.effects_dialog.preserve_native_sample_rate = next;
+                let _ = self
+                    .command_tx
+                    .send(PlayerCommand::SetPreserveNativeSampleRate(next));
+                self.osd_overlay.show_notification(
+                    if next {
+                        "Hi-Res Audio: Preserving Native Sample Rate".to_string()
+                    } else {
+                        "Hi-Res Audio: Standard 48 kHz".to_string()
+                    },
+                    now,
+                );
+            }
+            PaletteAction::LoadExternalAudio => {
+                if let Some(ext_path) = self.file_dialog.pick_external_audio_file() {
+                    let name = ext_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("External Audio")
+                        .to_string();
+                    let _ = self
+                        .command_tx
+                        .send(PlayerCommand::LoadExternalAudio(ext_path));
+                    self.osd_overlay
+                        .show_notification(format!("🔊 Loading External Audio: {name}"), now);
+                } else {
+                    self.osd_overlay
+                        .show_notification("External audio selection cancelled".to_string(), now);
+                }
+            }
+            PaletteAction::CycleSubtitleTrack => {
+                let _ = self.command_tx.send(PlayerCommand::CycleSubtitleTrack);
+                self.osd_overlay
+                    .show_notification("💬 Cycling Subtitle Track...".to_string(), now);
+            }
+            PaletteAction::ToggleChapterSkipPolicy => {
+                let next = match self.chapter_skip_policy {
+                    syncverse_common::ChapterSkipPolicy::ManualPrompt => {
+                        syncverse_common::ChapterSkipPolicy::AutoSkipSolo
+                    }
+                    syncverse_common::ChapterSkipPolicy::AutoSkipSolo => {
+                        syncverse_common::ChapterSkipPolicy::Disabled
+                    }
+                    syncverse_common::ChapterSkipPolicy::Disabled => {
+                        syncverse_common::ChapterSkipPolicy::ManualPrompt
+                    }
+                };
+                self.set_chapter_skip_policy(next);
+                let label = match next {
+                    syncverse_common::ChapterSkipPolicy::ManualPrompt => "Manual Prompt",
+                    syncverse_common::ChapterSkipPolicy::AutoSkipSolo => "Auto-Skip (Solo)",
+                    syncverse_common::ChapterSkipPolicy::Disabled => "Disabled",
+                };
+                self.osd_overlay
+                    .show_notification(format!("⏭ Chapter Skip: {label}"), now);
+            }
+            PaletteAction::SetSleepTimer15m => {
+                self.arm_sleep_timer_countdown(Duration::from_secs(15 * 60), now);
+            }
+            PaletteAction::SetSleepTimer30m => {
+                self.arm_sleep_timer_countdown(Duration::from_secs(30 * 60), now);
+            }
+            PaletteAction::SetSleepTimerEof => {
+                self.arm_sleep_timer_eof(now);
+            }
+            PaletteAction::CancelSleepTimer => {
+                let was_active = self.sleep_timer.is_active();
+                self.cancel_sleep_timer(now);
+                if !was_active {
+                    self.osd_overlay
+                        .show_notification("⏰ Sleep Timer: Off".to_string(), now);
+                }
+            }
+            PaletteAction::TakeScreenshot => {
+                self.take_screenshot(now);
+            }
+        }
     }
 
     /// Returns a reference to the Open Network Stream URL dialog.
@@ -2461,6 +3071,7 @@ impl SyncverseApp {
         self.controls_state.drag_pts_ms = None;
         self.ab_repeat.clear();
         self.controls_state.ab_repeat.clear();
+        self.viewport.set_audio_spectrum(SpectrumSnapshot::default());
         if is_stream {
             // Network streams must not trigger local disk directory scans or sidecar subtitle probing.
             return;
@@ -3244,6 +3855,12 @@ impl SyncverseApp {
                     self.discovered_external_audio = discovered;
                     ctx.request_repaint();
                 }
+                UiEvent::AudioSpectrumUpdated(spectrum) => {
+                    self.viewport.set_audio_spectrum(spectrum);
+                    if self.audio_visualizer_enabled || !self.viewport.has_texture() {
+                        ctx.request_repaint();
+                    }
+                }
             }
         }
 
@@ -3457,6 +4074,7 @@ impl SyncverseApp {
 
         // Tick Sleep Timer (5s smooth volume fade-out + auto-pause + live HUD badge)
         self.tick_sleep_timer(&snapshot, now);
+        self.poll_contact_sheet_export(&ctx, now);
 
         // Push live Watch-Party Sync Telemetry Graph samples at ~2 Hz while in an active room
         if self.sidebar_state.is_in_room_or_connecting() {
@@ -3594,7 +4212,9 @@ impl SyncverseApp {
 
         // Escape hierarchy: closes top-most open modal/dialog first, then exits fullscreen
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.effects_dialog.is_open {
+            if self.command_palette.is_open() {
+                self.command_palette.close();
+            } else if self.effects_dialog.is_open {
                 self.effects_dialog.close();
             } else if self.jump_time_dialog.is_open {
                 self.jump_time_dialog.close();
@@ -3619,7 +4239,7 @@ impl SyncverseApp {
             } else if self.open_url_dialog.is_open {
                 self.open_url_dialog.close();
             } else if self.connect_dialog.is_open {
-                self.connect_dialog.is_open = false;
+                self.connect_dialog.close();
             } else if self.host_dialog.is_open {
                 self.host_dialog.is_open = false;
             } else if self.preferences_dialog.is_open {
@@ -3632,6 +4252,32 @@ impl SyncverseApp {
             } else if self.is_mini_player {
                 self.toggle_mini_player(&ctx);
             }
+        }
+
+        // Ctrl+K or Ctrl+Shift+P toggles the Fuzzy Command Palette
+        if !self.shortcuts_dialog.is_capturing()
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                        let alt = modifiers.alt || i.modifiers.alt;
+                        let shift = modifiers.shift || i.modifiers.shift;
+                        (ctrl && !alt && !shift && *key == egui::Key::K)
+                            || (ctrl && shift && !alt && *key == egui::Key::P)
+                    } else {
+                        false
+                    }
+                })
+            })
+        {
+            self.command_palette.toggle();
+            ctx.request_repaint();
         }
 
         // Ctrl+Q cleanly stops playback and closes application
@@ -4998,6 +5644,18 @@ impl SyncverseApp {
                             ui.close();
                             self.take_screenshot(now);
                         }
+                        if let Some(pct) = self.contact_sheet_export_progress() {
+                            if ui
+                                .button(format!("✖ Cancel Contact Sheet Export ({pct}%)"))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.cancel_contact_sheet_export(now);
+                            }
+                        } else if ui.button("🖼 Export Contact Sheet (PNG)...").clicked() {
+                            ui.close();
+                            self.trigger_export_contact_sheet(now);
+                        }
 
                         if ui.button("Close Media").clicked() {
                             ui.close();
@@ -5622,6 +6280,18 @@ impl SyncverseApp {
                         if ui.button("📸 Take Snapshot (F8 / Ctrl+S)").clicked() {
                             ui.close();
                             self.take_screenshot(now);
+                        }
+                        if let Some(pct) = self.contact_sheet_export_progress() {
+                            if ui
+                                .button(format!("✖ Cancel Contact Sheet Export ({pct}%)"))
+                                .clicked()
+                            {
+                                ui.close();
+                                self.cancel_contact_sheet_export(now);
+                            }
+                        } else if ui.button("🖼 Export Contact Sheet (PNG)...").clicked() {
+                            ui.close();
+                            self.trigger_export_contact_sheet(now);
                         }
 
                         ui.separator();
@@ -7183,6 +7853,10 @@ impl SyncverseApp {
             }
         }
 
+        if let Some(palette_action) = self.command_palette.show(&ctx) {
+            self.execute_palette_action(palette_action, &ctx, &snapshot, now);
+        }
+
         // 13. Drag-hover visual overlay + Shift+Drop enqueue visual cue
         DragDropHandler::render_hover_overlay(&ctx);
         let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
@@ -7365,6 +8039,12 @@ impl SyncverseApp {
 
     /// Renders items for the `Tools` top-level or folded `☰ More` submenu.
     fn render_tools_menu_items(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
+        if ui.button("⌘ Command Palette (Ctrl+K)").clicked() {
+            ui.close();
+            self.command_palette.open();
+        }
+        ui.separator();
         if ui.button("🎛 Effects and Filters (Ctrl+E)").clicked() {
             ui.close();
             self.effects_dialog.open(crate::gui::effects_dialog::EffectsTab::Audio);
@@ -7376,6 +8056,18 @@ impl SyncverseApp {
         if ui.button("ℹ Media Information & Codec Statistics (Ctrl+J)").clicked() {
             ui.close();
             self.media_info_dialog.toggle();
+        }
+        if let Some(pct) = self.contact_sheet_export_progress() {
+            if ui
+                .button(format!("✖ Cancel Contact Sheet Export ({pct}%)"))
+                .clicked()
+            {
+                ui.close();
+                self.cancel_contact_sheet_export(now);
+            }
+        } else if ui.button("🖼 Export Contact Sheet (PNG)...").clicked() {
+            ui.close();
+            self.trigger_export_contact_sheet(now);
         }
         let stats_label = if self.show_stats_overlay {
             "✓ 📊 Stats for Nerds Overlay (Ctrl+I)"
@@ -7395,6 +8087,12 @@ impl SyncverseApp {
 
     /// Renders items for the `View` top-level or folded `☰ More` submenu.
     fn render_view_menu_items(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        let now = Instant::now();
+        if ui.button("⌘ Command Palette (Ctrl+K)").clicked() {
+            ui.close();
+            self.command_palette.open();
+        }
+        ui.separator();
         let fs_label = if self.controls_state.is_fullscreen {
             "Exit Fullscreen (F / F11)"
         } else {
@@ -7445,6 +8143,14 @@ impl SyncverseApp {
         if ui.button("Media Information (Ctrl+J)").clicked() {
             ui.close();
             self.media_info_dialog.toggle();
+        }
+        let mut vis_enabled = self.audio_visualizer_enabled;
+        if ui
+            .checkbox(&mut vis_enabled, "🎵 Audio Spectrum Visualizer")
+            .changed()
+        {
+            self.set_audio_visualizer_enabled(vis_enabled, now);
+            ui.close();
         }
         let mut hud_visible = self.stats_overlay.is_visible();
         if ui

@@ -258,6 +258,29 @@ impl FileDialogManager {
         Some(path)
     }
 
+    /// Opens the native system save file dialog to choose the output path for a PNG
+    /// video contact sheet / storyboard and remembers the last directory.
+    pub fn pick_save_contact_sheet_png(&mut self, default_filename: &str) -> Option<PathBuf> {
+        let safe_name = if default_filename.trim().is_empty() {
+            "contact_sheet.png"
+        } else {
+            default_filename.trim()
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Video Contact Sheet (PNG) — Syncverse")
+            .set_file_name(safe_name)
+            .add_filter("PNG Image (*.png)", &["png"])
+            .add_filter("All Files (*)", &["*"]);
+
+        if let Some(ref dir) = self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.save_file()?;
+        self.record_path_dir(&path);
+        Some(path)
+    }
+
     /// Polls for completed file dialog result without blocking.
     ///
     /// Returns `Some(FileDialogResult)` when dialog completes with selection, or `None` if pending/dismissed.

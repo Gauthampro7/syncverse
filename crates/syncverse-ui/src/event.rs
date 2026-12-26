@@ -337,6 +337,8 @@ pub enum UiEvent {
         /// Auto-discovered sibling external audio tracks `(path, label)` adjacent to the opened media.
         discovered: Vec<(std::path::PathBuf, String)>,
     },
+    /// Real-time 32-band FFT audio spectrum snapshot emitted at ~30 Hz max while visualizer is active.
+    AudioSpectrumUpdated(syncverse_codecs::SpectrumSnapshot),
 }
 
 #[cfg(test)]

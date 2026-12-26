@@ -514,6 +514,7 @@ fn handle_worker_msg(
                             pending_commit_unpause_ms: None,
                             barrier_committed: false,
                             room_sequence: 0,
+                            lan_announcer: None,
                         };
                         let _ = event_tx.send(SyncWorkerEvent::Connected {
                             is_host: true,
