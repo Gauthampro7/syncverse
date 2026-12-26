@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        1.8.0
+Version:        1.9.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Sun Dec 27 2026 Gautham - 1.9.0-1
+- v1.9.0 release: CLI media toolkit (probe/clip/contact-sheet), live video histogram (Shift+W), saved watch-party rooms, unified chapters/bookmarks drawer (Ctrl+Shift+B), and expanded DSP benchmarks & v1.8 fuzzing
+
 * Sat Dec 26 2026 Gautham - 1.8.0-1
 - v1.8.0 release: BS.1770 loudness AGC leveler, pure-Rust invite QR codes, Ctrl+Shift+F subtitle search/export, saved stream bookmarks, and CI port-flake elimination
 

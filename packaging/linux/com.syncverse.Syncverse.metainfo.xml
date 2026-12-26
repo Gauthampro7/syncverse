@@ -34,6 +34,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.9.0" date="2026-12-27">
+      <description>
+        <p>
+          Syncverse v1.9.0 adds a built-in developer CLI media toolkit
+          (probe, clip, and contact-sheet), a zero-allocation real-time video
+          Luma/RGB histogram overlay (Shift+W), saved watch-party rooms and
+          favorite servers, persistent per-media bookmarks with a unified
+          Chapters/Bookmarks drawer (Ctrl+Shift+B), and expanded DSP benchmarks
+          with v1.8 adversarial fuzzing.
+        </p>
+      </description>
+    </release>
     <release version="1.8.0" date="2026-12-26">
       <description>
         <p>
