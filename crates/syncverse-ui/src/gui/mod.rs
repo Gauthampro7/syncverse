@@ -4,6 +4,7 @@ pub mod ab_loop;
 pub mod app;
 pub mod aspect_ratio;
 pub mod controls;
+pub mod cube_lut;
 pub mod dialogs;
 pub mod discord_rpc;
 pub mod drag_drop;
@@ -36,6 +37,9 @@ pub use aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 pub use controls::{
     style as controls_style, ControlsBarAction, ControlsBarState, PlaybackControlsBar,
     VolumeControlState, SUPPORTED_SPEEDS,
+};
+pub use cube_lut::{
+    CubeLut3D, CubeLutError, CubeLutPreset, MAX_CUBE_FILE_BYTES, MAX_LUT_3D_SIZE,
 };
 pub use dialogs::{
     egui_key_to_logical_key, AboutDialog, AudioConfigAction, AudioConfigDialog, AudioTrackItem,
