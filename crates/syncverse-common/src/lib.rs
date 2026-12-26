@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod chapters;
 pub mod crc;
 pub mod error;
 pub mod keybindings;
@@ -13,6 +14,12 @@ pub mod subtitles;
 pub mod time;
 pub mod userdata;
 
+pub use chapters::{
+    classify_chapter_title, find_skippable_chapter, ChapterCategory, ChapterSkipDecision,
+    ChapterSkipPolicy, ChapterSkipTracker, SkippableChapterHit, SleepTimer, SleepTimerEvent,
+    SleepTimerMode, DEFAULT_MAX_SKIPPABLE_CHAPTER_MS, SLEEP_TIMER_FADE_MS,
+    SLEEP_TIMER_PRESET_MINUTES,
+};
 pub use crc::Crc32;
 pub use error::CommonError;
 pub use keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
