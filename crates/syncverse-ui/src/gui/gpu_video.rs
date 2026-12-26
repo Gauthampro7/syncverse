@@ -13,7 +13,7 @@ use syncverse_codecs::{
     VideoFrameRGBA, VideoTransferFunction,
 };
 
-use crate::gui::video_effects::{VideoColorAdjustments, VideoScalingFilter};
+use crate::gui::video_effects::{VideoColorAdjustments, VideoDeinterlaceMode, VideoScalingFilter};
 
 /// Pixel format discriminant for 8-bit tri-planar YUV 4:2:0 (`I420`).
 pub const SHADER_PIXEL_FORMAT_I420: u32 = 0;
@@ -29,6 +29,17 @@ pub const SHADER_PIXEL_FORMAT_P010LE_NATIVE16: u32 = 3;
 pub const SHADER_SCALING_FILTER_BILINEAR: u32 = 0;
 /// Scaling filter discriminant for 5-tap optimized bilinear-fetched Catmull-Rom bicubic sampling.
 pub const SHADER_SCALING_FILTER_BICUBIC_CATMULL_ROM: u32 = 1;
+
+/// Bitflag in [`VideoShaderUniforms::color_params`]`[2]` enabling horizontal mirror flip (`uv.x = 1.0 - uv.x`).
+pub const SHADER_FLAG_FLIP_HORIZONTAL: u32 = 1 << 10;
+/// Bitflag in [`VideoShaderUniforms::color_params`]`[2]` enabling vertical mirror flip (`uv.y = 1.0 - uv.y`).
+pub const SHADER_FLAG_FLIP_VERTICAL: u32 = 1 << 11;
+/// Bit shift in [`VideoShaderUniforms::color_params`]`[2]` for the 4-bit GPU deinterlacing mode discriminant.
+pub const SHADER_DEINTERLACE_SHIFT: u32 = 12;
+/// Deinterlacing discriminant for disabled deinterlacing (`0` = zero extra GPU taps).
+pub const SHADER_DEINTERLACE_OFF: u32 = 0;
+/// Deinterlacing discriminant for single-pass 3-tap adaptive spatial bob/weave anti-combing (`1`).
+pub const SHADER_DEINTERLACE_BOB_SPATIAL: u32 = 1;
 
 /// Color space discriminant for ITU-R BT.601.
 pub const SHADER_COLOR_SPACE_BT601: u32 = 0;
@@ -83,14 +94,36 @@ pub fn rotate_uv_coords(u: f32, v: f32, rotation_degrees: i32) -> (f32, f32) {
     }
 }
 
-/// Returns the four source-texture UV coordinates `[top_left, top_right, bottom_right, bottom_left]`
-/// for painting a screen quad rotated clockwise by `rotation_degrees` (`0`, `90`, `180`, or `270`).
+/// Transforms a normalized `[0.0, 1.0]` screen quad UV coordinate `(u, v)` by optional screen-space
+/// horizontal/vertical mirror flips followed by clockwise rotation (`0°`, `90°`, `180°`, or `270°`).
+///
+/// Matches [`GPU_VIDEO_WGSL`]'s `transform_uv` exactly.
 #[inline]
-pub fn rotated_quad_uvs(rotation_degrees: i32) -> [egui::Pos2; 4] {
-    let tl = rotate_uv_coords(0.0, 0.0, rotation_degrees);
-    let tr = rotate_uv_coords(1.0, 0.0, rotation_degrees);
-    let br = rotate_uv_coords(1.0, 1.0, rotation_degrees);
-    let bl = rotate_uv_coords(0.0, 1.0, rotation_degrees);
+pub fn transform_uv_coords(
+    u: f32,
+    v: f32,
+    rotation_degrees: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+) -> (f32, f32) {
+    let fu = if flip_horizontal { 1.0 - u } else { u };
+    let fv = if flip_vertical { 1.0 - v } else { v };
+    rotate_uv_coords(fu, fv, rotation_degrees)
+}
+
+/// Returns the four source-texture UV coordinates `[top_left, top_right, bottom_right, bottom_left]`
+/// for painting a screen quad rotated clockwise by `rotation_degrees` (`0`, `90`, `180`, or `270`)
+/// with optional horizontal and vertical mirror flips.
+#[inline]
+pub fn transformed_quad_uvs(
+    rotation_degrees: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+) -> [egui::Pos2; 4] {
+    let tl = transform_uv_coords(0.0, 0.0, rotation_degrees, flip_horizontal, flip_vertical);
+    let tr = transform_uv_coords(1.0, 0.0, rotation_degrees, flip_horizontal, flip_vertical);
+    let br = transform_uv_coords(1.0, 1.0, rotation_degrees, flip_horizontal, flip_vertical);
+    let bl = transform_uv_coords(0.0, 1.0, rotation_degrees, flip_horizontal, flip_vertical);
     [
         egui::pos2(tl.0, tl.1),
         egui::pos2(tr.0, tr.1),
@@ -99,25 +132,34 @@ pub fn rotated_quad_uvs(rotation_degrees: i32) -> [egui::Pos2; 4] {
     ]
 }
 
+/// Returns the four source-texture UV coordinates `[top_left, top_right, bottom_right, bottom_left]`
+/// for painting a screen quad rotated clockwise by `rotation_degrees` (`0`, `90`, `180`, or `270`).
+#[inline]
+pub fn rotated_quad_uvs(rotation_degrees: i32) -> [egui::Pos2; 4] {
+    transformed_quad_uvs(rotation_degrees, false, false)
+}
+
 /// Paints an `egui::TextureId` into `video_rect` using `painter`, applying clockwise UV rotation
-/// (`0°`, `90°`, `180°`, or `270°`).
+/// (`0°`, `90°`, `180°`, or `270°`) and optional horizontal/vertical mirror flips.
 ///
-/// Uses an `egui::Mesh` with per-vertex UVs whenever `rotation_degrees != 0` so `90°` and `270°`
-/// quarter-turn rotations render cleanly without axis-aligned UV limitations.
-pub fn paint_rotated_texture(
+/// Uses an `egui::Mesh` with per-vertex UVs whenever any rotation or mirror flip is active so
+/// quarter-turn rotations and mirror flips render cleanly without axis-aligned UV limitations.
+pub fn paint_transformed_texture(
     painter: &egui::Painter,
     texture_id: egui::TextureId,
     video_rect: Rect,
     rotation_degrees: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
 ) {
     let rot = normalize_rotation_degrees(rotation_degrees);
-    if rot == 0 {
+    if rot == 0 && !flip_horizontal && !flip_vertical {
         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         painter.image(texture_id, video_rect, uv, Color32::WHITE);
         return;
     }
 
-    let [uv_tl, uv_tr, uv_br, uv_bl] = rotated_quad_uvs(rot);
+    let [uv_tl, uv_tr, uv_br, uv_bl] = transformed_quad_uvs(rot, flip_horizontal, flip_vertical);
     let mut mesh = egui::Mesh::with_texture(texture_id);
     mesh.vertices.push(egui::epaint::Vertex {
         pos: video_rect.left_top(),
@@ -141,6 +183,20 @@ pub fn paint_rotated_texture(
     });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints an `egui::TextureId` into `video_rect` using `painter`, applying clockwise UV rotation
+/// (`0°`, `90°`, `180°`, or `270°`).
+///
+/// Uses an `egui::Mesh` with per-vertex UVs whenever `rotation_degrees != 0` so `90°` and `270°`
+/// quarter-turn rotations render cleanly without axis-aligned UV limitations.
+pub fn paint_rotated_texture(
+    painter: &egui::Painter,
+    texture_id: egui::TextureId,
+    video_rect: Rect,
+    rotation_degrees: i32,
+) {
+    paint_transformed_texture(painter, texture_id, video_rect, rotation_degrees, false, false);
 }
 
 /// HDR-to-SDR tone-mapping operator applied in both the WGSL shader and CPU fallback.
@@ -179,7 +235,10 @@ pub const GPU_VIDEO_WGSL: &str = r#"
 struct VideoUniforms {
     // x: pixel_format (0=I420, 1=NV12, 2=P010LE_PACKED, 3=P010LE_NATIVE16)
     // y: color_space  (0=BT.601, 1=BT.709, 2=BT.2020)
-    // z: color_range (bits 0..7: 0=Limited, 1=Full) | (rotation_quadrants << 8: 0=0°, 1=90°, 2=180°, 3=270° CW)
+    // z: color_range (bits 0..7: 0=Limited, 1=Full)
+    //    | (rotation_quadrants << 8: 0=0°, 1=90°, 2=180°, 3=270° CW)
+    //    | (flip_h << 10) | (flip_v << 11)
+    //    | (deinterlace_mode << 12: 0=Off, 1=BobSpatial)
     // w: transfer_fn  (0=SDR, 1=PQ, 2=HLG, 3=Linear)
     color_params: vec4<u32>,
     // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard, 3=BT.2390)
@@ -219,6 +278,17 @@ fn rotate_uv(uv: vec2<f32>, quadrants: u32) -> vec2<f32> {
     return uv;
 }
 
+fn transform_uv(uv: vec2<f32>, quadrants: u32, flip_h: bool, flip_v: bool) -> vec2<f32> {
+    var flipped = uv;
+    if (flip_h) {
+        flipped.x = 1.0 - flipped.x;
+    }
+    if (flip_v) {
+        flipped.y = 1.0 - flipped.y;
+    }
+    return rotate_uv(flipped, quadrants);
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     var positions = array<vec2<f32>, 6>(
@@ -239,10 +309,12 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     );
 
     let rotation_quadrants = (u.color_params.z >> 8u) & 3u;
+    let flip_h = ((u.color_params.z >> 10u) & 1u) != 0u;
+    let flip_v = ((u.color_params.z >> 11u) & 1u) != 0u;
 
     var out: VertexOut;
     out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
-    out.uv = rotate_uv(uvs[vertex_index], rotation_quadrants);
+    out.uv = transform_uv(uvs[vertex_index], rotation_quadrants, flip_h, flip_v);
     return out;
 }
 
@@ -347,6 +419,36 @@ fn sample_y_at(uv: vec2<f32>, fmt: u32) -> f32 {
         return sample_p010_y(clamped_uv);
     }
     return textureSample(tex_y, video_sampler, clamped_uv * u.tex_uv_scale.xy).x;
+}
+
+fn sample_y_level0(uv: vec2<f32>, fmt: u32) -> f32 {
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (fmt == 2u) {
+        return sample_p010_y(clamped_uv);
+    }
+    return textureSampleLevel(tex_y, video_sampler, clamped_uv * u.tex_uv_scale.xy, 0.0).x;
+}
+
+fn sample_chroma_level0(uv: vec2<f32>, fmt: u32) -> vec2<f32> {
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (fmt == 0u) {
+        let c_uv = clamped_uv * u.tex_uv_scale.zw;
+        let cb = textureSampleLevel(tex_uv, video_sampler, c_uv, 0.0).x;
+        let cr = textureSampleLevel(tex_v, video_sampler, c_uv, 0.0).x;
+        return vec2<f32>(cb, cr);
+    } else if (fmt == 1u || fmt == 3u) {
+        return textureSampleLevel(tex_uv, video_sampler, clamped_uv * u.tex_uv_scale.zw, 0.0).xy;
+    }
+    return sample_p010_uv(clamped_uv);
+}
+
+// Measures vertical combing energy (overshoot/undershoot of center scanline relative to
+// same-field neighbors above and below). Strictly 0.0 on flat fields, linear gradients,
+// and monotonic progressive step edges; positive on alternating interlaced comb teeth.
+fn comb_energy_3tap(up: f32, center: f32, down: f32) -> f32 {
+    let field_mid = 0.5 * (up + down);
+    let edge_span = 0.5 * abs(up - down);
+    return max(abs(center - field_mid) - edge_span, 0.0);
 }
 
 fn ign_hash(p: vec2<f32>) -> f32 {
@@ -543,6 +645,33 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         cr_raw = uv_sample.y;
     }
 
+    // Single-pass 3-tap vertical weave/bob anti-combing deinterlacer on luma + chroma.
+    // Uniform early-branch guarantees 0 extra texture reads when deinterlace_mode == 0u (Off).
+    let deinterlace_mode = (u.color_params.z >> 12u) & 0xFu;
+    if (deinterlace_mode == 1u) {
+        let dy_y = 1.0 / max(u.frame_dims.y, 1.0);
+        let dy_c = 1.0 / max(u.frame_dims.w, 1.0);
+
+        let y_up = sample_y_level0(in.uv + vec2<f32>(0.0, -dy_y), fmt);
+        let y_dn = sample_y_level0(in.uv + vec2<f32>(0.0,  dy_y), fmt);
+        let c_up = sample_chroma_level0(in.uv + vec2<f32>(0.0, -dy_c), fmt);
+        let c_dn = sample_chroma_level0(in.uv + vec2<f32>(0.0,  dy_c), fmt);
+
+        let e_y = comb_energy_3tap(y_up, y_raw, y_dn);
+        let e_cb = comb_energy_3tap(c_up.x, cb_raw, c_dn.x);
+        let e_cr = comb_energy_3tap(c_up.y, cr_raw, c_dn.y);
+        let comb_energy = max(e_y, max(e_cb, e_cr));
+        let w_comb = smoothstep(0.02, 0.14, comb_energy);
+
+        let y_bob = 0.25 * y_up + 0.50 * y_raw + 0.25 * y_dn;
+        let cb_bob = 0.25 * c_up.x + 0.50 * cb_raw + 0.25 * c_dn.x;
+        let cr_bob = 0.25 * c_up.y + 0.50 * cr_raw + 0.25 * c_dn.y;
+
+        y_raw = mix(y_raw, y_bob, w_comb);
+        cb_raw = mix(cb_raw, cb_bob, w_comb);
+        cr_raw = mix(cr_raw, cr_bob, w_comb);
+    }
+
     // Single-pass stochastic debanding (4-tap) + FidelityFX CAS sharpening (5-tap luma).
     // Early-branches on uniform parameters so zero extra texture taps run when both are 0.0.
     let sharpness = clamp(u.post_params.x, 0.0, 1.0);
@@ -699,7 +828,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct VideoShaderUniforms {
-    /// `[pixel_format, color_space, color_range | (rot << 8), transfer_fn]`.
+    /// `[pixel_format, color_space, color_range | (rot << 8) | flip_flags | (deinterlace << 12), transfer_fn]`.
     pub color_params: [u32; 4],
     /// `[tonemap_mode, sdr_white_nits, hdr_peak_nits, output_is_srgb]`.
     pub tonemap_params: [f32; 4],
@@ -758,8 +887,25 @@ impl VideoShaderUniforms {
         } else {
             SHADER_RANGE_LIMITED
         };
-        let rotation_quadrants = rotation_degrees_to_quadrants(rotation_degrees);
-        let packed_range_and_rotation = color_range | (rotation_quadrants << 8);
+        let combined_rotation = normalize_rotation_degrees(
+            normalize_rotation_degrees(rotation_degrees)
+                + i32::from(adjustments.normalized_rotation()),
+        );
+        let rotation_quadrants = rotation_degrees_to_quadrants(combined_rotation);
+        let flip_h_flag = if adjustments.flip_horizontal {
+            SHADER_FLAG_FLIP_HORIZONTAL
+        } else {
+            0
+        };
+        let flip_v_flag = if adjustments.flip_vertical {
+            SHADER_FLAG_FLIP_VERTICAL
+        } else {
+            0
+        };
+        let deinterlace_bits =
+            (adjustments.deinterlace.as_shader_u32() & 0xF) << SHADER_DEINTERLACE_SHIFT;
+        let packed_range_and_rotation =
+            color_range | (rotation_quadrants << 8) | flip_h_flag | flip_v_flag | deinterlace_bits;
 
         let transfer_fn = match frame.colorimetry.transfer {
             VideoTransferFunction::Sdr | VideoTransferFunction::Unspecified => SHADER_TRANSFER_SDR,
@@ -845,6 +991,29 @@ impl VideoShaderUniforms {
     #[inline]
     pub const fn rotation_degrees(&self) -> i32 {
         (((self.color_params[2] >> 8) & 3) * 90) as i32
+    }
+
+    /// Returns `true` if horizontal mirror flip is enabled in the packed shader uniforms.
+    #[inline]
+    pub const fn flip_horizontal(&self) -> bool {
+        (self.color_params[2] & SHADER_FLAG_FLIP_HORIZONTAL) != 0
+    }
+
+    /// Returns `true` if vertical mirror flip is enabled in the packed shader uniforms.
+    #[inline]
+    pub const fn flip_vertical(&self) -> bool {
+        (self.color_params[2] & SHADER_FLAG_FLIP_VERTICAL) != 0
+    }
+
+    /// Returns the packed GPU deinterlacing mode (`Off` or `BobSpatial`).
+    #[inline]
+    pub const fn deinterlace_mode(&self) -> VideoDeinterlaceMode {
+        let mode = (self.color_params[2] >> SHADER_DEINTERLACE_SHIFT) & 0xF;
+        if mode == SHADER_DEINTERLACE_BOB_SPATIAL {
+            VideoDeinterlaceMode::BobSpatial
+        } else {
+            VideoDeinterlaceMode::Off
+        }
     }
 
     /// Returns the packed GPU scaling filter mode (`Bilinear` or `BicubicCatmullRom`).
@@ -1464,6 +1633,55 @@ pub fn pq_oetf_from_nits(nits: f32) -> f32 {
     ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)
 }
 
+/// Computes vertical combing energy for 3 vertically adjacent scanlines (`up`, `center`, `down`),
+/// matching [`GPU_VIDEO_WGSL`]'s `comb_energy_3tap` exactly.
+///
+/// Strictly `0.0` on flat fields, linear vertical gradients, and monotonic progressive step edges;
+/// positive on alternating interlaced comb teeth.
+#[inline]
+pub fn comb_energy_3tap(up: f32, center: f32, down: f32) -> f32 {
+    let field_mid = 0.5 * (up + down);
+    let edge_span = 0.5 * (up - down).abs();
+    ((center - field_mid).abs() - edge_span).max(0.0)
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates the single-pass adaptive spatial bob/weave comb blend weight (`[0.0, 1.0]`) across
+/// luma and chroma vertical 3-tap neighborhoods, matching [`GPU_VIDEO_WGSL`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn bob_spatial_comb_weight(
+    y_up: f32,
+    y_c: f32,
+    y_dn: f32,
+    cb_up: f32,
+    cb_c: f32,
+    cb_dn: f32,
+    cr_up: f32,
+    cr_c: f32,
+    cr_dn: f32,
+) -> f32 {
+    let e_y = comb_energy_3tap(y_up, y_c, y_dn);
+    let e_cb = comb_energy_3tap(cb_up, cb_c, cb_dn);
+    let e_cr = comb_energy_3tap(cr_up, cr_c, cr_dn);
+    let comb_energy = e_y.max(e_cb.max(e_cr));
+    smoothstep_f32(0.02, 0.14, comb_energy)
+}
+
+/// Blends a single channel (`center`) with its 3-tap vertical bob kernel
+/// `0.25 * up + 0.50 * center + 0.25 * down` using `comb_weight` (`[0.0, 1.0]`).
+#[inline]
+pub fn bob_spatial_deinterlace_sample(up: f32, center: f32, down: f32, comb_weight: f32) -> f32 {
+    let bob = 0.25 * up + 0.50 * center + 0.25 * down;
+    let w = comb_weight.clamp(0.0, 1.0);
+    center + (bob - center) * w
+}
+
 /// Evaluates the 5-tap luma FidelityFX Contrast Adaptive Sharpening (CAS) filter matching
 /// [`GPU_VIDEO_WGSL`] for center sample `center` and cardinal neighbors `north`, `south`, `east`, `west`.
 pub fn cas_luma_5tap(
@@ -1763,56 +1981,76 @@ pub fn convert_planar_frame_cpu(
 
     let dst_stride = out.stride;
     let dst = out.data.as_mut_slice();
+    let deinterlace_bob = adjustments.deinterlace == VideoDeinterlaceMode::BobSpatial;
+    let chroma_h = h.div_ceil(2).max(1);
+
+    let sample_yuv = |px: usize, py: usize, cy: usize| -> (f32, f32, f32) {
+        let cx = px / 2;
+        match frame.format {
+            PlanarPixelFormat::Yuv420p8 => {
+                let y_idx = py * frame.stride_y + px;
+                let c_idx = cy * frame.stride_uv + cx;
+                let v_idx = cy * frame.stride_v + cx;
+                let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
+                let u_v = uv_buf.get(c_idx).copied().unwrap_or(128) as f32 / 255.0;
+                let v_v = v_buf
+                    .and_then(|b| b.get(v_idx).copied())
+                    .unwrap_or(128) as f32
+                    / 255.0;
+                (y_v, u_v, v_v)
+            }
+            PlanarPixelFormat::Nv12 => {
+                let y_idx = py * frame.stride_y + px;
+                let uv_idx = cy * frame.stride_uv + cx * 2;
+                let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
+                let u_v = uv_buf.get(uv_idx).copied().unwrap_or(128) as f32 / 255.0;
+                let v_v = uv_buf.get(uv_idx + 1).copied().unwrap_or(128) as f32 / 255.0;
+                (y_v, u_v, v_v)
+            }
+            PlanarPixelFormat::P010Le => {
+                let y_idx = py * frame.stride_y + px * 2;
+                let uv_idx = cy * frame.stride_uv + cx * 4;
+                let y_word = u16::from_le_bytes([
+                    y_buf.get(y_idx).copied().unwrap_or(0),
+                    y_buf.get(y_idx + 1).copied().unwrap_or(16),
+                ]);
+                let u_word = u16::from_le_bytes([
+                    uv_buf.get(uv_idx).copied().unwrap_or(0),
+                    uv_buf.get(uv_idx + 1).copied().unwrap_or(128),
+                ]);
+                let v_word = u16::from_le_bytes([
+                    uv_buf.get(uv_idx + 2).copied().unwrap_or(0),
+                    uv_buf.get(uv_idx + 3).copied().unwrap_or(128),
+                ]);
+                (
+                    y_word as f32 / 65535.0,
+                    u_word as f32 / 65535.0,
+                    v_word as f32 / 65535.0,
+                )
+            }
+        }
+    };
 
     for py in 0..h {
         let cy = py / 2;
+        let py_up = py.saturating_sub(1);
+        let py_dn = (py + 1).min(h - 1);
+        let cy_up = cy.saturating_sub(1);
+        let cy_dn = (cy + 1).min(chroma_h - 1);
         let dst_row = &mut dst[py * dst_stride..py * dst_stride + w * 4];
 
         for px in 0..w {
-            let cx = px / 2;
-            let (y_norm, cb_norm, cr_norm) = match frame.format {
-                PlanarPixelFormat::Yuv420p8 => {
-                    let y_idx = py * frame.stride_y + px;
-                    let c_idx = cy * frame.stride_uv + cx;
-                    let v_idx = cy * frame.stride_v + cx;
-                    let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
-                    let u_v = uv_buf.get(c_idx).copied().unwrap_or(128) as f32 / 255.0;
-                    let v_v = v_buf
-                        .and_then(|b| b.get(v_idx).copied())
-                        .unwrap_or(128) as f32
-                        / 255.0;
-                    (y_v, u_v, v_v)
-                }
-                PlanarPixelFormat::Nv12 => {
-                    let y_idx = py * frame.stride_y + px;
-                    let uv_idx = cy * frame.stride_uv + cx * 2;
-                    let y_v = y_buf.get(y_idx).copied().unwrap_or(16) as f32 / 255.0;
-                    let u_v = uv_buf.get(uv_idx).copied().unwrap_or(128) as f32 / 255.0;
-                    let v_v = uv_buf.get(uv_idx + 1).copied().unwrap_or(128) as f32 / 255.0;
-                    (y_v, u_v, v_v)
-                }
-                PlanarPixelFormat::P010Le => {
-                    let y_idx = py * frame.stride_y + px * 2;
-                    let uv_idx = cy * frame.stride_uv + cx * 4;
-                    let y_word = u16::from_le_bytes([
-                        y_buf.get(y_idx).copied().unwrap_or(0),
-                        y_buf.get(y_idx + 1).copied().unwrap_or(16),
-                    ]);
-                    let u_word = u16::from_le_bytes([
-                        uv_buf.get(uv_idx).copied().unwrap_or(0),
-                        uv_buf.get(uv_idx + 1).copied().unwrap_or(128),
-                    ]);
-                    let v_word = u16::from_le_bytes([
-                        uv_buf.get(uv_idx + 2).copied().unwrap_or(0),
-                        uv_buf.get(uv_idx + 3).copied().unwrap_or(128),
-                    ]);
-                    (
-                        y_word as f32 / 65535.0,
-                        u_word as f32 / 65535.0,
-                        v_word as f32 / 65535.0,
-                    )
-                }
-            };
+            let (mut y_norm, mut cb_norm, mut cr_norm) = sample_yuv(px, py, cy);
+            if deinterlace_bob {
+                let (y_up, cb_up, cr_up) = sample_yuv(px, py_up, cy_up);
+                let (y_dn, cb_dn, cr_dn) = sample_yuv(px, py_dn, cy_dn);
+                let w_comb = bob_spatial_comb_weight(
+                    y_up, y_norm, y_dn, cb_up, cb_norm, cb_dn, cr_up, cr_norm, cr_dn,
+                );
+                y_norm = bob_spatial_deinterlace_sample(y_up, y_norm, y_dn, w_comb);
+                cb_norm = bob_spatial_deinterlace_sample(cb_up, cb_norm, cb_dn, w_comb);
+                cr_norm = bob_spatial_deinterlace_sample(cr_up, cr_norm, cr_dn, w_comb);
+            }
 
             let mut rgb = yuv_to_rgb_f32(y_norm, cb_norm, cr_norm, space, full_range);
 
@@ -1897,6 +2135,10 @@ struct FallbackCacheKey {
     deband_threshold_bits: u32,
     deband_grain_bits: u32,
     scaling_filter: VideoScalingFilter,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    user_rotation_degrees: u16,
+    deinterlace: VideoDeinterlaceMode,
 }
 
 impl FallbackCacheKey {
@@ -1928,6 +2170,10 @@ impl FallbackCacheKey {
             deband_threshold_bits: adjustments.deband_threshold.to_bits(),
             deband_grain_bits: adjustments.deband_grain.to_bits(),
             scaling_filter: adjustments.scaling_filter,
+            flip_horizontal: adjustments.flip_horizontal,
+            flip_vertical: adjustments.flip_vertical,
+            user_rotation_degrees: adjustments.normalized_rotation(),
+            deinterlace: adjustments.deinterlace,
         }
     }
 }
@@ -2094,9 +2340,18 @@ impl GpuVideoPresenter {
             );
             painter.add(cb);
         } else {
+            let effective_rot =
+                normalize_rotation_degrees(rot + i32::from(adjustments.normalized_rotation()));
             self.prepare_fallback_texture(ui.ctx(), frame, adjustments);
             if let Some(ref tex) = self.fallback_texture {
-                paint_rotated_texture(&painter, tex.id(), video_rect, rot);
+                paint_transformed_texture(
+                    &painter,
+                    tex.id(),
+                    video_rect,
+                    effective_rot,
+                    adjustments.flip_horizontal,
+                    adjustments.flip_vertical,
+                );
             }
         }
     }
@@ -2172,6 +2427,7 @@ mod tests {
             deband_threshold: 0.4,
             deband_grain: 0.2,
             scaling_filter: VideoScalingFilter::Bilinear,
+            ..Default::default()
         };
 
         let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
@@ -2454,6 +2710,7 @@ mod tests {
             deband_threshold: 0.3,
             deband_grain: 0.1,
             scaling_filter: VideoScalingFilter::Bilinear,
+            ..Default::default()
         };
 
         for (input_deg, expected_deg) in [(0, 0), (90, 90), (180, 180), (270, 270), (-90, 270)] {
@@ -2489,6 +2746,7 @@ mod tests {
             deband_threshold: 0.8,
             deband_grain: 0.7,
             scaling_filter: VideoScalingFilter::BicubicCatmullRom,
+            ..Default::default()
         };
         let u_neutral = VideoShaderUniforms::from_frame_with_rotation(
             &frame,

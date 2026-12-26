@@ -1,4 +1,44 @@
-//! Real-time video picture adjustments (brightness, contrast, saturation, gamma, scaling) with LUT acceleration.
+//! Real-time video picture adjustments (brightness, contrast, saturation, gamma, scaling,
+//! geometry transforms, and GPU spatial deinterlacing) with LUT acceleration.
+
+/// Single-pass GPU spatial deinterlacing mode for interlaced video streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoDeinterlaceMode {
+    /// Deinterlacing disabled (zero extra GPU texture taps or arithmetic).
+    #[default]
+    Off,
+    /// Single-pass 3-tap adaptive spatial bob/weave anti-combing filter on luma and chroma.
+    BobSpatial,
+}
+
+impl VideoDeinterlaceMode {
+    /// All supported GPU deinterlacing modes in UI display order.
+    pub const ALL: [Self; 2] = [Self::Off, Self::BobSpatial];
+
+    /// Human-readable display label for menus and picture-adjustment controls.
+    #[inline]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::BobSpatial => "Bob / Spatial (GPU)",
+        }
+    }
+
+    /// Returns `true` when GPU spatial deinterlacing is active.
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Returns the WGSL uniform integer discriminant (`0` = Off, `1` = BobSpatial).
+    #[inline]
+    pub const fn as_shader_u32(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::BobSpatial => 1,
+        }
+    }
+}
 
 /// GPU texture upscaling filter mode for planar video presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +104,14 @@ pub struct VideoColorAdjustments {
     pub deband_grain: f32,
     /// GPU texture upscaling filter mode, default [`VideoScalingFilter::Bilinear`].
     pub scaling_filter: VideoScalingFilter,
+    /// Mirror video horizontally across the vertical center axis (`uv.x = 1.0 - uv.x`), default `false`.
+    pub flip_horizontal: bool,
+    /// Mirror video vertically across the horizontal center axis (`uv.y = 1.0 - uv.y`), default `false`.
+    pub flip_vertical: bool,
+    /// User-applied clockwise video rotation in degrees (`0`, `90`, `180`, or `270`), default `0`.
+    pub user_rotation_degrees: u16,
+    /// Single-pass GPU spatial deinterlacing mode, default [`VideoDeinterlaceMode::Off`].
+    pub deinterlace: VideoDeinterlaceMode,
 }
 
 impl Default for VideoColorAdjustments {
@@ -78,6 +126,10 @@ impl Default for VideoColorAdjustments {
             deband_threshold: 0.0,
             deband_grain: 0.0,
             scaling_filter: VideoScalingFilter::Bilinear,
+            flip_horizontal: false,
+            flip_vertical: false,
+            user_rotation_degrees: 0,
+            deinterlace: VideoDeinterlaceMode::Off,
         }
     }
 }
@@ -88,7 +140,31 @@ impl VideoColorAdjustments {
         Self::default()
     }
 
-    /// Resets all adjustment sliders and scaling filters to their neutral identity values.
+    /// Normalizes [`Self::user_rotation_degrees`] modulo 360° to the nearest cardinal clockwise
+    /// quadrant (`0`, `90`, `180`, or `270`).
+    #[inline]
+    pub fn normalized_rotation(&self) -> u16 {
+        ((((u32::from(self.user_rotation_degrees) % 360) + 45) / 90) % 4 * 90) as u16
+    }
+
+    /// Advances [`Self::user_rotation_degrees`] clockwise by 90°, normalized to `0`/`90`/`180`/`270`.
+    #[inline]
+    pub fn rotate_cw_90(&mut self) {
+        self.user_rotation_degrees = (self.normalized_rotation() + 90) % 360;
+    }
+
+    /// Combines a container/stream metadata rotation (`container_rotation`) with the user's live
+    /// rotation override (`(container_rotation + user_rotation_degrees) % 360`), normalized to
+    /// `0`, `90`, `180`, or `270` degrees clockwise.
+    #[inline]
+    pub fn effective_rotation(&self, container_rotation: u16) -> u16 {
+        let base = (((u32::from(container_rotation) % 360) + 45) / 90) % 4 * 90;
+        let user = u32::from(self.normalized_rotation());
+        ((base + user) % 360) as u16
+    }
+
+    /// Resets all adjustment sliders, scaling filters, geometry transforms, and deinterlacing
+    /// back to their neutral identity values.
     pub fn reset(&mut self) {
         self.brightness = 0.0;
         self.contrast = 1.0;
@@ -98,10 +174,35 @@ impl VideoColorAdjustments {
         self.deband_threshold = 0.0;
         self.deband_grain = 0.0;
         self.scaling_filter = VideoScalingFilter::Bilinear;
+        self.flip_horizontal = false;
+        self.flip_vertical = false;
+        self.user_rotation_degrees = 0;
+        self.deinterlace = VideoDeinterlaceMode::Off;
     }
 
-    /// Returns `true` if the configuration results in a bit-exact no-op identity transformation.
+    /// Returns `true` if the color-grading sliders (brightness, contrast, saturation, gamma)
+    /// are inactive or at neutral identity values.
+    #[inline]
+    fn is_color_grading_identity(&self) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        self.brightness.abs() < 0.005
+            && (self.contrast - 1.0).abs() < 0.005
+            && (self.saturation - 1.0).abs() < 0.005
+            && (self.gamma - 1.0).abs() < 0.005
+    }
+
+    /// Returns `true` if the configuration results in a bit-exact no-op identity transformation
+    /// across color grading, post-processing, geometry transforms, and deinterlacing.
     pub fn is_identity(&self) -> bool {
+        if self.flip_horizontal
+            || self.flip_vertical
+            || self.normalized_rotation() != 0
+            || self.deinterlace.is_enabled()
+        {
+            return false;
+        }
         if !self.enabled {
             return true;
         }
@@ -157,7 +258,7 @@ impl VideoColorAdjustments {
         dst.clear();
         dst.reserve(total_bytes);
 
-        if self.is_identity() {
+        if self.is_color_grading_identity() {
             if stride == width * 4 {
                 dst.extend_from_slice(&src[..total_bytes]);
             } else {
@@ -255,6 +356,34 @@ mod tests {
         adj_enabled.reset();
         assert_eq!(adj_enabled.scaling_filter, VideoScalingFilter::Bilinear);
         assert!(adj_enabled.is_identity());
+
+        // Geometry transforms & deinterlacing are tracked independently of color-grading `enabled`
+        let mut geom = VideoColorAdjustments {
+            flip_horizontal: true,
+            ..Default::default()
+        };
+        assert!(!geom.is_identity());
+        geom.reset();
+        assert!(geom.is_identity());
+
+        geom.flip_vertical = true;
+        assert!(!geom.is_identity());
+        geom.reset();
+        assert!(geom.is_identity());
+
+        geom.rotate_cw_90();
+        assert_eq!(geom.user_rotation_degrees, 90);
+        assert_eq!(geom.effective_rotation(90), 180);
+        assert!(!geom.is_identity());
+        geom.reset();
+        assert_eq!(geom.user_rotation_degrees, 0);
+        assert!(geom.is_identity());
+
+        geom.deinterlace = VideoDeinterlaceMode::BobSpatial;
+        assert!(!geom.is_identity());
+        geom.reset();
+        assert_eq!(geom.deinterlace, VideoDeinterlaceMode::Off);
+        assert!(geom.is_identity());
     }
 
     #[test]
