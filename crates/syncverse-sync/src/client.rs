@@ -136,6 +136,10 @@ pub enum CloseReason {
     LocalLeave,
     /// The host announced that it closed the room.
     HostClosed,
+    /// The host kicked this client from the room.
+    Kicked,
+    /// The host banned this client from the room.
+    Banned,
 }
 
 /// Externally visible state of the client's link to the host.
@@ -407,6 +411,28 @@ impl LinkMachine {
                             | ClientConnectionState::Reconnecting { .. }
                     ) {
                         self.set_state(ClientConnectionState::Closed(CloseReason::HostClosed));
+                    }
+                }
+                ByeReason::Kicked => {
+                    if matches!(
+                        self.state,
+                        ClientConnectionState::Idle
+                            | ClientConnectionState::Connecting
+                            | ClientConnectionState::Connected
+                            | ClientConnectionState::Reconnecting { .. }
+                    ) {
+                        self.set_state(ClientConnectionState::Closed(CloseReason::Kicked));
+                    }
+                }
+                ByeReason::Banned => {
+                    if matches!(
+                        self.state,
+                        ClientConnectionState::Idle
+                            | ClientConnectionState::Connecting
+                            | ClientConnectionState::Connected
+                            | ClientConnectionState::Reconnecting { .. }
+                    ) {
+                        self.set_state(ClientConnectionState::Closed(CloseReason::Banned));
                     }
                 }
                 ByeReason::NotJoined | ByeReason::Timeout => {

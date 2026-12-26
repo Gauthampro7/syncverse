@@ -50,8 +50,9 @@ pub use transport::{
 };
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
 pub use wire::{
-    ChatMessagePayload, HostHandoffPayload, PacketPayload, PacketType, PeerControlAction,
-    PeerControlPayload, PeerStatusPayload, PlaylistStatePayload, PollStatePayload,
-    ReactionPayload, SharedPlaylistItem, WirePacket, ROOM_STATE_FLAG_HOST_LOCKED,
+    ByeReason, ChatMessagePayload, HelloStatus, HostHandoffPayload, ModerationAction,
+    ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
+    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload,
+    SharedPlaylistItem, WirePacket, MAX_MODERATION_REASON_BYTES, ROOM_STATE_FLAG_HOST_LOCKED,
     ROOM_STATE_FLAG_PAUSED,
 };

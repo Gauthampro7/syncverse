@@ -69,6 +69,8 @@ pub enum PacketType {
     Bye = 0x12,
     /// 0x13: Liveness heartbeat / echo (`seq`, `is_reply`)
     Heartbeat = 0x13,
+    /// 0x14: Host moderation / room-lock notice (`action`, `target_client_id`, `reason`)
+    ModerationNotice = 0x14,
 }
 
 /// Wire protocol version spoken by this build (carried inside `Hello` / `HelloAck`).
@@ -99,6 +101,7 @@ impl TryFrom<u8> for PacketType {
             0x11 => Ok(Self::HelloAck),
             0x12 => Ok(Self::Bye),
             0x13 => Ok(Self::Heartbeat),
+            0x14 => Ok(Self::ModerationNotice),
             other => Err(SyncError::UnknownPacketType(other)),
         }
     }
@@ -150,6 +153,10 @@ pub enum HelloStatus {
     HostFull = 2,
     /// The host does not speak a compatible protocol version.
     VersionUnsupported = 3,
+    /// The peer's username or IP address is banned by the host.
+    Banned = 4,
+    /// The host has locked the room against new joiners.
+    RoomLocked = 5,
 }
 
 impl TryFrom<u8> for HelloStatus {
@@ -161,6 +168,8 @@ impl TryFrom<u8> for HelloStatus {
             1 => Ok(Self::AuthFailed),
             2 => Ok(Self::HostFull),
             3 => Ok(Self::VersionUnsupported),
+            4 => Ok(Self::Banned),
+            5 => Ok(Self::RoomLocked),
             value => Err(SyncError::UnknownEnumValue {
                 field: "HelloStatus",
                 value,
@@ -181,6 +190,10 @@ pub enum ByeReason {
     NotJoined = 2,
     /// The host dropped the peer after prolonged silence.
     Timeout = 3,
+    /// The host kicked the peer out of the room.
+    Kicked = 4,
+    /// The host banned the peer from the room.
+    Banned = 5,
 }
 
 impl TryFrom<u8> for ByeReason {
@@ -192,12 +205,59 @@ impl TryFrom<u8> for ByeReason {
             1 => Ok(Self::HostClosed),
             2 => Ok(Self::NotJoined),
             3 => Ok(Self::Timeout),
+            4 => Ok(Self::Kicked),
+            5 => Ok(Self::Banned),
             value => Err(SyncError::UnknownEnumValue {
                 field: "ByeReason",
                 value,
             }),
         }
     }
+}
+
+/// Maximum UTF-8 byte length permitted for a [`ModerationNoticePayload::reason`] on the wire.
+pub const MAX_MODERATION_REASON_BYTES: usize = 256;
+
+/// Action carried by a `0x14` [`ModerationNoticePayload`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ModerationAction {
+    /// A peer was kicked out of the room (may rejoin).
+    Kicked = 1,
+    /// A peer was banned from the room (username and IP blocked).
+    Banned = 2,
+    /// The host locked the room against new joiners.
+    RoomLocked = 3,
+    /// The host unlocked the room for new joiners.
+    RoomUnlocked = 4,
+}
+
+impl TryFrom<u8> for ModerationAction {
+    type Error = SyncError;
+
+    fn try_from(val: u8) -> Result<Self, Self::Error> {
+        match val {
+            1 => Ok(Self::Kicked),
+            2 => Ok(Self::Banned),
+            3 => Ok(Self::RoomLocked),
+            4 => Ok(Self::RoomUnlocked),
+            value => Err(SyncError::UnknownEnumValue {
+                field: "ModerationAction",
+                value,
+            }),
+        }
+    }
+}
+
+/// Payload for `0x14` ModerationNotice: `[action:1][target_client_id:4][reason_len:2][reason]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModerationNoticePayload {
+    /// Moderation action performed by the host.
+    pub action: ModerationAction,
+    /// Client id targeted by the moderation action (`0` for room-wide lock/unlock notices).
+    pub target_client_id: u32,
+    /// Optional human-readable reason (bounded to [`MAX_MODERATION_REASON_BYTES`] UTF-8 bytes).
+    pub reason: String,
 }
 
 /// Payload for `0x10` Hello: `[version:1][nonce:4][requested_client_id:4][username_len:2][username]`.
@@ -659,6 +719,8 @@ pub enum PacketPayload {
     Bye(ByePayload),
     /// Liveness heartbeat
     Heartbeat(HeartbeatPayload),
+    /// Host moderation / room-lock notice
+    ModerationNotice(ModerationNoticePayload),
 }
 
 impl PacketPayload {
@@ -889,6 +951,16 @@ impl PacketPayload {
                 buf.push(u8::from(p.is_reply));
                 buf
             }
+            Self::ModerationNotice(p) => {
+                let reason = truncate_utf8_bytes(&p.reason, MAX_MODERATION_REASON_BYTES);
+                let reason_bytes = reason.as_bytes();
+                let mut buf = Vec::with_capacity(7 + reason_bytes.len());
+                buf.push(p.action as u8);
+                buf.extend_from_slice(&p.target_client_id.to_le_bytes());
+                buf.extend_from_slice(&(reason_bytes.len() as u16).to_le_bytes());
+                buf.extend_from_slice(reason_bytes);
+                buf
+            }
         }
     }
 
@@ -912,6 +984,7 @@ impl PacketPayload {
             Self::HelloAck(_) => PacketType::HelloAck,
             Self::Bye(_) => PacketType::Bye,
             Self::Heartbeat(_) => PacketType::Heartbeat,
+            Self::ModerationNotice(_) => PacketType::ModerationNotice,
         }
     }
 }
@@ -1232,6 +1305,19 @@ impl WirePacket {
     /// Constructs a liveness heartbeat (`0x13`).
     pub fn heartbeat(seq: u32, is_reply: bool) -> Self {
         Self::plain(PacketPayload::Heartbeat(HeartbeatPayload { seq, is_reply }))
+    }
+
+    /// Constructs a host moderation / room-lock notice (`0x14`).
+    pub fn moderation_notice(
+        action: ModerationAction,
+        target_client_id: u32,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::plain(PacketPayload::ModerationNotice(ModerationNoticePayload {
+            action,
+            target_client_id,
+            reason: reason.into(),
+        }))
     }
 
     /// Returns `true` for a `HelloAck` whose status is a refusal.
@@ -2026,6 +2112,43 @@ impl PacketPayload {
                 PacketPayload::Heartbeat(HeartbeatPayload {
                     seq: u32::from_le_bytes(payload_slice[0..4].try_into().unwrap()),
                     is_reply: payload_slice[4] != 0,
+                })
+            }
+            PacketType::ModerationNotice => {
+                if payload_slice.len() < 7 {
+                    return Err(SyncError::PayloadTruncated {
+                        expected: 7,
+                        actual: payload_slice.len(),
+                    });
+                }
+                let action = ModerationAction::try_from(payload_slice[0])?;
+                let target_client_id =
+                    u32::from_le_bytes(payload_slice[1..5].try_into().unwrap());
+                let reason_len =
+                    u16::from_le_bytes(payload_slice[5..7].try_into().unwrap()) as usize;
+                if reason_len > MAX_MODERATION_REASON_BYTES {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "ModerationNotice reason length {} exceeds max {}",
+                        reason_len, MAX_MODERATION_REASON_BYTES
+                    )));
+                }
+                if payload_slice.len() != 7 + reason_len {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "ModerationNotice declared payload length mismatch: expected {} bytes, got {}",
+                        7 + reason_len,
+                        payload_slice.len()
+                    )));
+                }
+                let reason = std::str::from_utf8(&payload_slice[7..])
+                    .map_err(|e| SyncError::InvalidUtf8 {
+                        field: "ModerationNotice.reason",
+                        valid_up_to: e.valid_up_to(),
+                    })?
+                    .to_string();
+                PacketPayload::ModerationNotice(ModerationNoticePayload {
+                    action,
+                    target_client_id,
+                    reason,
                 })
             }
         };

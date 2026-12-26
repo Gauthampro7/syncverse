@@ -4,7 +4,7 @@
 //! `HostServer` and `ClientNode` orchestration engines for synchronized watch parties.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -26,9 +26,10 @@ use crate::relay::{looks_like_relay, RelayClient, RelayFrame, RelayFrameKind};
 use crate::stun::{map_target_for_local, normalize_mapped_addr};
 use crate::timeline::RoomState;
 use crate::wire::{
-    ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, PacketPayload,
-    PacketType, PeerControlAction, PeerControlPayload, PeerStatusPayload, PlaylistStatePayload,
-    PollStatePayload, ReactionPayload, WirePacket, FLAG_BARRIER_COMMIT,
+    ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, ModerationAction,
+    ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
+    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload, WirePacket,
+    FLAG_BARRIER_COMMIT,
 };
 
 /// How long a peer that said `Bye` is ignored by implicit (v0.4-style) registration, so
@@ -508,6 +509,16 @@ fn push_bounded<T>(vec: &mut Vec<T>, item: T, max: usize) {
     vec.push(item);
 }
 
+/// Cold-path host moderation & room-lock state, boxed inside [`HostServer`] to keep the
+/// host struct compact (preventing enum-variant bloat in downstream role enums).
+#[derive(Debug, Default)]
+struct ModerationState {
+    room_locked: bool,
+    banned_ips: HashSet<IpAddr>,
+    banned_usernames: HashSet<String>,
+    banned_peer_ips: HashMap<String, IpAddr>,
+}
+
 /// Host watch-party server managing UDP transport, NTP timekeeping, and barrier synchronization.
 pub struct HostServer {
     transport: UdpSyncTransport,
@@ -521,6 +532,7 @@ pub struct HostServer {
     target_speed: f64,
     is_paused: bool,
     host_locked: bool,
+    moderation: Box<ModerationState>,
     dj_allowlist: HashSet<String>,
     active_poll: Option<PollStatePayload>,
     shared_playlist: Option<PlaylistStatePayload>,
@@ -582,6 +594,7 @@ impl HostServer {
             target_speed: 1.0,
             is_paused: true,
             host_locked: false,
+            moderation: Box::default(),
             dj_allowlist: HashSet::new(),
             active_poll: None,
             shared_playlist: None,
@@ -820,6 +833,154 @@ impl HostServer {
         self.host_locked
     }
 
+    fn canonical_ip(ip: IpAddr) -> IpAddr {
+        match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        }
+    }
+
+    fn normalize_username(username: &str) -> String {
+        username.trim().to_lowercase()
+    }
+
+    fn is_banned(&self, ip: IpAddr, username: &str) -> bool {
+        if self.moderation.banned_ips.contains(&Self::canonical_ip(ip)) {
+            return true;
+        }
+        let normalized = Self::normalize_username(username);
+        !normalized.is_empty() && self.moderation.banned_usernames.contains(&normalized)
+    }
+
+    fn find_peer_for_moderation(&self, target_username_or_id: &str) -> Option<(SocketAddr, u32, String)> {
+        let trimmed = target_username_or_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let target_lower = trimmed.to_lowercase();
+        if let Some((&addr, client)) = self
+            .clients
+            .iter()
+            .find(|(_, c)| !c.username.is_empty() && c.username.trim().to_lowercase() == target_lower)
+        {
+            return Some((addr, client.client_id, client.username.clone()));
+        }
+        if let Ok(target_id) = trimmed.parse::<u32>() {
+            if let Some((&addr, client)) = self.clients.iter().find(|(_, c)| c.client_id == target_id)
+            {
+                return Some((addr, client.client_id, client.username.clone()));
+            }
+        }
+        None
+    }
+
+    /// Locks or unlocks the room against new joiners, broadcasting a [`ModerationNoticePayload`]
+    /// (`RoomLocked` / `RoomUnlocked`) to all connected peers when the state changes.
+    pub fn set_room_locked(&mut self, locked: bool) {
+        if self.moderation.room_locked == locked {
+            return;
+        }
+        self.moderation.room_locked = locked;
+        let action = if locked {
+            ModerationAction::RoomLocked
+        } else {
+            ModerationAction::RoomUnlocked
+        };
+        let packet = WirePacket::moderation_notice(action, 0, "");
+        let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
+        for addr in targets {
+            let _ = self.transport.send_packet(&packet, addr);
+        }
+    }
+
+    /// Returns `true` when the room is locked against new joiners.
+    pub fn is_room_locked(&self) -> bool {
+        self.moderation.room_locked
+    }
+
+    /// Kicks a connected peer matched by username (case-insensitive) or numeric `client_id`.
+    ///
+    /// Sends `ModerationNotice(Kicked)` followed by `Bye(Kicked)` to the peer, removes its active
+    /// session, and returns `Some((client_id, username))`. Kicked peers may rejoin afterward.
+    pub fn kick_peer(&mut self, target_username_or_id: &str, reason: &str) -> Option<(u32, String)> {
+        let (addr, client_id, username) = self.find_peer_for_moderation(target_username_or_id)?;
+        let notice = WirePacket::moderation_notice(ModerationAction::Kicked, client_id, reason);
+        let bye = WirePacket::bye(ByeReason::Kicked, client_id);
+        let _ = self.transport.send_packet(&notice, addr);
+        let _ = self.transport.send_packet(&bye, addr);
+        self.remove_client(addr, ByeReason::Kicked);
+        Some((client_id, username))
+    }
+
+    /// Bans a connected peer matched by username (case-insensitive) or numeric `client_id`.
+    ///
+    /// Adds both the peer's IP address and normalized lowercase username to the banlist, sends
+    /// `ModerationNotice(Banned)` followed by `Bye(Banned)`, removes its active session, and
+    /// returns `Some((client_id, username))`.
+    pub fn ban_peer(&mut self, target_username_or_id: &str, reason: &str) -> Option<(u32, String)> {
+        let (addr, client_id, username) = self.find_peer_for_moderation(target_username_or_id)?;
+        let ip = Self::canonical_ip(addr.ip());
+        self.moderation.banned_ips.insert(ip);
+        let normalized = Self::normalize_username(&username);
+        if !normalized.is_empty() {
+            self.moderation.banned_usernames.insert(normalized.clone());
+            self.moderation.banned_peer_ips.insert(normalized, ip);
+        }
+        let notice = WirePacket::moderation_notice(ModerationAction::Banned, client_id, reason);
+        let bye = WirePacket::bye(ByeReason::Banned, client_id);
+        let _ = self.transport.send_packet(&notice, addr);
+        let _ = self.transport.send_packet(&bye, addr);
+        self.remove_client(addr, ByeReason::Banned);
+        Some((client_id, username))
+    }
+
+    /// Bans a username even if that peer is not currently connected.
+    ///
+    /// Returns `true` if the username was newly inserted into the banlist.
+    pub fn ban_username(&mut self, username: &str) -> bool {
+        let normalized = Self::normalize_username(username);
+        if normalized.is_empty() {
+            return false;
+        }
+        self.moderation.banned_usernames.insert(normalized)
+    }
+
+    /// Removes a matching lowercase username (and its recorded IP if no other banned username
+    /// shares it) or parsed [`IpAddr`] from the banlist.
+    ///
+    /// Returns `true` if any ban entry was removed.
+    pub fn unban_peer(&mut self, target: &str) -> bool {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut removed = false;
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            let canon = Self::canonical_ip(ip);
+            if self.moderation.banned_ips.remove(&canon) {
+                removed = true;
+            }
+            self.moderation.banned_peer_ips.retain(|_, &mut mapped| mapped != canon);
+        }
+        let normalized = Self::normalize_username(trimmed);
+        if self.moderation.banned_usernames.remove(&normalized) {
+            removed = true;
+            if let Some(ip) = self.moderation.banned_peer_ips.remove(&normalized) {
+                if !self.moderation.banned_peer_ips.values().any(|&other| other == ip) {
+                    self.moderation.banned_ips.remove(&ip);
+                }
+            }
+        }
+        removed
+    }
+
+    /// Returns a sorted snapshot of all banned (lowercased) usernames.
+    pub fn banned_usernames(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.moderation.banned_usernames.iter().cloned().collect();
+        list.sort();
+        list
+    }
+
     /// Grants playback control permission to `username` while [`Self::is_host_locked`] is active.
     pub fn allow_dj(&mut self, username: &str) {
         let normalized = username.trim().to_lowercase();
@@ -953,6 +1114,15 @@ impl HostServer {
         self.flush_auth_rejects();
         if let Some((ref packet, addr)) = res {
             let now = Instant::now();
+
+            // Enforce IP banlist before any session-creating or relay logic.
+            // `Hello` still enters `handle_hello` so banned peers receive `HelloStatus::Banned`.
+            if self.moderation.banned_ips.contains(&Self::canonical_ip(addr.ip())) {
+                if let PacketPayload::Hello(hello) = &packet.payload {
+                    self.handle_hello(addr, hello);
+                }
+                return Ok(None);
+            }
 
             // Session-control packets never create a session implicitly.
             match &packet.payload {
@@ -1193,6 +1363,12 @@ impl HostServer {
     /// Processes a join handshake (new peer or a rejoin of a known one).
     fn handle_hello(&mut self, addr: SocketAddr, hello: &HelloPayload) {
         let now = Instant::now();
+        if self.is_banned(addr.ip(), &hello.username) {
+            let reject =
+                WirePacket::hello_ack(hello.nonce, HelloStatus::Banned, 0, self.host_epoch);
+            let _ = self.transport.send_packet(&reject, addr);
+            return;
+        }
         if hello.version == 0 {
             let reject = WirePacket::hello_ack(
                 hello.nonce,
@@ -1200,6 +1376,12 @@ impl HostServer {
                 0,
                 self.host_epoch,
             );
+            let _ = self.transport.send_packet(&reject, addr);
+            return;
+        }
+        if !self.clients.contains_key(&addr) && self.moderation.room_locked {
+            let reject =
+                WirePacket::hello_ack(hello.nonce, HelloStatus::RoomLocked, 0, self.host_epoch);
             let _ = self.transport.send_packet(&reject, addr);
             return;
         }
@@ -1287,7 +1469,10 @@ impl HostServer {
         let client = self.clients.remove(&addr)?;
         self.newly_joined_peers.retain(|a| *a != addr);
         self.pending_probes.retain(|_, (a, _)| *a != addr);
-        if reason == ByeReason::Leave {
+        if matches!(
+            reason,
+            ByeReason::Leave | ByeReason::Kicked | ByeReason::Banned
+        ) {
             Self::insert_bounded_timestamp(
                 &mut self.tombstones,
                 addr,
@@ -1920,6 +2105,9 @@ pub struct ClientNode {
     next_probe_id: u32,
     latest_room_state: Option<RoomState>,
     host_locked: bool,
+    room_locked: bool,
+    moderation_notices: Vec<ModerationNoticePayload>,
+    last_hello_reject_status: Option<HelloStatus>,
     last_applied_room_state_server_ms: u64,
     last_applied_seek_event_id: Option<u32>,
     local_pts_ms: u64,
@@ -2001,6 +2189,9 @@ impl ClientNode {
             next_probe_id: 1,
             latest_room_state: None,
             host_locked: false,
+            room_locked: false,
+            moderation_notices: Vec::new(),
+            last_hello_reject_status: None,
             last_applied_room_state_server_ms: 0,
             last_applied_seek_event_id: None,
             local_pts_ms: 0,
@@ -2049,6 +2240,7 @@ impl ClientNode {
     /// (manual retry after `Failed`).
     pub fn begin_join(&mut self, username: &str) {
         self.join_username = username.to_string();
+        self.last_hello_reject_status = None;
         if !self.is_connected() {
             self.last_applied_room_state_server_ms = 0;
             self.last_applied_seek_event_id = None;
@@ -2209,6 +2401,7 @@ impl ClientNode {
         self.peer_statuses.clear();
         if host_restarted {
             self.host_locked = false;
+            self.room_locked = false;
             self.pending_host_handoff = None;
             self.latest_shared_playlist = None;
             self.pending_playlist_states.clear();
@@ -2332,6 +2525,8 @@ impl ClientNode {
         self.host_addr = new_host_addr;
         self.latest_room_state = None;
         self.host_locked = false;
+        self.room_locked = false;
+        self.last_hello_reject_status = None;
         self.pending_host_handoff = None;
         self.latest_shared_playlist = None;
         self.pending_playlist_states.clear();
@@ -2732,6 +2927,25 @@ impl ClientNode {
                     PacketPayload::HostHandoff(handoff) => {
                         self.pending_host_handoff = Some(*handoff);
                     }
+                    PacketPayload::HelloAck(ack) => {
+                        if ack.status == HelloStatus::Accepted {
+                            self.last_hello_reject_status = None;
+                        } else {
+                            self.last_hello_reject_status = Some(ack.status);
+                        }
+                    }
+                    PacketPayload::ModerationNotice(notice) => {
+                        match notice.action {
+                            ModerationAction::RoomLocked => self.room_locked = true,
+                            ModerationAction::RoomUnlocked => self.room_locked = false,
+                            ModerationAction::Kicked | ModerationAction::Banned => {}
+                        }
+                        push_bounded(
+                            &mut self.moderation_notices,
+                            notice.clone(),
+                            MAX_PENDING_EVENTS,
+                        );
+                    }
                     PacketPayload::Bye(bye)
                         if bye.reason == ByeReason::Leave && bye.client_id != self.client_id =>
                     {
@@ -2750,6 +2964,22 @@ impl ClientNode {
     /// Returns whether the host currently enforces DJ / host-only playback control lock.
     pub fn is_host_locked(&self) -> bool {
         self.host_locked
+    }
+
+    /// Returns whether the host currently has the room locked against new joiners.
+    pub fn is_room_locked(&self) -> bool {
+        self.room_locked
+    }
+
+    /// Returns the most recent non-`Accepted` [`HelloStatus`] returned by the host during join,
+    /// or `None` if no refusal occurred since the latest [`ClientNode::begin_join`].
+    pub fn last_hello_reject_status(&self) -> Option<HelloStatus> {
+        self.last_hello_reject_status
+    }
+
+    /// Drains and returns all pending [`ModerationNoticePayload`] (`0x14`) events from the host.
+    pub fn poll_moderation_notices(&mut self) -> Vec<ModerationNoticePayload> {
+        std::mem::take(&mut self.moderation_notices)
     }
 
     /// Drains and returns all pending authoritative `PollState` (`0x0B`) updates from the host.
