@@ -11,6 +11,7 @@ pub mod error;
 pub mod fingerprint;
 pub mod host;
 pub mod invite;
+pub mod lan_discovery;
 pub mod migration;
 pub mod nat;
 pub mod ntp;
@@ -29,6 +30,12 @@ pub use crypto::RoomCryptoSession;
 pub use error::SyncError;
 pub use fingerprint::{MediaFingerprint, MediaMatchStatus};
 pub use invite::{InviteError, RoomInvite};
+pub use lan_discovery::{
+    DiscoveredLanRoom, LanBeaconPacket, LanDiscoveryError, LanRoomAnnouncer, LanRoomScanner,
+    DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_ROOM_TTL, LAN_BEACON_PROTOCOL_VERSION, LAN_DISCOVERY_MAGIC,
+    LAN_DISCOVERY_PORT, LAN_FLAG_HAS_PASSCODE, LAN_FLAG_HAS_RELAY, LAN_FLAG_ROOM_LOCKED,
+    LAN_MULTICAST_V4, MAX_HOST_USERNAME_BYTES, MAX_LAN_BEACON_BYTES, MAX_MEDIA_TITLE_BYTES,
+};
 pub use migration::{
     elect_next_host, nat_election_tier, nat_mapping_from_tier, HostCandidate, HostMigrationEvent,
     HostMigrationPlan, HostMigrationReason, MigrationTimelineSnapshot,
