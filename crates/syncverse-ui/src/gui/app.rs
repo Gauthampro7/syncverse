@@ -16,9 +16,11 @@ use crate::command::PlayerCommand;
 use crate::event::{SubtitleBitmapCue, TrackSubtitleEvent, UiEvent};
 use crate::gui::controls::{ControlsBarAction, ControlsBarState, PlaybackControlsBar};
 use crate::gui::dialogs::{
-    validate_stream_url, AboutDialog, ConnectPartyDialog, HostPartyDialog, OpenUrlDialog,
-    ShortcutsDialog,
+    egui_key_to_logical_key, validate_stream_url, AboutDialog, ConnectPartyDialog, HostPartyDialog,
+    OpenUrlDialog, ShortcutsDialog,
 };
+use crate::gui::video_effects::VideoDeinterlaceMode;
+use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset};
 use crate::gui::drag_drop::{DragDropHandler, DroppedFileAction};
 use crate::gui::file_dialog::FileDialogManager;
 use crate::gui::recent_files::RecentFilesManager;
@@ -129,6 +131,7 @@ pub struct SyncverseApp {
     connect_dialog: ConnectPartyDialog,
     open_url_dialog: OpenUrlDialog,
     shortcuts_dialog: ShortcutsDialog,
+    keybindings: KeyBindings,
     about_dialog: AboutDialog,
     exchange: Arc<TripleBufferSnapshotExchange>,
     video_ring: VideoRingSource,
@@ -246,6 +249,7 @@ impl Default for SyncverseApp {
             connect_dialog: ConnectPartyDialog::default(),
             open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
+            keybindings: KeyBindings::from_preset(KeybindPreset::SyncverseDefault),
             about_dialog: AboutDialog::default(),
             exchange,
             video_ring,
@@ -517,6 +521,7 @@ impl SyncverseApp {
             connect_dialog: ConnectPartyDialog::default(),
             open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
+            keybindings: KeyBindings::from_preset(KeybindPreset::SyncverseDefault),
             about_dialog: AboutDialog::default(),
             exchange,
             video_ring,
@@ -684,6 +689,7 @@ impl SyncverseApp {
             connect_dialog: ConnectPartyDialog::default(),
             open_url_dialog: OpenUrlDialog::default(),
             shortcuts_dialog: ShortcutsDialog::default(),
+            keybindings: KeyBindings::from_preset(KeybindPreset::SyncverseDefault),
             about_dialog: AboutDialog::default(),
             exchange,
             video_ring,
@@ -1031,6 +1037,163 @@ impl SyncverseApp {
     /// Returns a mutable reference to the jump-to-time dialog.
     pub fn jump_time_dialog_mut(&mut self) -> &mut crate::gui::jump_time::JumpToTimeDialog {
         &mut self.jump_time_dialog
+    }
+
+    /// Returns a reference to the active customizable keyboard shortcuts table.
+    pub fn keybindings(&self) -> &KeyBindings {
+        &self.keybindings
+    }
+
+    /// Returns a mutable reference to the active customizable keyboard shortcuts table.
+    pub fn keybindings_mut(&mut self) -> &mut KeyBindings {
+        &mut self.keybindings
+    }
+
+    /// Returns a reference to the keyboard shortcuts dialog.
+    pub fn shortcuts_dialog(&self) -> &ShortcutsDialog {
+        &self.shortcuts_dialog
+    }
+
+    /// Returns a mutable reference to the keyboard shortcuts dialog.
+    pub fn shortcuts_dialog_mut(&mut self) -> &mut ShortcutsDialog {
+        &mut self.shortcuts_dialog
+    }
+
+    /// Rotates video output 90° clockwise on the GPU, syncing Effects dialog and viewport with OSD feedback.
+    fn rotate_video_cw_90(&mut self, ctx: &egui::Context, now: Instant) {
+        self.effects_dialog.video_adjustments.rotate_cw_90();
+        let adj = self.effects_dialog.video_adjustments;
+        self.viewport.set_video_adjustments(ctx, adj);
+        self.osd_overlay.show_notification(
+            format!("Video Rotation: {}°", self.viewport.effective_rotation_degrees()),
+            now,
+        );
+    }
+
+    /// Toggles GPU horizontal mirror flip, syncing Effects dialog and viewport with OSD feedback.
+    fn toggle_video_flip_horizontal(&mut self, ctx: &egui::Context, now: Instant) {
+        self.effects_dialog.video_adjustments.flip_horizontal =
+            !self.effects_dialog.video_adjustments.flip_horizontal;
+        let adj = self.effects_dialog.video_adjustments;
+        self.viewport.set_video_adjustments(ctx, adj);
+        self.osd_overlay.show_notification(
+            if adj.flip_horizontal {
+                "Flip Horizontal: On".to_string()
+            } else {
+                "Flip Horizontal: Off".to_string()
+            },
+            now,
+        );
+    }
+
+    /// Toggles GPU vertical mirror flip, syncing Effects dialog and viewport with OSD feedback.
+    fn toggle_video_flip_vertical(&mut self, ctx: &egui::Context, now: Instant) {
+        self.effects_dialog.video_adjustments.flip_vertical =
+            !self.effects_dialog.video_adjustments.flip_vertical;
+        let adj = self.effects_dialog.video_adjustments;
+        self.viewport.set_video_adjustments(ctx, adj);
+        self.osd_overlay.show_notification(
+            if adj.flip_vertical {
+                "Flip Vertical: On".to_string()
+            } else {
+                "Flip Vertical: Off".to_string()
+            },
+            now,
+        );
+    }
+
+    /// Sets the GPU spatial deinterlacing mode, syncing Effects dialog and viewport with OSD feedback.
+    fn set_video_deinterlace(
+        &mut self,
+        ctx: &egui::Context,
+        mode: VideoDeinterlaceMode,
+        now: Instant,
+    ) {
+        self.effects_dialog.video_adjustments.deinterlace = mode;
+        let adj = self.effects_dialog.video_adjustments;
+        self.viewport.set_video_adjustments(ctx, adj);
+        self.osd_overlay
+            .show_notification(format!("Deinterlace: {}", mode.label()), now);
+    }
+
+    /// Auto-loads a playlist file (`.m3u`, `.m3u8`, `.pls`, `.xspf`) into the active playlist manager.
+    fn load_playlist_file(&mut self, path: &std::path::Path, now: Instant) {
+        match self.playlist_manager.load_playlist_auto(path) {
+            Ok(count) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or("playlist");
+                self.osd_overlay.show_notification(
+                    format!("Playlist: Loaded {} tracks from {}", count, name),
+                    now,
+                );
+                if self.current_file.is_none() && count > 0 {
+                    if let Some(first) = self.playlist_manager.select_index(0) {
+                        self.load_file(first);
+                    }
+                }
+            }
+            Err(e) => {
+                self.osd_overlay.show_notification(
+                    format!("Failed to load playlist: {}", e),
+                    now,
+                );
+            }
+        }
+    }
+
+    /// Saves the active playlist using extension-aware format dispatch (`.xspf`, `.pls`, or default `.m3u`).
+    fn save_playlist_file(&mut self, path: &std::path::Path, now: Instant) {
+        let save_path = if path.extension().is_none() {
+            path.with_extension("m3u")
+        } else {
+            path.to_path_buf()
+        };
+        let ext_lower = save_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let save_res = match ext_lower.as_str() {
+            "xspf" => self.playlist_manager.save_to_xspf(&save_path),
+            "pls" => self.playlist_manager.save_to_pls(&save_path),
+            _ => self.playlist_manager.save_to_m3u(&save_path),
+        };
+        match save_res {
+            Ok(()) => {
+                self.osd_overlay.show_notification(
+                    format!(
+                        "Playlist saved: {}",
+                        save_path
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .unwrap_or("playlist.m3u")
+                    ),
+                    now,
+                );
+            }
+            Err(e) => {
+                self.osd_overlay.show_notification(
+                    format!("Failed to save playlist: {}", e),
+                    now,
+                );
+            }
+        }
+    }
+
+    /// Persists the current [`KeyBindings`] table atomically to `settings.conf` when user settings
+    /// persistence is enabled.
+    fn persist_keybindings(&self) {
+        if !self.persist_user_settings {
+            return;
+        }
+        if let Ok(dirs) = syncverse_common::userdata::UserDirs::from_env() {
+            let path = dirs.settings_path();
+            let mut settings = syncverse_common::userdata::Settings::load(&path);
+            settings.save_keybindings(&self.keybindings);
+            let _ = settings.save(&path);
+        }
     }
 
     /// Returns the active unpause blocked banner if displayed.
@@ -1460,6 +1623,10 @@ impl SyncverseApp {
                 self.controls_state.audio_dialog.replay_gain_mode =
                     settings.replay_gain_mode().to_string();
             }
+            self.keybindings = settings.load_keybindings();
+            if let Some(preset) = self.keybindings.preset() {
+                self.shortcuts_dialog.active_preset = preset;
+            }
         }
     }
 
@@ -1492,6 +1659,7 @@ impl SyncverseApp {
             }
             settings.set(keys::LAST_HOST_PORT, self.host_dialog.port.to_string());
             settings.set(keys::HWDEC_MODE, &self.controls_state.video_dialog.hwdec_mode);
+            settings.save_keybindings(&self.keybindings);
         }
         let _ = settings.save(&path);
     }
@@ -2726,12 +2894,14 @@ impl SyncverseApp {
                             );
                         }
                         crate::event::PartyConnectionState::Failed { reason } => {
+                            self.sidebar_state.room_locked = false;
                             self.osd_overlay.show_notification(
                                 format!("Watch party failed: {}", reason),
                                 now,
                             );
                         }
                         crate::event::PartyConnectionState::Closed => {
+                            self.sidebar_state.room_locked = false;
                             self.osd_overlay
                                 .show_notification("Watch party closed", now);
                         }
@@ -2768,6 +2938,9 @@ impl SyncverseApp {
                 }
                 UiEvent::HostLockChanged(locked) => {
                     self.sidebar_state.host_locked = locked;
+                }
+                UiEvent::RoomLockChanged(locked) => {
+                    self.sidebar_state.room_locked = locked;
                 }
                 UiEvent::SharedPlaylistUpdated(mut items) => {
                     for (title, _duration_ms, found_locally) in &mut items {
@@ -3136,7 +3309,11 @@ impl SyncverseApp {
             } else if self.media_info_dialog.is_open {
                 self.media_info_dialog.close();
             } else if self.shortcuts_dialog.is_open {
-                self.shortcuts_dialog.is_open = false;
+                if self.shortcuts_dialog.is_capturing() {
+                    self.shortcuts_dialog.cancel_capture();
+                } else {
+                    self.shortcuts_dialog.is_open = false;
+                }
             } else if self.about_dialog.is_open {
                 self.about_dialog.is_open = false;
             } else if self.controls_state.video_dialog.is_open {
@@ -3174,19 +3351,354 @@ impl SyncverseApp {
         // 4. Global keyboard shortcuts (suppressed only when a TextEdit wants keyboard input or a modal dialog is open)
         let has_text_focus = ctx.egui_wants_keyboard_input();
         if !has_text_focus && !self.is_any_modal_open() {
-            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M)) {
+            // 4a. Zero-allocation dispatch of customizable KeyBindings table
+            let mut pressed_combos: [Option<KeyCombo>; 8] = [None; 8];
+            let mut pressed_len = 0usize;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if pressed_len >= pressed_combos.len() {
+                        break;
+                    }
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if let Some(logical) = egui_key_to_logical_key(*key) {
+                            let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                            let alt = modifiers.alt || i.modifiers.alt;
+                            let shift = modifiers.shift || i.modifiers.shift;
+                            pressed_combos[pressed_len] =
+                                Some(KeyCombo::new(ctrl, alt, shift, logical));
+                            pressed_len += 1;
+                        }
+                    }
+                }
+            });
+
+            let mut consumed_combos: [Option<KeyCombo>; 8] = [None; 8];
+            let mut consumed_len = 0usize;
+            for combo in pressed_combos.iter().take(pressed_len).flatten().copied() {
+                if let Some(action) = self.keybindings.lookup(combo) {
+                    if consumed_len < consumed_combos.len() {
+                        consumed_combos[consumed_len] = Some(combo);
+                        consumed_len += 1;
+                    }
+                    match action {
+                        KeyAction::TogglePlayPause => {
+                            let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                            let glyph_kind = if snapshot.is_playing() {
+                                TransportGlyphKind::Pause
+                            } else {
+                                TransportGlyphKind::Play
+                            };
+                            self.trigger_transport_glyph(glyph_kind, now);
+                        }
+                        KeyAction::Stop => {
+                            self.is_loading_file = None;
+                            self.clear_thumbnail_preview();
+                            let _ = self.command_tx.send(PlayerCommand::Stop);
+                            self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
+                            self.osd_overlay.show_notification("Stopped".to_string(), now);
+                        }
+                        KeyAction::SeekBackSmall => {
+                            let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                            let target = (current_ms - 5_000).max(0) as u64;
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::SeekBack,
+                                Some("-5s".to_string()),
+                                now,
+                            );
+                            self.seek_to(
+                                target,
+                                now,
+                                Some(format!(
+                                    "Seek: {} (-5s)",
+                                    ControlsBarState::format_timestamp(target)
+                                )),
+                            );
+                        }
+                        KeyAction::SeekForwardSmall => {
+                            let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                            let dur_ms = snapshot.media_duration_pts / 1_000_000;
+                            let target = ((current_ms + 5_000).max(0) as u64).min(dur_ms);
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::SeekForward,
+                                Some("+5s".to_string()),
+                                now,
+                            );
+                            self.seek_to(
+                                target,
+                                now,
+                                Some(format!(
+                                    "Seek: {} (+5s)",
+                                    ControlsBarState::format_timestamp(target)
+                                )),
+                            );
+                        }
+                        KeyAction::SeekBackLarge => {
+                            let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                            let target = (current_ms - 30_000).max(0) as u64;
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::SeekBack,
+                                Some("-30s".to_string()),
+                                now,
+                            );
+                            self.seek_to(
+                                target,
+                                now,
+                                Some(format!(
+                                    "Seek: {} (-30s)",
+                                    ControlsBarState::format_timestamp(target)
+                                )),
+                            );
+                        }
+                        KeyAction::SeekForwardLarge => {
+                            let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                            let dur_ms = snapshot.media_duration_pts / 1_000_000;
+                            let target = ((current_ms + 30_000).max(0) as u64).min(dur_ms);
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::SeekForward,
+                                Some("+30s".to_string()),
+                                now,
+                            );
+                            self.seek_to(
+                                target,
+                                now,
+                                Some(format!(
+                                    "Seek: {} (+30s)",
+                                    ControlsBarState::format_timestamp(target)
+                                )),
+                            );
+                        }
+                        KeyAction::VolumeUp => {
+                            let new_vol = (self.controls_state.volume.volume + 0.05)
+                                .min(crate::gui::controls::VolumeControlState::MAX_VOLUME);
+                            self.set_volume_optimistic(new_vol, now, true);
+                        }
+                        KeyAction::VolumeDown => {
+                            let new_vol = (self.controls_state.volume.volume - 0.05).max(0.0);
+                            self.set_volume_optimistic(new_vol, now, true);
+                        }
+                        KeyAction::ToggleMute => {
+                            self.toggle_mute_optimistic(now);
+                        }
+                        KeyAction::ToggleFullscreen => {
+                            self.controls_state.is_fullscreen = !self.controls_state.is_fullscreen;
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+                                self.controls_state.is_fullscreen,
+                            ));
+                        }
+                        KeyAction::ToggleSidebar => {
+                            self.sidebar_state.toggle();
+                        }
+                        KeyAction::ToggleStatsHud => {
+                            let now_visible = self.stats_overlay.toggle();
+                            if now_visible {
+                                self.show_stats_overlay = false;
+                            }
+                        }
+                        KeyAction::OpenFile => {
+                            self.file_dialog.open_file_dialog();
+                        }
+                        KeyAction::OpenUrl => {
+                            self.open_url_dialog.open();
+                        }
+                        KeyAction::CycleSubtitle => {
+                            let _ = self.command_tx.send(PlayerCommand::CycleSubtitleTrack);
+                            let notif = if !self.subtitle_tracks.is_empty() {
+                                let next_idx = match self.subtitle_track_index {
+                                    None => Some(0),
+                                    Some(idx) if idx + 1 < self.subtitle_tracks.len() => {
+                                        Some(idx + 1)
+                                    }
+                                    Some(_) => None,
+                                };
+                                self.subtitle_track_index = next_idx;
+                                self.controls_state.subtitle_dialog.select_track(next_idx);
+                                self.active_subtitle_cues.clear();
+                                self.invalidate_subtitle_cache();
+                                ctx.request_repaint();
+                                match next_idx {
+                                    Some(idx) => format!(
+                                        "Subtitles: [{}/{}] {}",
+                                        idx + 1,
+                                        self.subtitle_tracks.len(),
+                                        self.subtitle_tracks[idx]
+                                    ),
+                                    None => "Subtitles: Off".to_string(),
+                                }
+                            } else {
+                                self.active_subtitle_cues.clear();
+                                self.invalidate_subtitle_cache();
+                                ctx.request_repaint();
+                                "Subtitles: Off".to_string()
+                            };
+                            self.osd_overlay.show_notification(notif, now);
+                        }
+                        KeyAction::CycleAudio => {
+                            let _ = self.command_tx.send(PlayerCommand::CycleAudioTrack);
+                            let notif = if !self.audio_tracks.is_empty() {
+                                self.audio_track_index =
+                                    (self.audio_track_index + 1) % self.audio_tracks.len();
+                                if self.audio_track_index
+                                    < self.controls_state.audio_dialog.tracks.len()
+                                {
+                                    let id = self.controls_state.audio_dialog.tracks
+                                        [self.audio_track_index]
+                                        .id;
+                                    self.controls_state.audio_dialog.select_track(id);
+                                }
+                                format!(
+                                    "Audio: Track {}/{} - {}",
+                                    self.audio_track_index + 1,
+                                    self.audio_tracks.len(),
+                                    self.audio_tracks[self.audio_track_index]
+                                )
+                            } else {
+                                "Audio: Track 1/1 - Default".to_string()
+                            };
+                            self.osd_overlay.show_notification(notif, now);
+                            ctx.request_repaint();
+                        }
+                        KeyAction::FrameStepForward => {
+                            let current_ms = snapshot.media_position_pts / 1_000_000;
+                            let dur_ms = snapshot.media_duration_pts / 1_000_000;
+                            let target = (current_ms + 42).min(dur_ms);
+                            if snapshot.is_playing() {
+                                let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                            }
+                            self.viewport.clear_pending();
+                            self.controls_state.pending_seek_ms = Some((target, now));
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::FrameStep,
+                                Some("+1f".to_string()),
+                                now,
+                            );
+                            if self
+                                .command_tx
+                                .send(PlayerCommand::StepFrame { forward: true })
+                                .is_err()
+                            {
+                                self.osd_overlay.show_notification(
+                                    format!(
+                                        "Frame Step: +1 ({})",
+                                        ControlsBarState::format_timestamp(target)
+                                    ),
+                                    now,
+                                );
+                            }
+                        }
+                        KeyAction::FrameStepBackward => {
+                            let current_ms = snapshot.media_position_pts / 1_000_000;
+                            let target = current_ms.saturating_sub(42);
+                            if snapshot.is_playing() {
+                                let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                            }
+                            self.viewport.clear_pending();
+                            self.controls_state.pending_seek_ms = Some((target, now));
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::FrameStep,
+                                Some("-1f".to_string()),
+                                now,
+                            );
+                            if self
+                                .command_tx
+                                .send(PlayerCommand::StepFrame { forward: false })
+                                .is_err()
+                            {
+                                self.osd_overlay.show_notification(
+                                    format!(
+                                        "Frame Step: -1 ({})",
+                                        ControlsBarState::format_timestamp(target)
+                                    ),
+                                    now,
+                                );
+                            }
+                        }
+                        KeyAction::RotateVideo => {
+                            self.rotate_video_cw_90(&ctx, now);
+                        }
+                        KeyAction::FlipHorizontal => {
+                            self.toggle_video_flip_horizontal(&ctx, now);
+                        }
+                        KeyAction::SpeedUp => {
+                            let spd = ((self.controls_state.speed + 0.1).min(4.0) * 10.0).round()
+                                / 10.0;
+                            self.controls_state.speed = spd;
+                            let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::Speed,
+                                Some(format!("{:.2}x", spd)),
+                                now,
+                            );
+                            self.osd_overlay
+                                .show_notification(format!("Speed: {:.2}x", spd), now);
+                        }
+                        KeyAction::SpeedDown => {
+                            let spd = ((self.controls_state.speed - 0.1).max(0.25) * 10.0).round()
+                                / 10.0;
+                            self.controls_state.speed = spd;
+                            let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::Speed,
+                                Some(format!("{:.2}x", spd)),
+                                now,
+                            );
+                            self.osd_overlay
+                                .show_notification(format!("Speed: {:.2}x", spd), now);
+                        }
+                        KeyAction::SpeedReset => {
+                            self.controls_state.speed = 1.0;
+                            let _ = self.command_tx.send(PlayerCommand::SetSpeed(1.0));
+                            self.trigger_transport_glyph_with_caption(
+                                TransportGlyphKind::Speed,
+                                Some("1.00x".to_string()),
+                                now,
+                            );
+                            self.osd_overlay
+                                .show_notification("Speed: 1.00x".to_string(), now);
+                        }
+                        KeyAction::AbLoopToggle => {
+                            let current_ms = self.controls_state.effective_position_ms(
+                                snapshot.media_position_pts / 1_000_000,
+                                now,
+                            );
+                            self.cycle_ab_repeat(current_ms, now);
+                        }
+                        KeyAction::Screenshot => {
+                            self.take_screenshot(now);
+                        }
+                    }
+                }
+            }
+
+            let is_consumed = |ctrl: bool, alt: bool, shift: bool, key: egui::Key| -> bool {
+                let Some(logical) = egui_key_to_logical_key(key) else {
+                    return false;
+                };
+                let target = KeyCombo::new(ctrl, alt, shift, logical);
+                consumed_combos
+                    .iter()
+                    .take(consumed_len)
+                    .flatten()
+                    .any(|&c| c == target)
+            };
+
+            // 4b. Secondary aliases and non-configurable global shortcuts (skipped if claimed by KeyBindings)
+            if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::M))
+                && !is_consumed(true, false, true, egui::Key::M)
+            {
                 self.toggle_mini_player(&ctx);
             }
             if ctx.input(|i| {
-                (!i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::F))
-                    || i.key_pressed(egui::Key::F11)
-                    || (i.modifiers.alt && i.key_pressed(egui::Key::Enter))
+                (i.key_pressed(egui::Key::F11) && !is_consumed(i.modifiers.ctrl, i.modifiers.alt, i.modifiers.shift, egui::Key::F11))
+                    || (i.modifiers.alt && i.key_pressed(egui::Key::Enter) && !is_consumed(i.modifiers.ctrl, true, i.modifiers.shift, egui::Key::Enter))
             }) {
                 self.controls_state.is_fullscreen = !self.controls_state.is_fullscreen;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.controls_state.is_fullscreen));
-            }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::B)) {
-                self.sidebar_state.toggle();
             }
             if ctx.input(|i| {
                 i.modifiers.ctrl
@@ -3198,91 +3710,86 @@ impl SyncverseApp {
                 self.osd_overlay
                     .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus))
+                && !is_consumed(true, false, false, egui::Key::Minus)
+            {
                 let z = self.preferences_dialog.set_ui_zoom(self.preferences_dialog.ui_zoom - 0.10);
                 ctx.set_zoom_factor(z);
                 self.osd_overlay
                     .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Num0)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Num0))
+                && !is_consumed(true, false, false, egui::Key::Num0)
+            {
                 let z = self.preferences_dialog.set_ui_zoom(1.0);
                 ctx.set_zoom_factor(z);
                 self.osd_overlay
                     .show_notification("UI Zoom: 100%".to_string(), now);
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
+            if ctx.input(|i| i.key_pressed(egui::Key::F1))
+                && !is_consumed(false, false, false, egui::Key::F1)
+            {
                 self.shortcuts_dialog.open();
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::O)) {
-                self.file_dialog.open_file_dialog();
-            }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::U)) {
-                self.open_url_dialog.open();
-            }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::O)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::O))
+                && !is_consumed(true, false, true, egui::Key::O)
+            {
                 self.file_dialog.open_add_to_playlist_dialog();
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Space)) {
-                let _ = self.command_tx.send(PlayerCommand::TogglePause);
-                let glyph_kind = if snapshot.is_playing() {
-                    TransportGlyphKind::Pause
-                } else {
-                    TransportGlyphKind::Play
-                };
-                self.trigger_transport_glyph(glyph_kind, now);
+            if ctx.input(|i| (i.modifiers.alt || i.modifiers.ctrl) && i.key_pressed(egui::Key::ArrowLeft)) {
+                let (ctrl, alt, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.alt, i.modifiers.shift));
+                if !is_consumed(ctrl, alt, shift, egui::Key::ArrowLeft) {
+                    let offset_ms = if alt { -300_000 } else { -60_000 };
+                    let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                    let target = (current_ms + offset_ms).max(0) as u64;
+                    self.trigger_transport_glyph_with_caption(
+                        TransportGlyphKind::SeekBack,
+                        Some(format!("{:+}s", offset_ms / 1000)),
+                        now,
+                    );
+                    self.seek_to(
+                        target,
+                        now,
+                        Some(format!(
+                            "Seek: {} ({:+}s)",
+                            ControlsBarState::format_timestamp(target),
+                            offset_ms / 1000
+                        )),
+                    );
+                }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-                let offset_ms = if ctx.input(|i| i.modifiers.alt) {
-                    -300_000
-                } else if ctx.input(|i| i.modifiers.ctrl) {
-                    -60_000
-                } else if ctx.input(|i| i.modifiers.shift) {
-                    -30_000
-                } else {
-                    -5_000
-                };
-                let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
-                let target = (current_ms + offset_ms).max(0) as u64;
-                self.trigger_transport_glyph_with_caption(
-                    TransportGlyphKind::SeekBack,
-                    Some(format!("{:+}s", offset_ms / 1000)),
-                    now,
-                );
-                self.seek_to(
-                    target,
-                    now,
-                    Some(format!("Seek: {} ({:+}s)", ControlsBarState::format_timestamp(target), offset_ms / 1000)),
-                );
+            if ctx.input(|i| (i.modifiers.alt || i.modifiers.ctrl) && i.key_pressed(egui::Key::ArrowRight)) {
+                let (ctrl, alt, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.alt, i.modifiers.shift));
+                if !is_consumed(ctrl, alt, shift, egui::Key::ArrowRight) {
+                    let offset_ms = if alt { 300_000 } else { 60_000 };
+                    let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
+                    let dur_ms = snapshot.media_duration_pts / 1_000_000;
+                    let target = ((current_ms + offset_ms).max(0) as u64).min(dur_ms);
+                    self.trigger_transport_glyph_with_caption(
+                        TransportGlyphKind::SeekForward,
+                        Some(format!("+{}s", offset_ms / 1000)),
+                        now,
+                    );
+                    self.seek_to(
+                        target,
+                        now,
+                        Some(format!(
+                            "Seek: {} (+{}s)",
+                            ControlsBarState::format_timestamp(target),
+                            offset_ms / 1000
+                        )),
+                    );
+                }
             }
-            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-                let offset_ms = if ctx.input(|i| i.modifiers.alt) {
-                    300_000
-                } else if ctx.input(|i| i.modifiers.ctrl) {
-                    60_000
-                } else if ctx.input(|i| i.modifiers.shift) {
-                    30_000
-                } else {
-                    5_000
-                };
-                let current_ms = snapshot.media_position_pts as i64 / 1_000_000;
-                let dur_ms = snapshot.media_duration_pts / 1_000_000;
-                let target = ((current_ms + offset_ms).max(0) as u64).min(dur_ms);
-                self.trigger_transport_glyph_with_caption(
-                    TransportGlyphKind::SeekForward,
-                    Some(format!("+{}s", offset_ms / 1000)),
-                    now,
-                );
-                self.seek_to(
-                    target,
-                    now,
-                    Some(format!("Seek: {} (+{}s)", ControlsBarState::format_timestamp(target), offset_ms / 1000)),
-                );
-            }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Home)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Home))
+                && !is_consumed(false, false, false, egui::Key::Home)
+            {
                 self.trigger_transport_glyph(TransportGlyphKind::SeekBack, now);
                 self.seek_to(0, now, Some("Seek: 00:00:00 (Start)".to_string()));
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::End)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::End))
+                && !is_consumed(false, false, false, egui::Key::End)
+            {
                 let dur_ms = snapshot.media_duration_pts / 1_000_000;
                 let target = dur_ms.saturating_sub(1000);
                 self.trigger_transport_glyph(TransportGlyphKind::SeekForward, now);
@@ -3292,55 +3799,14 @@ impl SyncverseApp {
                     Some(format!("Seek: {} (End)", ControlsBarState::format_timestamp(target))),
                 );
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Period)) {
-                // Step forward 1 frame (~42ms); core emits authoritative OSD ("Frame @ ... ms" or client-disabled)
-                let current_ms = snapshot.media_position_pts / 1_000_000;
-                let dur_ms = snapshot.media_duration_pts / 1_000_000;
-                let step_ms = 42;
-                let target = (current_ms + step_ms).min(dur_ms);
-                if snapshot.is_playing() {
-                    let _ = self.command_tx.send(PlayerCommand::TogglePause);
-                }
-                self.viewport.clear_pending();
-                self.controls_state.pending_seek_ms = Some((target, now));
-                self.trigger_transport_glyph_with_caption(
-                    TransportGlyphKind::FrameStep,
-                    Some("+1f".to_string()),
-                    now,
-                );
-                if self.command_tx.send(PlayerCommand::StepFrame { forward: true }).is_err() {
-                    self.osd_overlay.show_notification(
-                        format!("Frame Step: +1 ({})", ControlsBarState::format_timestamp(target)),
-                        now,
-                    );
-                }
-            }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Comma)) {
-                // Step backward 1 frame (~42ms); core emits authoritative OSD
-                let current_ms = snapshot.media_position_pts / 1_000_000;
-                let step_ms = 42;
-                let target = current_ms.saturating_sub(step_ms);
-                if snapshot.is_playing() {
-                    let _ = self.command_tx.send(PlayerCommand::TogglePause);
-                }
-                self.viewport.clear_pending();
-                self.controls_state.pending_seek_ms = Some((target, now));
-                self.trigger_transport_glyph_with_caption(
-                    TransportGlyphKind::FrameStep,
-                    Some("-1f".to_string()),
-                    now,
-                );
-                if self.command_tx.send(PlayerCommand::StepFrame { forward: false }).is_err() {
-                    self.osd_overlay.show_notification(
-                        format!("Frame Step: -1 ({})", ControlsBarState::format_timestamp(target)),
-                        now,
-                    );
-                }
-            }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::L)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::L))
+                && !is_consumed(false, false, false, egui::Key::L)
+            {
                 self.toggle_loop_optimistic(now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::V)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::V))
+                && !is_consumed(true, false, false, egui::Key::V)
+            {
                 let clipboard_text = ctx.input(|i| {
                     for ev in &i.raw.events {
                         if let egui::Event::Paste(text) = ev {
@@ -3375,25 +3841,7 @@ impl SyncverseApp {
                         let pb = PathBuf::from(&unescaped);
                         if pb.exists() {
                             if crate::gui::drag_drop::is_supported_playlist(&pb) {
-                                match self.playlist_manager.load_from_m3u(&pb) {
-                                    Ok(count) => {
-                                        self.osd_overlay.show_notification(
-                                            format!("Playlist: Loaded {} tracks from {}", count, pb.file_name().and_then(|f| f.to_str()).unwrap_or("M3U")),
-                                            now,
-                                        );
-                                        if self.current_file.is_none() && count > 0 {
-                                            if let Some(first) = self.playlist_manager.select_index(0) {
-                                                self.load_file(first);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        self.osd_overlay.show_notification(
-                                            format!("Failed to load M3U: {}", e),
-                                            now,
-                                        );
-                                    }
-                                }
+                                self.load_playlist_file(&pb, now);
                             } else {
                                 self.load_file(pb.clone());
                                 let fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or(&unescaped);
@@ -3411,18 +3859,24 @@ impl SyncverseApp {
                     }
                 }
             }
-            if ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)) {
-                let delta = if ctx.input(|i| i.modifiers.ctrl) { 0.01 } else { 0.05 };
-                let new_vol = (self.controls_state.volume.volume + delta).min(crate::gui::controls::VolumeControlState::MAX_VOLUME);
+            // Fine volume tuning (Ctrl+ArrowUp / Ctrl+ArrowDown, unless claimed by KeyBindings)
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp))
+                && !is_consumed(true, false, false, egui::Key::ArrowUp)
+            {
+                let new_vol = (self.controls_state.volume.volume + 0.01)
+                    .min(crate::gui::controls::VolumeControlState::MAX_VOLUME);
                 self.set_volume_optimistic(new_vol, now, true);
             }
-            if ctx.input(|i| !i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown)) {
-                let delta = if ctx.input(|i| i.modifiers.ctrl) { 0.01 } else { 0.05 };
-                let new_vol = (self.controls_state.volume.volume - delta).max(0.0);
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown))
+                && !is_consumed(true, false, false, egui::Key::ArrowDown)
+            {
+                let new_vol = (self.controls_state.volume.volume - 0.01).max(0.0);
                 self.set_volume_optimistic(new_vol, now, true);
             }
             // Ctrl+E: Effects and Filters dialog (Audio Equalizer & Video Adjustments)
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::E))
+                && !is_consumed(true, false, false, egui::Key::E)
+            {
                 if self.effects_dialog.is_open {
                     self.effects_dialog.close();
                 } else {
@@ -3430,22 +3884,16 @@ impl SyncverseApp {
                 }
             }
             // Ctrl+T: Jump to Specific Time dialog
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::T)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::T))
+                && !is_consumed(true, false, false, egui::Key::T)
+            {
                 let current_ms = snapshot.media_position_pts / 1_000_000;
                 self.jump_time_dialog.open(current_ms);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::M)) {
-                self.toggle_mute_optimistic(now);
-            }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S)) {
-                self.is_loading_file = None;
-                self.clear_thumbnail_preview();
-                let _ = self.command_tx.send(PlayerCommand::Stop);
-                self.trigger_transport_glyph(TransportGlyphKind::Stop, now);
-                self.osd_overlay.show_notification("Stopped".to_string(), now);
-            }
-            // Fine playback speed stepping (-0.1x / +0.1x)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && (i.key_pressed(egui::Key::OpenBracket) || i.key_pressed(egui::Key::Minus))) {
+            // Secondary playback speed aliases (-, +, =) when unclaimed by KeyBindings
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus))
+                && !is_consumed(false, false, false, egui::Key::Minus)
+            {
                 let spd = ((self.controls_state.speed - 0.1).max(0.25) * 10.0).round() / 10.0;
                 self.controls_state.speed = spd;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
@@ -3456,7 +3904,9 @@ impl SyncverseApp {
                 );
                 self.osd_overlay.show_notification(format!("Speed: {:.2}x", spd), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && (i.key_pressed(egui::Key::CloseBracket) || i.key_pressed(egui::Key::Plus))) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Plus))
+                && !is_consumed(false, false, false, egui::Key::Plus)
+            {
                 let spd = ((self.controls_state.speed + 0.1).min(4.0) * 10.0).round() / 10.0;
                 self.controls_state.speed = spd;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
@@ -3467,7 +3917,7 @@ impl SyncverseApp {
                 );
                 self.osd_overlay.show_notification(format!("Speed: {:.2}x", spd), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && (i.key_pressed(egui::Key::Backspace) || (!i.modifiers.shift && i.key_pressed(egui::Key::Equals)))) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Equals)) {
                 self.controls_state.speed = 1.0;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(1.0));
                 self.trigger_transport_glyph_with_caption(
@@ -3477,29 +3927,10 @@ impl SyncverseApp {
                 );
                 self.osd_overlay.show_notification("Speed: 1.00x".to_string(), now);
             }
-            // Audio track cycling (B)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::B)) {
-                let _ = self.command_tx.send(PlayerCommand::CycleAudioTrack);
-                let notif = if !self.audio_tracks.is_empty() {
-                    self.audio_track_index = (self.audio_track_index + 1) % self.audio_tracks.len();
-                    if self.audio_track_index < self.controls_state.audio_dialog.tracks.len() {
-                        let id = self.controls_state.audio_dialog.tracks[self.audio_track_index].id;
-                        self.controls_state.audio_dialog.select_track(id);
-                    }
-                    format!(
-                        "Audio: Track {}/{} - {}",
-                        self.audio_track_index + 1,
-                        self.audio_tracks.len(),
-                        self.audio_tracks[self.audio_track_index]
-                    )
-                } else {
-                    "Audio: Track 1/1 - Default".to_string()
-                };
-                self.osd_overlay.show_notification(notif, now);
-                ctx.request_repaint();
-            }
-            // Subtitle track cycling (V or C)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && (i.key_pressed(egui::Key::V) || i.key_pressed(egui::Key::C))) {
+            // Secondary subtitle track cycling alias (C) when unclaimed by KeyBindings
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::C))
+                && !is_consumed(false, false, false, egui::Key::C)
+            {
                 let _ = self.command_tx.send(PlayerCommand::CycleSubtitleTrack);
                 let notif = if !self.subtitle_tracks.is_empty() {
                     let next_idx = match self.subtitle_track_index {
@@ -3532,47 +3963,63 @@ impl SyncverseApp {
                 self.osd_overlay.show_notification(notif, now);
             }
             // Aspect ratio cycling (A)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::A)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::A))
+                && !is_consumed(false, false, false, egui::Key::A)
+            {
                 let new_ar = self.viewport.cycle_aspect_override();
                 self.apply_aspect_ratio(new_ar, true);
                 self.osd_overlay.show_notification(format!("Aspect Ratio: {}", new_ar.display_name()), now);
             }
             // Video Zoom mode cycling (Z) & Zoom Reset (Shift+Z)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::Z)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                && !is_consumed(false, false, true, egui::Key::Z)
+            {
                 self.viewport.set_zoom_mode(crate::gui::aspect_ratio::ZoomMode::Fit);
                 self.viewport.reset_pan();
                 self.osd_overlay.show_notification("Zoom: Fit (Reset)".to_string(), now);
-            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Z)) {
+            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                && !is_consumed(false, false, false, egui::Key::Z)
+            {
                 let zm = self.viewport.cycle_zoom_mode();
                 self.osd_overlay.show_notification(format!("Zoom: {}", zm.display_name()), now);
             }
             // Audio delay adjustment (VLC standard: J: -50ms, K: +50ms, Shift+J: Reset 0ms)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::J)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::J))
+                && !is_consumed(false, false, true, egui::Key::J)
+            {
                 self.audio_delay_ms = 0;
                 let _ = self.command_tx.send(PlayerCommand::SetAudioDelay(0));
                 self.controls_state.audio_dialog.set_delay_ms(0);
                 self.osd_overlay.show_notification("Audio Delay: 0 ms (Synchronized)".to_string(), now);
-            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::J)) {
+            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::J))
+                && !is_consumed(false, false, false, egui::Key::J)
+            {
                 self.audio_delay_ms = (self.audio_delay_ms - 50).clamp(-5000, 5000);
                 let _ = self.command_tx.send(PlayerCommand::AdjustAudioDelay(-50));
                 self.controls_state.audio_dialog.set_delay_ms(self.audio_delay_ms);
                 self.osd_overlay.show_notification(format!("Audio Delay: {:+} ms", self.audio_delay_ms), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::K)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::K))
+                && !is_consumed(false, false, false, egui::Key::K)
+            {
                 self.audio_delay_ms = (self.audio_delay_ms + 50).clamp(-5000, 5000);
                 let _ = self.command_tx.send(PlayerCommand::AdjustAudioDelay(50));
                 self.controls_state.audio_dialog.set_delay_ms(self.audio_delay_ms);
                 self.osd_overlay.show_notification(format!("Audio Delay: {:+} ms", self.audio_delay_ms), now);
             }
             // Subtitle delay adjustment (VLC standard: G: -50ms, H: +50ms, Shift+G: Reset 0ms)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::G)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::G))
+                && !is_consumed(false, false, true, egui::Key::G)
+            {
                 self.subtitle_delay_ms = 0;
                 let _ = self.command_tx.send(PlayerCommand::SetSubtitleDelay(0));
                 self.controls_state.subtitle_dialog.set_delay_ms(0);
                 self.invalidate_subtitle_cache();
                 ctx.request_repaint();
                 self.osd_overlay.show_notification("Subtitle Delay: 0 ms (Synchronized)".to_string(), now);
-            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::G)) {
+            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::G))
+                && !is_consumed(false, false, false, egui::Key::G)
+            {
                 self.subtitle_delay_ms = (self.subtitle_delay_ms - 50).clamp(-5000, 5000);
                 let _ = self.command_tx.send(PlayerCommand::AdjustSubtitleDelay(-50));
                 self.controls_state.subtitle_dialog.set_delay_ms(self.subtitle_delay_ms);
@@ -3580,7 +4027,9 @@ impl SyncverseApp {
                 ctx.request_repaint();
                 self.osd_overlay.show_notification(format!("Subtitle Delay: {:+} ms", self.subtitle_delay_ms), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::H)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::H))
+                && !is_consumed(false, false, false, egui::Key::H)
+            {
                 self.subtitle_delay_ms = (self.subtitle_delay_ms + 50).clamp(-5000, 5000);
                 let _ = self.command_tx.send(PlayerCommand::AdjustSubtitleDelay(50));
                 self.controls_state.subtitle_dialog.set_delay_ms(self.subtitle_delay_ms);
@@ -3589,12 +4038,16 @@ impl SyncverseApp {
                 self.osd_overlay.show_notification(format!("Subtitle Delay: {:+} ms", self.subtitle_delay_ms), now);
             }
 
-            // A-B Repeat Looping: Clear immediately (Shift+R) or Cycle (R or Shift+L)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::R)) {
+            // A-B Repeat Looping: Clear immediately (Shift+R) or Secondary alias (Shift+L)
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::R))
+                && !is_consumed(false, false, true, egui::Key::R)
+            {
                 self.ab_repeat.clear();
                 self.controls_state.ab_repeat.clear();
                 self.osd_overlay.show_notification("A-B Loop: Off (Cleared)".to_string(), now);
-            } else if ctx.input(|i| (i.modifiers.shift && i.key_pressed(egui::Key::L)) || (!i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::R))) {
+            } else if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.modifiers.shift && i.key_pressed(egui::Key::L))
+                && !is_consumed(false, false, true, egui::Key::L)
+            {
                 let current_ms = self.controls_state.effective_position_ms(snapshot.media_position_pts / 1_000_000, now);
                 self.cycle_ab_repeat(current_ms, now);
             }
@@ -3605,59 +4058,49 @@ impl SyncverseApp {
                 if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::OpenBracket)) {
                     self.ab_repeat.nudge_point_a(-100);
                     self.controls_state.ab_repeat = self.ab_repeat;
-        self.controls_state.ab_loop_editable =
-            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
-                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
+                    self.controls_state.ab_loop_editable =
+                        crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                            != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if ctx.input(|i| i.modifiers.alt && !i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::CloseBracket)) {
                     self.ab_repeat.nudge_point_a(100);
                     self.controls_state.ab_repeat = self.ab_repeat;
-        self.controls_state.ab_loop_editable =
-            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
-                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
+                    self.controls_state.ab_loop_editable =
+                        crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                            != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if self.ab_repeat.is_active() && ctx.input(|i| i.modifiers.alt && i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::OpenBracket)) {
                     self.ab_repeat.nudge_point_b(-100, dur_ms);
                     self.controls_state.ab_repeat = self.ab_repeat;
-        self.controls_state.ab_loop_editable =
-            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
-                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
+                    self.controls_state.ab_loop_editable =
+                        crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                            != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 } else if self.ab_repeat.is_active() && ctx.input(|i| i.modifiers.alt && i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::CloseBracket)) {
                     self.ab_repeat.nudge_point_b(100, dur_ms);
                     self.controls_state.ab_repeat = self.ab_repeat;
-        self.controls_state.ab_loop_editable =
-            crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
-                != crate::gui::ab_loop::AbLoopPolicy::Disabled;
+                    self.controls_state.ab_loop_editable =
+                        crate::gui::ab_loop::ab_loop_policy(self.loop_room_role())
+                            != crate::gui::ab_loop::AbLoopPolicy::Disabled;
                     self.osd_overlay.show_notification(self.ab_repeat.status_text(), now);
                 }
             }
 
-            // Playlist Queue Dialog Toggle (Ctrl+L)
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::L)) {
+            // Playlist Queue Dialog Toggle (Ctrl+L, unless claimed by KeyBindings)
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::L))
+                && !is_consumed(true, false, false, egui::Key::L)
+            {
                 self.playlist_dialog.toggle();
             }
 
-            // Pipeline Stats HUD (Shift+I) — zero-alloc mpv-style telemetry HUD with sparkline
-            if ctx.input(|i| {
-                i.modifiers.shift
-                    && !i.modifiers.ctrl
-                    && !i.modifiers.alt
-                    && i.key_pressed(egui::Key::I)
-            }) {
-                let now_visible = self.stats_overlay.toggle();
-                if now_visible {
-                    self.show_stats_overlay = false;
-                }
-            }
-
-            // Stats-for-Nerds Live Overlay (Ctrl+I)
+            // Stats-for-Nerds Live Overlay (Ctrl+I, unless claimed by KeyBindings)
             if ctx.input(|i| {
                 i.modifiers.ctrl
                     && !i.modifiers.alt
                     && !i.modifiers.shift
                     && i.key_pressed(egui::Key::I)
-            }) {
+            }) && !is_consumed(true, false, false, egui::Key::I)
+            {
                 self.show_stats_overlay = !self.show_stats_overlay;
                 if self.show_stats_overlay {
                     self.stats_overlay.set_visible(false);
@@ -3665,23 +4108,27 @@ impl SyncverseApp {
             }
 
             // Media Info & Codec Statistics Dialog (Ctrl+J)
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::J)) {
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::J))
+                && !is_consumed(true, false, false, egui::Key::J)
+            {
                 self.media_info_dialog.toggle();
             }
 
             // Previous File in Playlist/Folder (P)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::P))
+                && !is_consumed(false, false, false, egui::Key::P)
+            {
                 self.play_previous_file(now);
             }
 
             // Next File in Playlist/Folder (N)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::N)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::N))
+                && !is_consumed(false, false, false, egui::Key::N)
+            {
                 self.play_next_file(now);
             }
 
             // Floating emoji reactions (1: ❤️, 2: 😂, 3: 🔥, 4: 👏, 5: 🍿, 6: 🎉)
-            // Core echoes `UiEvent::FloatingReaction` for local & remote reactions; only spawn locally
-            // as fallback if `command_tx` has no connected worker, avoiding double-spawning.
             let reaction_keys = [
                 (egui::Key::Num1, "❤️"),
                 (egui::Key::Num2, "😂"),
@@ -3691,7 +4138,8 @@ impl SyncverseApp {
                 (egui::Key::Num6, "🎉"),
             ];
             for (key, emoji) in reaction_keys {
-                if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(key))
+                if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(key))
+                    && !is_consumed(false, false, false, key)
                     && self
                         .command_tx
                         .send(PlayerCommand::SendReaction(emoji.to_string()))
@@ -3710,17 +4158,23 @@ impl SyncverseApp {
             }
 
             // Chapter Navigation (PageUp: Previous, PageDown: Next)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageUp)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageUp))
+                && !is_consumed(false, false, false, egui::Key::PageUp)
+            {
                 let current_ms = snapshot.media_position_pts / 1_000_000;
                 self.jump_prev_chapter(current_ms, now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageDown)) {
+            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageDown))
+                && !is_consumed(false, false, false, egui::Key::PageDown)
+            {
                 let current_ms = snapshot.media_position_pts / 1_000_000;
                 self.jump_next_chapter(current_ms, now);
             }
 
-            // Lossless Screenshot Snapshot (F8 or Ctrl+S)
-            if ctx.input(|i| i.key_pressed(egui::Key::F8) || (i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S))) {
+            // Secondary Lossless Screenshot Snapshot alias (Ctrl+S, unless claimed by KeyBindings)
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::S))
+                && !is_consumed(true, false, false, egui::Key::S)
+            {
                 self.take_screenshot(now);
             }
         }
@@ -3730,7 +4184,11 @@ impl SyncverseApp {
             match res.purpose {
                 crate::gui::file_dialog::FileDialogPurpose::OpenMedia => {
                     if let Some(p) = res.paths.into_iter().next() {
-                        self.load_file(p);
+                        if crate::gui::drag_drop::is_supported_playlist(&p) {
+                            self.load_playlist_file(&p, now);
+                        } else {
+                            self.load_file(p);
+                        }
                     }
                 }
                 crate::gui::file_dialog::FileDialogPurpose::AddToPlaylist => {
@@ -3748,49 +4206,13 @@ impl SyncverseApp {
                     );
                 }
                 crate::gui::file_dialog::FileDialogPurpose::LoadM3u => {
-                    if let Some(m3u_path) = res.paths.into_iter().next() {
-                        match self.playlist_manager.load_from_m3u(&m3u_path) {
-                            Ok(count) => {
-                                self.osd_overlay.show_notification(
-                                    format!("Playlist: Loaded {} tracks from M3U", count),
-                                    now,
-                                );
-                                if self.current_file.is_none() && count > 0 {
-                                    if let Some(first) = self.playlist_manager.select_index(0) {
-                                        self.load_file(first);
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                self.osd_overlay.show_notification(
-                                    format!("Failed to load M3U: {}", e),
-                                    now,
-                                );
-                            }
-                        }
+                    if let Some(playlist_path) = res.paths.into_iter().next() {
+                        self.load_playlist_file(&playlist_path, now);
                     }
                 }
                 crate::gui::file_dialog::FileDialogPurpose::SaveM3u => {
                     if let Some(save_path) = res.paths.into_iter().next() {
-                        let save_path = if save_path.extension().is_none() {
-                            save_path.with_extension("m3u")
-                        } else {
-                            save_path
-                        };
-                        match self.playlist_manager.save_to_m3u(&save_path) {
-                            Ok(_) => {
-                                self.osd_overlay.show_notification(
-                                    format!("Playlist saved: {}", save_path.file_name().and_then(|f| f.to_str()).unwrap_or("playlist.m3u")),
-                                    now,
-                                );
-                            }
-                            Err(e) => {
-                                self.osd_overlay.show_notification(
-                                    format!("Failed to save M3U: {}", e),
-                                    now,
-                                );
-                            }
-                        }
+                        self.save_playlist_file(&save_path, now);
                     }
                 }
             }
@@ -3837,25 +4259,7 @@ impl SyncverseApp {
                     self.load_external_subtitle_file(path.clone(), now);
                 }
                 DroppedFileAction::LoadPlaylist(path) => {
-                    match self.playlist_manager.load_from_m3u(path) {
-                        Ok(count) => {
-                            self.osd_overlay.show_notification(
-                                format!("Playlist: Loaded {} tracks from {}", count, path.file_name().and_then(|f| f.to_str()).unwrap_or("M3U")),
-                                now,
-                            );
-                            if self.current_file.is_none() && count > 0 {
-                                if let Some(first) = self.playlist_manager.select_index(0) {
-                                    self.load_file(first);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.osd_overlay.show_notification(
-                                format!("Failed to load M3U: {}", e),
-                                now,
-                            );
-                        }
-                    }
+                    self.load_playlist_file(path, now);
                 }
             }
         }
@@ -4245,25 +4649,7 @@ impl SyncverseApp {
                                     let pb = PathBuf::from(&unescaped);
                                     if pb.exists() {
                                         if crate::gui::drag_drop::is_supported_playlist(&pb) {
-                                            match self.playlist_manager.load_from_m3u(&pb) {
-                                                Ok(count) => {
-                                                    self.osd_overlay.show_notification(
-                                                        format!("Playlist: Loaded {} tracks from {}", count, pb.file_name().and_then(|f| f.to_str()).unwrap_or("M3U")),
-                                                        now,
-                                                    );
-                                                    if self.current_file.is_none() && count > 0 {
-                                                        if let Some(first) = self.playlist_manager.select_index(0) {
-                                                            self.load_file(first);
-                                                        }
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    self.osd_overlay.show_notification(
-                                                        format!("Failed to load M3U: {}", e),
-                                                        now,
-                                                    );
-                                                }
-                                            }
+                                            self.load_playlist_file(&pb, now);
                                         } else {
                                             self.load_file(pb.clone());
                                             let fname = pb.file_name().and_then(|n| n.to_str()).unwrap_or(&unescaped);
@@ -4740,6 +5126,45 @@ impl SyncverseApp {
                                 self.viewport.set_zoom_mode(crate::gui::aspect_ratio::ZoomMode::Fit);
                                 self.viewport.reset_pan();
                                 self.osd_overlay.show_notification("Zoom: Fit (Reset)".to_string(), now);
+                            }
+                        });
+
+                        ui.separator();
+
+                        let rot_deg = self.effects_dialog.video_adjustments.normalized_rotation();
+                        if ui
+                            .button(format!("⟳ Rotate 90° CW ({rot_deg}°) (Ctrl+R)"))
+                            .clicked()
+                        {
+                            ui.close();
+                            self.rotate_video_cw_90(&ctx, now);
+                        }
+                        let flip_h_label = if self.effects_dialog.video_adjustments.flip_horizontal {
+                            "✓ Flip Horizontal (Shift+H)"
+                        } else {
+                            "Flip Horizontal (Shift+H)"
+                        };
+                        if ui.button(flip_h_label).clicked() {
+                            ui.close();
+                            self.toggle_video_flip_horizontal(&ctx, now);
+                        }
+                        let flip_v_label = if self.effects_dialog.video_adjustments.flip_vertical {
+                            "✓ Flip Vertical"
+                        } else {
+                            "Flip Vertical"
+                        };
+                        if ui.button(flip_v_label).clicked() {
+                            ui.close();
+                            self.toggle_video_flip_vertical(&ctx, now);
+                        }
+                        ui.menu_button("Deinterlace", |ui| {
+                            for mode in VideoDeinterlaceMode::ALL {
+                                let is_selected =
+                                    self.effects_dialog.video_adjustments.deinterlace == mode;
+                                if ui.selectable_label(is_selected, mode.label()).clicked() {
+                                    ui.close();
+                                    self.set_video_deinterlace(&ctx, mode, now);
+                                }
                             }
                         });
 
@@ -5886,7 +6311,15 @@ impl SyncverseApp {
             self.osd_overlay
                 .show_notification(format!("Opening network stream: {}", url), now);
         }
-        self.shortcuts_dialog.show(&ctx);
+        let shortcuts_res = self
+            .shortcuts_dialog
+            .show_with_bindings(&ctx, &mut self.keybindings);
+        if let Some(toast) = shortcuts_res.toast {
+            self.osd_overlay.show_notification(toast, now);
+        }
+        if shortcuts_res.changed {
+            self.persist_keybindings();
+        }
         self.about_dialog.show(&ctx);
 
         let prev_repeat_mode = self.playlist_manager.repeat_mode;

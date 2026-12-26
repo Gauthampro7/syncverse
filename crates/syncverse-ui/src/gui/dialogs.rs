@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use egui::{Align2, Color32, Context, RichText, Vec2};
+use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
 use syncverse_sync::invite::{InviteError, RoomInvite, INVITE_SCHEME};
 
 use crate::command::PlayerCommand;
@@ -1097,23 +1098,221 @@ impl OpenUrlDialog {
     }
 }
 
-/// Modal dialog displaying keyboard shortcuts, controls, and slash commands.
-#[derive(Debug, Default, Clone)]
+/// Zero-allocation mapping from an [`egui::Key`] to Syncverse's framework-agnostic [`LogicalKey`].
+#[inline]
+pub const fn egui_key_to_logical_key(key: egui::Key) -> Option<LogicalKey> {
+    match key {
+        egui::Key::Space => Some(LogicalKey::Space),
+        egui::Key::Enter => Some(LogicalKey::Enter),
+        egui::Key::Escape => Some(LogicalKey::Escape),
+        egui::Key::Tab => Some(LogicalKey::Tab),
+        egui::Key::Backspace => Some(LogicalKey::Backspace),
+        egui::Key::ArrowLeft => Some(LogicalKey::ArrowLeft),
+        egui::Key::ArrowRight => Some(LogicalKey::ArrowRight),
+        egui::Key::ArrowUp => Some(LogicalKey::ArrowUp),
+        egui::Key::ArrowDown => Some(LogicalKey::ArrowDown),
+        egui::Key::Home => Some(LogicalKey::Home),
+        egui::Key::End => Some(LogicalKey::End),
+        egui::Key::PageUp => Some(LogicalKey::PageUp),
+        egui::Key::PageDown => Some(LogicalKey::PageDown),
+        egui::Key::Plus => Some(LogicalKey::Plus),
+        egui::Key::Minus => Some(LogicalKey::Minus),
+        egui::Key::OpenBracket => Some(LogicalKey::BracketLeft),
+        egui::Key::CloseBracket => Some(LogicalKey::BracketRight),
+        egui::Key::Comma => Some(LogicalKey::Comma),
+        egui::Key::Period => Some(LogicalKey::Period),
+        egui::Key::Slash => Some(LogicalKey::Slash),
+        egui::Key::Semicolon => Some(LogicalKey::Semicolon),
+        egui::Key::Quote => Some(LogicalKey::Quote),
+        egui::Key::Backslash => Some(LogicalKey::Backslash),
+        egui::Key::F1 => Some(LogicalKey::F1),
+        egui::Key::F2 => Some(LogicalKey::F2),
+        egui::Key::F3 => Some(LogicalKey::F3),
+        egui::Key::F4 => Some(LogicalKey::F4),
+        egui::Key::F5 => Some(LogicalKey::F5),
+        egui::Key::F6 => Some(LogicalKey::F6),
+        egui::Key::F7 => Some(LogicalKey::F7),
+        egui::Key::F8 => Some(LogicalKey::F8),
+        egui::Key::F9 => Some(LogicalKey::F9),
+        egui::Key::F10 => Some(LogicalKey::F10),
+        egui::Key::F11 => Some(LogicalKey::F11),
+        egui::Key::F12 => Some(LogicalKey::F12),
+        egui::Key::Num0 => Some(LogicalKey::Digit0),
+        egui::Key::Num1 => Some(LogicalKey::Digit1),
+        egui::Key::Num2 => Some(LogicalKey::Digit2),
+        egui::Key::Num3 => Some(LogicalKey::Digit3),
+        egui::Key::Num4 => Some(LogicalKey::Digit4),
+        egui::Key::Num5 => Some(LogicalKey::Digit5),
+        egui::Key::Num6 => Some(LogicalKey::Digit6),
+        egui::Key::Num7 => Some(LogicalKey::Digit7),
+        egui::Key::Num8 => Some(LogicalKey::Digit8),
+        egui::Key::Num9 => Some(LogicalKey::Digit9),
+        egui::Key::A => Some(LogicalKey::A),
+        egui::Key::B => Some(LogicalKey::B),
+        egui::Key::C => Some(LogicalKey::C),
+        egui::Key::D => Some(LogicalKey::D),
+        egui::Key::E => Some(LogicalKey::E),
+        egui::Key::F => Some(LogicalKey::F),
+        egui::Key::G => Some(LogicalKey::G),
+        egui::Key::H => Some(LogicalKey::H),
+        egui::Key::I => Some(LogicalKey::I),
+        egui::Key::J => Some(LogicalKey::J),
+        egui::Key::K => Some(LogicalKey::K),
+        egui::Key::L => Some(LogicalKey::L),
+        egui::Key::M => Some(LogicalKey::M),
+        egui::Key::N => Some(LogicalKey::N),
+        egui::Key::O => Some(LogicalKey::O),
+        egui::Key::P => Some(LogicalKey::P),
+        egui::Key::Q => Some(LogicalKey::Q),
+        egui::Key::R => Some(LogicalKey::R),
+        egui::Key::S => Some(LogicalKey::S),
+        egui::Key::T => Some(LogicalKey::T),
+        egui::Key::U => Some(LogicalKey::U),
+        egui::Key::V => Some(LogicalKey::V),
+        egui::Key::W => Some(LogicalKey::W),
+        egui::Key::X => Some(LogicalKey::X),
+        egui::Key::Y => Some(LogicalKey::Y),
+        egui::Key::Z => Some(LogicalKey::Z),
+        _ => None,
+    }
+}
+
+/// Outcome emitted by [`ShortcutsDialog::show_with_bindings`] on a frame.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortcutsDialogResult {
+    /// `true` when the active [`KeyBindings`] table changed and should be persisted to `Settings`.
+    pub changed: bool,
+    /// Optional transient OSD toast describing a preset switch, rebind, displacement, or reset.
+    pub toast: Option<String>,
+}
+
+/// Modal dialog displaying and customizing keyboard shortcuts, keymap presets, and slash commands.
+#[derive(Debug, Clone)]
 pub struct ShortcutsDialog {
-    /// Whether the shortcuts cheat sheet window is open.
+    /// Whether the shortcuts dialog window is open.
     pub is_open: bool,
+    /// Currently targeted keymap preset used for preset pills and Reset-to-Preset.
+    pub active_preset: KeybindPreset,
+    /// Action currently waiting for interactive key-combination capture, if any.
+    pub capturing_action: Option<KeyAction>,
+    /// Inline feedback banner for the latest preset switch or rebind conflict displacement.
+    pub status_message: Option<String>,
+}
+
+impl Default for ShortcutsDialog {
+    fn default() -> Self {
+        Self {
+            is_open: false,
+            active_preset: KeybindPreset::SyncverseDefault,
+            capturing_action: None,
+            status_message: None,
+        }
+    }
 }
 
 impl ShortcutsDialog {
-    /// Opens the shortcuts cheat sheet.
+    /// Opens the keyboard shortcuts dialog and cancels any stale rebind capture.
     pub fn open(&mut self) {
         self.is_open = true;
+        self.capturing_action = None;
     }
 
-    /// Renders the keyboard shortcuts modal window.
+    /// Returns `true` while the dialog is actively capturing a key press for rebinding.
+    #[inline]
+    pub fn is_capturing(&self) -> bool {
+        self.capturing_action.is_some()
+    }
+
+    /// Cancels any active interactive key capture without closing the dialog.
+    pub fn cancel_capture(&mut self) {
+        self.capturing_action = None;
+    }
+
+    /// Applies a built-in [`KeybindPreset`] directly to `keybindings` and returns the dialog result.
+    pub fn apply_preset(
+        &mut self,
+        preset: KeybindPreset,
+        keybindings: &mut KeyBindings,
+    ) -> ShortcutsDialogResult {
+        self.active_preset = preset;
+        *keybindings = KeyBindings::from_preset(preset);
+        self.capturing_action = None;
+        let msg = format!("Keymap preset applied: {}", preset.label());
+        self.status_message = Some(msg.clone());
+        ShortcutsDialogResult {
+            changed: true,
+            toast: Some(msg),
+        }
+    }
+
+    /// Renders the keyboard shortcuts modal window against a temporary preset table.
+    ///
+    /// Prefer [`Self::show_with_bindings`] when wiring live customizable keybindings.
     pub fn show(&mut self, ctx: &Context) {
+        let mut temp = KeyBindings::from_preset(self.active_preset);
+        let _ = self.show_with_bindings(ctx, &mut temp);
+    }
+
+    /// Renders the interactive keyboard shortcuts & keymap preset dialog bound to `keybindings`.
+    pub fn show_with_bindings(
+        &mut self,
+        ctx: &Context,
+        keybindings: &mut KeyBindings,
+    ) -> ShortcutsDialogResult {
         if !self.is_open {
-            return;
+            self.capturing_action = None;
+            return ShortcutsDialogResult::default();
+        }
+
+        let mut result = ShortcutsDialogResult::default();
+
+        if let Some(matched_preset) = keybindings.preset() {
+            self.active_preset = matched_preset;
+        }
+
+        // Interactive rebind key capture
+        if let Some(action) = self.capturing_action {
+            let captured: Option<KeyCombo> = ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        if let Some(logical) = egui_key_to_logical_key(*key) {
+                            let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                            let alt = modifiers.alt || i.modifiers.alt;
+                            let shift = modifiers.shift || i.modifiers.shift;
+                            return Some(KeyCombo::new(ctrl, alt, shift, logical));
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(combo) = captured {
+                if combo == KeyCombo::plain(LogicalKey::Escape) {
+                    self.capturing_action = None;
+                    self.status_message = Some("Rebind cancelled".to_string());
+                } else {
+                    let displaced = keybindings.rebind(action, combo);
+                    self.capturing_action = None;
+                    result.changed = true;
+                    let msg = if let Some(old_action) = displaced {
+                        format!(
+                            "Bound '{}' → {} (cleared conflict on '{}')",
+                            action.label(),
+                            combo,
+                            old_action.label()
+                        )
+                    } else {
+                        format!("Bound '{}' → {}", action.label(), combo)
+                    };
+                    self.status_message = Some(msg.clone());
+                    result.toast = Some(msg);
+                }
+            }
         }
 
         let mut is_open = self.is_open;
@@ -1124,292 +1323,238 @@ impl ShortcutsDialog {
             .resizable(true)
             .vscroll(true)
             .hscroll(true)
-            .default_size(Vec2::new(560.0, 480.0).min(max_size))
+            .default_size(Vec2::new(600.0, 520.0).min(max_size))
             .max_size(max_size)
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                ui.heading("Media Playback & Navigation");
-                    egui::Grid::new("nav_shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .striped(true)
+
+                // Keymap Preset Selector Bar + Reset-to-Preset
+                let current_preset = keybindings.preset();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Keymap Preset:").strong());
+                    for &preset in KeybindPreset::ALL {
+                        let is_selected = current_preset == Some(preset);
+                        if ui.selectable_label(is_selected, preset.label()).clicked()
+                            && !is_selected
+                        {
+                            result = self.apply_preset(preset, keybindings);
+                        }
+                    }
+                    if current_preset.is_none() {
+                        ui.label(
+                            RichText::new("(Custom)")
+                                .small()
+                                .italics()
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        );
+                    }
+                    if ui
+                        .small_button("↺ Reset to Preset")
+                        .on_hover_text(format!(
+                            "Restore all bindings to {} defaults",
+                            self.active_preset.label()
+                        ))
+                        .clicked()
+                    {
+                        *keybindings = KeyBindings::from_preset(self.active_preset);
+                        self.capturing_action = None;
+                        let msg = format!(
+                            "Reset shortcuts to {} defaults",
+                            self.active_preset.label()
+                        );
+                        self.status_message = Some(msg.clone());
+                        result.changed = true;
+                        result.toast = Some(msg);
+                    }
+                });
+
+                if let Some(action) = self.capturing_action {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 28))
+                        .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("Space / Click Viewport").monospace().strong());
-                            ui.label("Toggle Play / Pause");
-                            ui.end_row();
-
-                            ui.label(RichText::new("F / F11 / Alt+Enter / Double-Click").monospace().strong());
-                            ui.label("Toggle Fullscreen Mode");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + Shift + M").monospace().strong());
-                            ui.label("Toggle Mini-Player / Always-On-Top PiP Mode");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Esc").monospace().strong());
-                            ui.label("Close Modal Dialog / Exit Fullscreen");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + O").monospace().strong());
-                            ui.label("Open Media File (Native File Picker)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + U").monospace().strong());
-                            ui.label("Open Network Stream URL (HTTP / HLS / DASH / RTSP)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + Q").monospace().strong());
-                            ui.label("Quit Application");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Mouse Wheel over Viewport").monospace().strong());
-                            ui.label("Adjust Volume (±5%)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Mouse Wheel over Seekbar").monospace().strong());
-                            ui.label("Seek Backward / Forward (±5 seconds)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Middle Click Viewport").monospace().strong());
-                            ui.label("Toggle Audio Mute");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + B").monospace().strong());
-                            ui.label("Toggle Watch-Party Sidebar & Chat");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + + / - / 0").monospace().strong());
-                            ui.label("Zoom UI In / Out / Reset (75%–200%)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Left Arrow (←)").monospace().strong());
-                            ui.label("Seek Backward 5 seconds");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Right Arrow (→)").monospace().strong());
-                            ui.label("Seek Forward 5 seconds");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + Left Arrow").monospace().strong());
-                            ui.label("Seek Backward 30 seconds");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + Right Arrow").monospace().strong());
-                            ui.label("Seek Forward 30 seconds");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + Left Arrow").monospace().strong());
-                            ui.label("Seek Backward 60 seconds (1 minute)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + Right Arrow").monospace().strong());
-                            ui.label("Seek Forward 60 seconds (1 minute)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Alt + Left Arrow").monospace().strong());
-                            ui.label("Seek Backward 300 seconds (5 minutes)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Alt + Right Arrow").monospace().strong());
-                            ui.label("Seek Forward 300 seconds (5 minutes)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + T").monospace().strong());
-                            ui.label("Jump to Specific Timecode Dialog");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + E").monospace().strong());
-                            ui.label("Effects and Filters (10-Band Equalizer & Video Adjustments)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Home / End").monospace().strong());
-                            ui.label("Seek to Beginning (00:00:00) / End of Media");
-                            ui.end_row();
-
-                            ui.label(RichText::new("PageUp / PageDown").monospace().strong());
-                            ui.label("Jump to Previous / Next Chapter");
-                            ui.end_row();
-
-                            ui.label(RichText::new("P / N").monospace().strong());
-                            ui.label("Previous / Next File in Playlist or Folder");
-                            ui.end_row();
-
-                            ui.label(RichText::new("R / Shift + L").monospace().strong());
-                            ui.label("A-B Repeat Looping (Cycle: Set A ➔ Set B ➔ Off)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + R").monospace().strong());
-                            ui.label("Clear A-B Repeat Loop Immediately");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Alt + [ / Alt + ]").monospace().strong());
-                            ui.label("Nudge A-B Repeat Point A (-100 ms / +100 ms)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Alt + Shift + [ / ]").monospace().strong());
-                            ui.label("Nudge A-B Repeat Point B (-100 ms / +100 ms)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + L").monospace().strong());
-                            ui.label("Toggle Playlist Queue Dialog Window");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + I").monospace().strong());
-                            ui.label("Toggle Pipeline Stats HUD (Stats for Nerds + Sparkline)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + I").monospace().strong());
-                            ui.label("Toggle Compact Stats-for-Nerds Overlay");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + J").monospace().strong());
-                            ui.label("Media Information & Codec Statistics Dialog");
-                            ui.end_row();
-
-                            ui.label(RichText::new(", (Comma) / . (Period)").monospace().strong());
-                            ui.label("Step 1 Frame Backward / Forward (~42ms) while Paused");
-                            ui.end_row();
-
-                            ui.label(RichText::new("L").monospace().strong());
-                            ui.label("Toggle Repeat / Loop Playback Mode");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + V").monospace().strong());
-                            ui.label("Open Media File Path or URI from Clipboard");
-                            ui.end_row();
-
-                            ui.label(RichText::new("S").monospace().strong());
-                            ui.label("Stop Playback & Rewind to 00:00:00");
-                            ui.end_row();
-
-                            ui.label(RichText::new("F8 / Ctrl + S").monospace().strong());
-                            ui.label("Capture Lossless Video Snapshot to Pictures/Syncverse");
-                            ui.end_row();
-
-                            ui.label(RichText::new("1 - 6").monospace().strong());
-                            ui.label("Send Floating Emoji Reactions (❤️ 😂 🔥 👏 🍿 🎉)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("[ / ]").monospace().strong());
-                            ui.label("Fine Step Playback Speed (-0.1x / +0.1x)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("= / Backspace").monospace().strong());
-                            ui.label("Reset Playback Speed to 1.00x");
-                            ui.end_row();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🎹 Press any key combination for '{}' (Esc to cancel)...",
+                                        action.label()
+                                    ))
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                                );
+                                if ui.small_button("Cancel").clicked() {
+                                    self.capturing_action = None;
+                                }
+                            });
                         });
-
-                    ui.add_space(12.0);
-                    ui.heading("Audio & Volume Controls");
-                    egui::Grid::new("audio_shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Up Arrow (↑)").monospace().strong());
-                            ui.label("Increase Volume (+5%, up to 200% Boost)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Down Arrow (↓)").monospace().strong());
-                            ui.label("Decrease Volume (-5%)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Ctrl + Up / Down Arrow").monospace().strong());
-                            ui.label("Fine Volume Tuning (±1%)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("M").monospace().strong());
-                            ui.label("Toggle Audio Mute");
-                            ui.end_row();
-
-                            ui.label(RichText::new("B").monospace().strong());
-                            ui.label("Cycle Audio Track Sequentially");
-                            ui.end_row();
-
-                            ui.label(RichText::new("J / K").monospace().strong());
-                            ui.label("Adjust Audio Delay (-50 ms / +50 ms)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + J").monospace().strong());
-                            ui.label("Reset Audio Delay to 0 ms (Synchronized)");
-                            ui.end_row();
-                        });
-
-                    ui.add_space(12.0);
-                    ui.heading("Subtitles, Zoom & Aspect Ratio");
-                    egui::Grid::new("subtitles_aspect_shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("V / C").monospace().strong());
-                            ui.label("Cycle Subtitle Track (Including Off)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("G / H").monospace().strong());
-                            ui.label("Adjust Subtitle Delay (-50 ms / +50 ms)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + G").monospace().strong());
-                            ui.label("Reset Subtitle Delay to 0 ms (Synchronized)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Z").monospace().strong());
-                            ui.label("Cycle Video Zoom Mode (Fit, 1:4, 1:2, 1:1 Original, 2:1)");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Shift + Z").monospace().strong());
-                            ui.label("Reset Video Zoom to Fit & Reset Pan");
-                            ui.end_row();
-
-                            ui.label(RichText::new("Mouse Drag when Zoomed").monospace().strong());
-                            ui.label("Pan around Video Viewport");
-                            ui.end_row();
-
-                            ui.label(RichText::new("A").monospace().strong());
-                            ui.label("Cycle Aspect Ratio (Original, 16:9, 4:3, 16:10, 21:9, 2.35:1, 1:1, Fill)");
-                            ui.end_row();
-                        });
-
-                    ui.add_space(12.0);
-                    ui.heading("Watch Party Chat Slash Commands");
+                } else if let Some(ref status) = self.status_message {
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Type these commands into the chat bar to orchestrate watch parties:")
+                        RichText::new(status)
                             .small()
-                            .italics()
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            .color(Color32::from_rgb(74, 222, 128)),
                     );
+                }
 
-                    egui::Grid::new("slash_commands_grid")
-                        .num_columns(2)
-                        .spacing([16.0, 6.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("/seek <time>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label("Synchronize all peers to timestamp (e.g. /seek 01:23:45 or /seek 450s)");
-                            ui.end_row();
+                ui.add_space(6.0);
+                ui.separator();
 
-                            ui.label(RichText::new("/bookmark <label>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label("Save current timestamp bookmark with description");
-                            ui.end_row();
+                // Interactive Customizable Keybindings Table
+                ui.heading("Customizable Shortcuts");
+                egui::Grid::new("customizable_keybindings_grid")
+                    .num_columns(3)
+                    .spacing([14.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Action").strong());
+                        ui.label(RichText::new("Binding").strong());
+                        ui.label(RichText::new("Edit").strong());
+                        ui.end_row();
 
-                            ui.label(RichText::new("/clip <duration_sec>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label("Share a highlight clip segment with party members");
-                            ui.end_row();
+                        for &action in KeyAction::ALL {
+                            ui.label(format!("{} · {}", action.category(), action.label()));
 
-                            ui.label(RichText::new("/poll \"Question\" \"Option1\" \"Option2\"").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label("Create an interactive real-time vote poll card in chat");
-                            ui.end_row();
+                            let is_waiting = self.capturing_action == Some(action);
+                            if is_waiting {
+                                ui.label(
+                                    RichText::new("Press key...")
+                                        .monospace()
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248)),
+                                );
+                            } else if let Some(combo) = keybindings.binding_for(action) {
+                                ui.label(
+                                    RichText::new(combo.to_string())
+                                        .monospace()
+                                        .strong()
+                                        .color(Color32::from_rgb(226, 232, 240)),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("Unbound")
+                                        .monospace()
+                                        .italics()
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                            }
 
-                            ui.label(RichText::new("/sync-status").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
-                            ui.label("Print peer RTT, clock offset (θ), and PLL micro-steering health");
+                            ui.horizontal(|ui| {
+                                let btn_text = if is_waiting { "Cancel" } else { "Rebind" };
+                                if ui.small_button(btn_text).clicked() {
+                                    if is_waiting {
+                                        self.capturing_action = None;
+                                    } else {
+                                        self.capturing_action = Some(action);
+                                    }
+                                }
+                                if keybindings.binding_for(action).is_some()
+                                    && ui
+                                        .small_button("✖")
+                                        .on_hover_text("Clear shortcut")
+                                        .clicked()
+                                {
+                                    keybindings.unbind(action);
+                                    let msg = format!("Unbound '{}'", action.label());
+                                    self.status_message = Some(msg.clone());
+                                    result.changed = true;
+                                    result.toast = Some(msg);
+                                }
+                            });
                             ui.end_row();
-                        });
+                        }
+                    });
+
+                ui.add_space(10.0);
+                egui::CollapsingHeader::new(RichText::new("Mouse & Additional Controls").strong())
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::Grid::new("additional_controls_grid")
+                            .num_columns(2)
+                            .spacing([16.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Click / Double-Click Viewport").monospace().strong());
+                                ui.label("Play / Pause · Toggle Fullscreen");
+                                ui.end_row();
+                                ui.label(RichText::new("Mouse Wheel (Viewport / Seekbar)").monospace().strong());
+                                ui.label("Volume (±5%) · Seek (±5s)");
+                                ui.end_row();
+                                ui.label(RichText::new("Middle Click Viewport").monospace().strong());
+                                ui.label("Toggle Audio Mute");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl+E / Ctrl+T / Ctrl+L / Ctrl+J").monospace().strong());
+                                ui.label("Effects · Jump Time · Playlist · Media Info");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl+Shift+M / Ctrl+V / Ctrl+Q").monospace().strong());
+                                ui.label("Mini-Player PiP · Open Clipboard · Quit");
+                                ui.end_row();
+                                ui.label(RichText::new("J/K (Shift+J) · G/H (Shift+G)").monospace().strong());
+                                ui.label("Audio Delay ±50ms · Subtitle Delay ±50ms");
+                                ui.end_row();
+                                ui.label(RichText::new("A · Z / Shift+Z · P / N · 1–6").monospace().strong());
+                                ui.label("Aspect Ratio · Zoom · Prev/Next · Reactions");
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(10.0);
+                ui.heading("Watch Party Chat Slash Commands");
+                ui.label(
+                    RichText::new("Type these commands into the chat bar to orchestrate watch parties:")
+                        .small()
+                        .italics()
+                        .color(Color32::from_rgb(148, 163, 184)),
+                );
+
+                egui::Grid::new("slash_commands_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 6.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("/seek <time>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Synchronize all peers to timestamp (e.g. /seek 01:23:45 or /seek 450s)");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/bookmark <label>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Save current timestamp bookmark with description");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/clip <duration_sec>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Share a highlight clip segment with party members");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/poll \"Question\" \"Opt1\" \"Opt2\"").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Create an interactive real-time vote poll card in chat");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/sync-status").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Print peer RTT, clock offset (θ), and PLL micro-steering health");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/kick | /ban | /unban <user>").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Host moderation: kick, ban (online/offline), or unban a peer");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/lock | /unlock").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Host moderation: lock or unlock room against new joiners");
+                        ui.end_row();
+
+                        ui.label(RichText::new("/export-chat [md|txt|jsonl|bookmarks]").monospace().strong().color(Color32::from_rgb(56, 189, 248)));
+                        ui.label("Export chat transcript or bookmark cue sheet to disk");
+                        ui.end_row();
+                    });
             });
 
         self.is_open = is_open;
+        if !self.is_open {
+            self.capturing_action = None;
+        }
+        result
     }
 }
 

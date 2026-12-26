@@ -443,7 +443,7 @@ fn test_sidebar_export_button_emits_slash_command() {
     let cmd = cmd_rx
         .try_recv()
         .expect("Clicking Export must send ExecuteSlashCommand");
-    assert_eq!(cmd, PlayerCommand::ExecuteSlashCommand("/export md".to_string()));
+    assert_eq!(cmd, PlayerCommand::ExecuteSlashCommand("/export-chat md".to_string()));
 }
 
 #[test]

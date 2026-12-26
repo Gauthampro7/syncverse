@@ -38,10 +38,10 @@ pub use controls::{
     VolumeControlState, SUPPORTED_SPEEDS,
 };
 pub use dialogs::{
-    AboutDialog, AudioConfigAction, AudioConfigDialog, AudioTrackItem, ConnectPartyDialog,
-    HostPartyDialog, PreferencesAction, PreferencesDialog, ShortcutsDialog, SubtitleConfigAction,
-    SubtitleConfigDialog, SubtitleTrackItem, VideoConfigAction, VideoConfigDialog,
-    VideoStreamMetadata,
+    egui_key_to_logical_key, AboutDialog, AudioConfigAction, AudioConfigDialog, AudioTrackItem,
+    ConnectPartyDialog, HostPartyDialog, PreferencesAction, PreferencesDialog, ShortcutsDialog,
+    ShortcutsDialogResult, SubtitleConfigAction, SubtitleConfigDialog, SubtitleTrackItem,
+    VideoConfigAction, VideoConfigDialog, VideoStreamMetadata,
 };
 pub use discord_rpc::{DiscordActivity, DiscordRichPresence};
 pub use drag_drop::{is_supported_media, DragDropHandler, SUPPORTED_EXTENSIONS};

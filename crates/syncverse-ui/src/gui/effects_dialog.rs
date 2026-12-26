@@ -5,7 +5,9 @@ use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, V
 use syncverse_codecs::audio::{
     AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, BAND_FREQUENCIES,
 };
-use crate::gui::video_effects::{VideoColorAdjustments, VideoScalingFilter};
+use crate::gui::video_effects::{
+    VideoColorAdjustments, VideoDeinterlaceMode, VideoScalingFilter,
+};
 
 /// Duration for displaying the subtle `"✓ Auto-enabled"` inline badge after dragging a slider.
 const AUTO_ENABLE_HINT_DURATION: Duration = Duration::from_secs(2);
@@ -366,7 +368,7 @@ impl EffectsDialog {
         let max_size = (screen.size() - Vec2::new(24.0, 24.0))
             .max(Vec2::splat(64.0))
             .min(screen.size());
-        let default_size = Vec2::new(560.0, 420.0).min(max_size);
+        let default_size = Vec2::new(560.0, 560.0).min(max_size);
         let default_pos = screen.center() - default_size * 0.5;
 
         Window::new("🎛 Effects and Adjustments")
@@ -1146,6 +1148,71 @@ impl EffectsDialog {
                                     }
                                     vid_changed = true;
                                 }
+                            });
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Geometry & Deinterlace")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(156, 163, 175)),
+                            );
+
+                            // Geometry transforms: Rotate 90° CW with live angle badge + Flip H / Flip V
+                            ui.horizontal_wrapped(|ui| {
+                                let rot_deg = self.video_adjustments.normalized_rotation();
+                                if ui
+                                    .button(format!("⟳ Rotate 90° CW ({rot_deg}°)"))
+                                    .on_hover_text(
+                                        "Rotate video 90° clockwise on the GPU (additive with container rotation)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.video_adjustments.rotate_cw_90();
+                                    vid_changed = true;
+                                }
+
+                                if ui
+                                    .checkbox(&mut self.video_adjustments.flip_horizontal, "Flip H")
+                                    .on_hover_text("Mirror video horizontally across the vertical center axis")
+                                    .changed()
+                                {
+                                    vid_changed = true;
+                                }
+
+                                if ui
+                                    .checkbox(&mut self.video_adjustments.flip_vertical, "Flip V")
+                                    .on_hover_text("Mirror video vertically across the horizontal center axis")
+                                    .changed()
+                                {
+                                    vid_changed = true;
+                                }
+                            });
+
+                            // GPU Deinterlacing selector (Off / Bob Spatial)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Deinterlace:")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let current_deint = self.video_adjustments.deinterlace;
+                                ComboBox::from_id_salt("effects_video_deinterlace_mode")
+                                    .selected_text(current_deint.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in VideoDeinterlaceMode::ALL {
+                                            let selected =
+                                                self.video_adjustments.deinterlace == mode;
+                                            if ui
+                                                .selectable_label(selected, mode.label())
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                self.video_adjustments.deinterlace = mode;
+                                                vid_changed = true;
+                                            }
+                                        }
+                                    });
                             });
                         });
 

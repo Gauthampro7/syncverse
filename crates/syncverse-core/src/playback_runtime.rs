@@ -17,12 +17,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use syncverse_chat::{
     commands::{
         parse_clip_frame_accurate, parse_dj_command, parse_export_command,
-        parse_poll_close_command, parse_transfer_host_command, parse_vote_command, DjCommand,
+        parse_moderation_or_export_command, parse_poll_close_command, parse_transfer_host_command,
+        parse_vote_command, DjCommand, ModerationOrExportCommand,
     },
-    format_help, format_sync_status_report, format_timecode, ActivePoll, BookmarkEntry,
-    ChatDeduplicator, ChatError, ChatLogStorage, ChatRecord, ChatStore, ClearReport,
-    DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement, SearchResult,
-    SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
+    export_chat_to_path, format_help, format_sync_status_report, format_timecode, ActivePoll,
+    BookmarkEntry, ChatDeduplicator, ChatError, ChatExportFormat, ChatLogStorage, ChatRecord,
+    ChatStore, ClearReport, DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement,
+    SearchResult, SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
@@ -47,12 +48,15 @@ use syncverse_demux::{
     is_network_stream_url, validate_stream_url, DemuxPacket, Demuxer, ReplayGainTags, TrackInfo,
     TrackType, UniversalDemuxer,
 };
-use syncverse_sync::client::{ClientConnectionState, ConnectFailReason, ConnectionEvent};
+use syncverse_sync::client::{
+    ClientConnectionState, CloseReason, ConnectFailReason, ConnectionEvent,
+};
 use syncverse_sync::migration::{
     elect_next_host, HostCandidate, HostMigrationPlan, HostMigrationReason,
     MigrationTimelineSnapshot,
 };
 use syncverse_sync::nat::KeepAlive;
+use syncverse_sync::wire::{HelloStatus, ModerationAction};
 use syncverse_sync::{
     bind_dual_stack_udp, probe_failure, room_token_from_room, spawn_upnp_mapping, ClientNode,
     HostServer, MediaFingerprint, NatMapping, NatMux, PacketPayload, PeerControlAction,
@@ -3958,6 +3962,7 @@ fn run_playback_worker_core(
     let mut relay_dns_gen: u64 = 0;
     let mut relay_dns_in_flight: bool = false;
     let mut last_emitted_host_locked: bool = false;
+    let mut last_emitted_room_locked: bool = false;
     let mut host_playlist_version: u64 = 0;
     let mut local_playlist_items: Vec<(String, u64, [u8; 32])> = Vec::new();
     let mut audio_output_mode = AudioOutputMode::default();
@@ -5294,6 +5299,273 @@ fn run_playback_worker_core(
                     let media_ms = clock.current_pts(now).max(0.0) as u64;
                     let trimmed_cmd = text.trim();
 
+                    // Watch-party moderation (`/kick`, `/ban`, `/unban`, `/lock`, `/unlock`)
+                    // and rich chat export (`/export-chat [md|txt|jsonl|bookmarks]`)
+                    if let Some(mod_export_res) = parse_moderation_or_export_command(trimmed_cmd) {
+                        match mod_export_res {
+                            Ok(ModerationOrExportCommand::Kick { target, reason }) => {
+                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                    let reason_str = reason.as_deref().unwrap_or("");
+                                    if let Some((_cid, kicked_name)) =
+                                        server.kick_peer(&target, reason_str)
+                                    {
+                                        let msg = match reason.as_deref() {
+                                            Some(r) if !r.trim().is_empty() => {
+                                                format!("👢 Kicked {kicked_name} ({})", r.trim())
+                                            }
+                                            _ => format!("👢 Kicked {kicked_name}"),
+                                        };
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg = format!("❌ Peer '{target}' not found in room.");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                } else {
+                                    let msg = "❌ Only the room host can kick participants.";
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.to_string(),
+                                        timestamp: now,
+                                    });
+                                    let rec =
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, msg);
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                            }
+                            Ok(ModerationOrExportCommand::Ban { target, reason }) => {
+                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                    let reason_str = reason.as_deref().unwrap_or("");
+                                    if let Some((_cid, banned_name)) =
+                                        server.ban_peer(&target, reason_str)
+                                    {
+                                        let msg = match reason.as_deref() {
+                                            Some(r) if !r.trim().is_empty() => {
+                                                format!("🔨 Banned {banned_name} ({})", r.trim())
+                                            }
+                                            _ => format!("🔨 Banned {banned_name}"),
+                                        };
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else if server.ban_username(&target) {
+                                        let msg = match reason.as_deref() {
+                                            Some(r) if !r.trim().is_empty() => format!(
+                                                "🔨 Banned offline user '{target}' ({})",
+                                                r.trim()
+                                            ),
+                                            _ => format!("🔨 Banned offline user '{target}'"),
+                                        };
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg = format!(
+                                            "ℹ️ User '{target}' is already banned or invalid."
+                                        );
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                } else {
+                                    let msg = "❌ Only the room host can ban participants.";
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.to_string(),
+                                        timestamp: now,
+                                    });
+                                    let rec =
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, msg);
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                            }
+                            Ok(ModerationOrExportCommand::Unban { target }) => {
+                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                    if server.unban_peer(&target) {
+                                        let msg = format!("✅ Unbanned '{target}'");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        broadcast_chat_announcement(
+                                            &msg,
+                                            now,
+                                            &clock,
+                                            &mut party_role,
+                                            &event_tx,
+                                        );
+                                    } else {
+                                        let msg =
+                                            format!("ℹ️ No active ban found for '{target}'.");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                } else {
+                                    let msg = "❌ Only the room host can unban participants.";
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.to_string(),
+                                        timestamp: now,
+                                    });
+                                    let rec =
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, msg);
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                            }
+                            Ok(ModerationOrExportCommand::RoomLock { locked }) => {
+                                if let WatchPartyRole::Host { server, .. } = &mut party_role {
+                                    server.set_room_locked(locked);
+                                    last_emitted_room_locked = locked;
+                                    let _ = event_tx.send(UiEvent::RoomLockChanged(locked));
+                                    let msg = if locked {
+                                        "🔐 Room locked: new joiners blocked"
+                                    } else {
+                                        "🔓 Room unlocked: new joiners allowed"
+                                    };
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.to_string(),
+                                        timestamp: now,
+                                    });
+                                    broadcast_chat_announcement(
+                                        msg,
+                                        now,
+                                        &clock,
+                                        &mut party_role,
+                                        &event_tx,
+                                    );
+                                } else {
+                                    let msg =
+                                        "❌ Only the room host can lock or unlock the room.";
+                                    let _ = event_tx.send(UiEvent::HudNotification {
+                                        text: msg.to_string(),
+                                        timestamp: now,
+                                    });
+                                    let rec =
+                                        RoomAnnouncement::create_record(wall_ms, media_ms, msg);
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
+                            }
+                            Ok(ModerationOrExportCommand::ExportChat { format }) => {
+                                let export_dir = user_dirs
+                                    .as_ref()
+                                    .map(|d| d.state.clone())
+                                    .unwrap_or_else(std::env::temp_dir);
+                                let _ = std::fs::create_dir_all(&export_dir);
+                                let epoch_secs = wall_ms / 1000;
+                                let ext = format.extension();
+                                let export_path =
+                                    export_dir.join(format!("syncverse_chat_{epoch_secs}.{ext}"));
+                                let room_title = match &party_role {
+                                    WatchPartyRole::Host { _room, .. }
+                                    | WatchPartyRole::Client { _room, .. } => Some(_room.as_str()),
+                                    WatchPartyRole::None => None,
+                                };
+                                let title_for_export =
+                                    if format == ChatExportFormat::BookmarksCueSheet {
+                                        current_file_name.as_deref().or(room_title)
+                                    } else {
+                                        room_title
+                                    };
+                                match export_chat_to_path(
+                                    &export_path,
+                                    chat_store.records(),
+                                    format,
+                                    title_for_export,
+                                    |_| String::new(),
+                                ) {
+                                    Ok(count) => {
+                                        let noun = if format == ChatExportFormat::BookmarksCueSheet
+                                        {
+                                            if count == 1 {
+                                                "bookmark"
+                                            } else {
+                                                "bookmarks"
+                                            }
+                                        } else if count == 1 {
+                                            "record"
+                                        } else {
+                                            "records"
+                                        };
+                                        let msg = format!(
+                                            "💾 Exported {count} {noun} to {}",
+                                            export_path.display()
+                                        );
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                    Err(err) => {
+                                        let err_msg = format!("❌ Chat export failed: {err}");
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: err_msg.clone(),
+                                            timestamp: now,
+                                        });
+                                        let rec = RoomAnnouncement::create_record(
+                                            wall_ms, media_ms, &err_msg,
+                                        );
+                                        let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let err_msg = format!("❌ Command Error: {err}");
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: err_msg.clone(),
+                                    timestamp: now,
+                                });
+                                let rec =
+                                    RoomAnnouncement::create_record(wall_ms, media_ms, &err_msg);
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            }
+                        }
+                        continue;
+                    }
+
                     // Local chat transcript export via `/export [md|json]`
                     if let Some(export_res) = parse_export_command(trimmed_cmd) {
                         match export_res {
@@ -6339,6 +6611,8 @@ fn run_playback_worker_core(
                             )]));
                             last_emitted_host_locked = false;
                             let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                            last_emitted_room_locked = false;
+                            let _ = event_tx.send(UiEvent::RoomLockChanged(false));
 
                             let wall_ms = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -6611,6 +6885,8 @@ fn run_playback_worker_core(
                     nat_mux = None;
                     last_emitted_host_locked = false;
                     let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                    last_emitted_room_locked = false;
+                    let _ = event_tx.send(UiEvent::RoomLockChanged(false));
                     let _ = event_tx.send(UiEvent::SharedPlaylistUpdated(Vec::new()));
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
                     let disconnect_now = Instant::now();
@@ -7260,6 +7536,8 @@ fn run_playback_worker_core(
                             ]));
                             last_emitted_host_locked = false;
                             let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                            last_emitted_room_locked = false;
+                            let _ = event_tx.send(UiEvent::RoomLockChanged(false));
 
                             let room_for_relay = dns_res.room.clone();
                             party_role = WatchPartyRole::Client {
@@ -8094,9 +8372,91 @@ fn run_playback_worker_core(
                 // Drain departed peers reported by host Bye/RoomState
                 let _ = client.poll_departed_peers();
 
-                // Process WP3 client connection state machine events
+                // Process WP3 client connection state machine events & host moderation notices
                 let now_conn = Instant::now();
                 let mut reset_party_to_none = false;
+                let mut moderation_disconnect_announced = false;
+
+                for notice in client.poll_moderation_notices() {
+                    did_work = true;
+                    let mod_wall_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let mod_media_ms = clock.current_pts(now_conn).max(0.0) as u64;
+                    match notice.action {
+                        ModerationAction::RoomLocked => {
+                            if !last_emitted_room_locked {
+                                last_emitted_room_locked = true;
+                                let _ = event_tx.send(UiEvent::RoomLockChanged(true));
+                            }
+                            let msg = "🔐 Host locked the room against new joiners";
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.to_string(),
+                                timestamp: now_conn,
+                            });
+                            let rec =
+                                RoomAnnouncement::create_record(mod_wall_ms, mod_media_ms, msg);
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                        }
+                        ModerationAction::RoomUnlocked => {
+                            if last_emitted_room_locked {
+                                last_emitted_room_locked = false;
+                                let _ = event_tx.send(UiEvent::RoomLockChanged(false));
+                            }
+                            let msg = "🔓 Host unlocked the room";
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.to_string(),
+                                timestamp: now_conn,
+                            });
+                            let rec =
+                                RoomAnnouncement::create_record(mod_wall_ms, mod_media_ms, msg);
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                        }
+                        ModerationAction::Kicked => {
+                            let reason_trim = notice.reason.trim();
+                            let msg = if reason_trim.is_empty() {
+                                "👢 You were kicked from the room by the host.".to_string()
+                            } else {
+                                format!("👢 You were kicked by the host: {reason_trim}")
+                            };
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.clone(),
+                                timestamp: now_conn,
+                            });
+                            let rec =
+                                RoomAnnouncement::create_record(mod_wall_ms, mod_media_ms, &msg);
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Closed,
+                            });
+                            moderation_disconnect_announced = true;
+                            reset_party_to_none = true;
+                        }
+                        ModerationAction::Banned => {
+                            let reason_trim = notice.reason.trim();
+                            let msg = if reason_trim.is_empty() {
+                                "🔨 You were banned from the room by the host.".to_string()
+                            } else {
+                                format!("🔨 You were banned by the host: {reason_trim}")
+                            };
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: msg.clone(),
+                                timestamp: now_conn,
+                            });
+                            let rec =
+                                RoomAnnouncement::create_record(mod_wall_ms, mod_media_ms, &msg);
+                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                            let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                state: PartyConnectionState::Failed {
+                                    reason: PartyFailReason::Banned,
+                                },
+                            });
+                            moderation_disconnect_announced = true;
+                            reset_party_to_none = true;
+                        }
+                    }
+                }
                 struct PendingHostPromotion {
                     client_local_port: Option<u16>,
                     fallback_host_port: u16,
@@ -8354,33 +8714,87 @@ fn run_playback_worker_core(
                                     state: PartyConnectionState::Connecting,
                                 });
                             } else {
-                                let reason = match r {
-                                    ConnectFailReason::Timeout => PartyFailReason::HandshakeTimeout,
-                                    ConnectFailReason::AuthFailed => PartyFailReason::AuthFailed,
-                                    ConnectFailReason::HostFull => PartyFailReason::HostFull,
-                                    ConnectFailReason::VersionUnsupported => {
-                                        PartyFailReason::VersionUnsupported
-                                    }
-                                    ConnectFailReason::HostLost => PartyFailReason::HostLost,
+                                let reason = match client.last_hello_reject_status() {
+                                    Some(HelloStatus::Banned) => PartyFailReason::Banned,
+                                    Some(HelloStatus::RoomLocked) => PartyFailReason::RoomLocked,
+                                    _ => match r {
+                                        ConnectFailReason::Timeout => {
+                                            PartyFailReason::HandshakeTimeout
+                                        }
+                                        ConnectFailReason::AuthFailed => {
+                                            PartyFailReason::AuthFailed
+                                        }
+                                        ConnectFailReason::HostFull => PartyFailReason::HostFull,
+                                        ConnectFailReason::VersionUnsupported => {
+                                            PartyFailReason::VersionUnsupported
+                                        }
+                                        ConnectFailReason::HostLost => PartyFailReason::HostLost,
+                                    },
                                 };
+                                let fail_msg = format!("Watch party failed: {reason}");
                                 let _ = event_tx.send(UiEvent::HudNotification {
-                                    text: format!("Watch party failed: {reason}"),
+                                    text: fail_msg.clone(),
                                     timestamp: now_conn,
                                 });
+                                if matches!(
+                                    reason,
+                                    PartyFailReason::Banned | PartyFailReason::RoomLocked
+                                ) {
+                                    let wall_ms = SystemTime::now()
+                                        .duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    let rec = RoomAnnouncement::create_record(
+                                        wall_ms,
+                                        clock.current_pts(now_conn).max(0.0) as u64,
+                                        &fail_msg,
+                                    );
+                                    let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                }
                                 let _ = event_tx.send(UiEvent::PartyConnectionState {
                                     state: PartyConnectionState::Failed { reason },
                                 });
                                 reset_party_to_none = true;
                             }
                         }
-                        ConnectionEvent::StateChanged(ClientConnectionState::Closed(_)) => {
-                            let _ = event_tx.send(UiEvent::HudNotification {
-                                text: "Host closed the room".to_string(),
-                                timestamp: now_conn,
-                            });
-                            let _ = event_tx.send(UiEvent::PartyConnectionState {
-                                state: PartyConnectionState::Closed,
-                            });
+                        ConnectionEvent::StateChanged(ClientConnectionState::Closed(
+                            close_reason,
+                        )) => {
+                            if !moderation_disconnect_announced {
+                                match close_reason {
+                                    CloseReason::Kicked => {
+                                        let msg = "👢 You were kicked from the room by the host.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now_conn,
+                                        });
+                                        let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                            state: PartyConnectionState::Closed,
+                                        });
+                                    }
+                                    CloseReason::Banned => {
+                                        let msg = "🔨 You were banned from the room by the host.";
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: msg.to_string(),
+                                            timestamp: now_conn,
+                                        });
+                                        let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                            state: PartyConnectionState::Failed {
+                                                reason: PartyFailReason::Banned,
+                                            },
+                                        });
+                                    }
+                                    CloseReason::HostClosed | CloseReason::LocalLeave => {
+                                        let _ = event_tx.send(UiEvent::HudNotification {
+                                            text: "Host closed the room".to_string(),
+                                            timestamp: now_conn,
+                                        });
+                                        let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                            state: PartyConnectionState::Closed,
+                                        });
+                                    }
+                                }
+                            }
                             reset_party_to_none = true;
                         }
                         ConnectionEvent::StateChanged(ClientConnectionState::Idle) => {}
@@ -8643,6 +9057,8 @@ fn run_playback_worker_core(
                     relay_fallback_requested.store(false, Ordering::Release);
                     last_emitted_host_locked = false;
                     let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                    last_emitted_room_locked = false;
+                    let _ = event_tx.send(UiEvent::RoomLockChanged(false));
                     let _ = event_tx.send(UiEvent::SharedPlaylistUpdated(Vec::new()));
                     // Restore nominal playback speed (clears any active client PLL micro-speed like 1.035x).
                     let disconnect_now = Instant::now();
@@ -8785,11 +9201,16 @@ fn run_playback_worker_core(
                     });
                 }
 
-                // Propagate Host DJ-lock state transitions to the sidebar UI.
+                // Propagate Host DJ-lock & Room-lock state transitions to the sidebar UI.
                 let host_locked_now = client.is_host_locked();
                 if host_locked_now != last_emitted_host_locked {
                     last_emitted_host_locked = host_locked_now;
                     let _ = event_tx.send(UiEvent::HostLockChanged(host_locked_now));
+                }
+                let room_locked_now = client.is_room_locked();
+                if room_locked_now != last_emitted_room_locked {
+                    last_emitted_room_locked = room_locked_now;
+                    let _ = event_tx.send(UiEvent::RoomLockChanged(room_locked_now));
                 }
 
                 // Process synchronized shared playlist queue (`0x0F`) updates from Host.

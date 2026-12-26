@@ -108,6 +108,12 @@ pub enum PartyFailReason {
     /// The host stopped responding after a successful connection and retries ran out.
     #[error("host lost")]
     HostLost,
+    /// The host has banned this peer's username or IP address from the room.
+    #[error("you are banned from this room")]
+    Banned,
+    /// The host has locked the room against new joiners.
+    #[error("room is locked by host")]
+    RoomLocked,
     /// Local socket error (OS error description).
     #[error("socket error: {0}")]
     Socket(String),
@@ -277,6 +283,8 @@ pub enum UiEvent {
     AudioOutputDevicesDiscovered(Vec<String>),
     /// Host DJ-lock (host-only playback control) state changed for the active watch-party room.
     HostLockChanged(bool),
+    /// Host room-lock state changed (`true` = locked against new joiners, `false` = unlocked).
+    RoomLockChanged(bool),
     /// Shared watch-party room playlist queue (`0x0F`) updated from the host.
     ///
     /// Each tuple is `(title, duration_ms, found_locally)`.

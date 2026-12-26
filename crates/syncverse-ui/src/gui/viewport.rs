@@ -12,8 +12,8 @@ use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
 use syncverse_codecs::{VideoColorimetry, VideoFramePlanar, VideoFrameRGBA};
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 use crate::gui::gpu_video::{
-    convert_planar_frame_cpu, normalize_rotation_degrees, paint_rotated_texture, GpuVideoPresenter,
-    ToneMapOperator,
+    convert_planar_frame_cpu, normalize_rotation_degrees, paint_transformed_texture,
+    GpuVideoPresenter, ToneMapOperator,
 };
 use crate::gui::video_effects::VideoColorAdjustments;
 use crate::overlay::TransportGlyph;
@@ -1087,9 +1087,17 @@ impl VideoViewport {
         self.rotation_degrees
     }
 
+    /// Returns the combined clockwise display rotation (`0`, `90`, `180`, or `270`) merging
+    /// container metadata rotation with user-configured `video_adjustments.user_rotation_degrees`.
+    #[inline]
+    pub fn effective_rotation_degrees(&self) -> i32 {
+        let container_rot = normalize_rotation_degrees(self.rotation_degrees) as u16;
+        i32::from(self.video_adjustments.effective_rotation(container_rot))
+    }
+
     /// Returns the effective display dimensions `(display_w, display_h)` after applying
     /// `sample_aspect_ratio` (`display_w = frame_w * sar_num / sar_den`) and swapping
-    /// width/height when `rotation_degrees` is `90` or `270`.
+    /// width/height when effective rotation (`container + user`) is `90` or `270`.
     pub fn effective_display_dimensions(&self) -> (f32, f32) {
         if self.video_width == 0 || self.video_height == 0 {
             return (0.0, 0.0);
@@ -1100,7 +1108,8 @@ impl VideoViewport {
         };
         let display_w = (self.video_width as f64 * sar_num / sar_den) as f32;
         let display_h = self.video_height as f32;
-        if self.rotation_degrees == 90 || self.rotation_degrees == 270 {
+        let eff_rot = self.effective_rotation_degrees();
+        if eff_rot == 90 || eff_rot == 270 {
             (display_h, display_w)
         } else {
             (display_w, display_h)
@@ -1335,7 +1344,15 @@ impl VideoViewport {
                     );
                 } else if let Some(ref texture) = self.texture {
                     let painter = ui.painter().with_clip_rect(rect);
-                    paint_rotated_texture(&painter, texture.id(), v_rect, self.rotation_degrees);
+                    let eff_rot = self.effective_rotation_degrees();
+                    paint_transformed_texture(
+                        &painter,
+                        texture.id(),
+                        v_rect,
+                        eff_rot,
+                        self.video_adjustments.flip_horizontal,
+                        self.video_adjustments.flip_vertical,
+                    );
                 }
                 if let Some(ref bmp) = self.bitmap_subtitle {
                     let view = bmp.as_view(self.bitmap_subtitle_generation);

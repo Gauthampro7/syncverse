@@ -303,6 +303,8 @@ pub struct SidebarState {
     pub voted_poll_option: Option<usize>,
     /// True when Host DJ Mode is active (playback controls locked to the room host).
     pub host_locked: bool,
+    /// True when the Host has locked the room against new joiners (`/lock`).
+    pub room_locked: bool,
     /// Shared room playlist queue items: `(title, duration_ms, found_locally)`.
     pub shared_queue_items: Vec<(String, u64, bool)>,
 }
@@ -343,6 +345,7 @@ impl Default for SidebarState {
             media_mismatch_warning: None,
             voted_poll_option: None,
             host_locked: false,
+            room_locked: false,
             shared_queue_items: Vec::new(),
         }
     }
@@ -646,6 +649,8 @@ impl SidebarState {
                                 let _ = command_tx.send(PlayerCommand::DisconnectParty);
                                 self.party_connection_state = None;
                                 self.active_invite_link = None;
+                                self.host_locked = false;
+                                self.room_locked = false;
                                 self.members = vec![RoomMember::new(
                                     self.local_username.clone(),
                                     true,
@@ -655,8 +660,8 @@ impl SidebarState {
                             }
                         });
 
-                        // DJ Mode indicator pill & Host Lock/Unlock Controls toggle
-                        if self.host_locked || is_host {
+                        // DJ Mode & Room Lock badges + Host 1-click toggles
+                        if self.host_locked || self.room_locked || is_host {
                             ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
                                 if self.host_locked {
@@ -671,6 +676,21 @@ impl SidebarState {
                                                     .small()
                                                     .strong()
                                                     .color(Color32::from_rgb(251, 191, 36)),
+                                            );
+                                        });
+                                }
+                                if self.room_locked {
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 38))
+                                        .stroke(Stroke::new(1.0, Color32::from_rgb(248, 113, 113)))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("🔐 Room Locked")
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::from_rgb(252, 165, 165)),
                                             );
                                         });
                                 }
@@ -696,6 +716,31 @@ impl SidebarState {
                                         let _ = command_tx.send(
                                             PlayerCommand::ExecuteSlashCommand(
                                                 slash_cmd.to_string(),
+                                            ),
+                                        );
+                                    }
+
+                                    let (lock_label, lock_cmd, lock_tip) = if self.room_locked {
+                                        (
+                                            "🔓 Unlock Room",
+                                            "/unlock",
+                                            "Unlock the room so new participants can join",
+                                        )
+                                    } else {
+                                        (
+                                            "🔐 Lock Room",
+                                            "/lock",
+                                            "Lock the room against new joiners",
+                                        )
+                                    };
+                                    if ui
+                                        .small_button(lock_label)
+                                        .on_hover_text(lock_tip)
+                                        .clicked()
+                                    {
+                                        let _ = command_tx.send(
+                                            PlayerCommand::ExecuteSlashCommand(
+                                                lock_cmd.to_string(),
                                             ),
                                         );
                                     }
@@ -802,12 +847,13 @@ impl SidebarState {
                     }
                 }
                 if ui
-                    .small_button("⬇ Export")
-                    .on_hover_text("Export chat transcript to Markdown")
+                    .small_button("💾 Export Chat")
+                    .on_hover_text("Export chat transcript to Markdown (/export-chat md)")
                     .clicked()
                 {
-                    let _ = command_tx
-                        .send(PlayerCommand::ExecuteSlashCommand("/export md".to_string()));
+                    let _ = command_tx.send(PlayerCommand::ExecuteSlashCommand(
+                        "/export-chat md".to_string(),
+                    ));
                 }
             });
         });
