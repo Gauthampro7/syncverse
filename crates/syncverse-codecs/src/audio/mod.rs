@@ -3,6 +3,7 @@
 pub mod decoder;
 pub mod dsp;
 pub mod equalizer;
+pub mod leveler;
 pub mod opus;
 pub mod pcm;
 pub mod resampler;
@@ -20,6 +21,9 @@ pub use dsp::{
 };
 pub use equalizer::{
     AudioEqualizer10Band, AudioEqualizerConfig, EqualizerPreset, BAND_FREQUENCIES,
+};
+pub use leveler::{
+    DynamicLoudnessLeveler, LoudnessTarget, MAX_BOOST_DB, MAX_CUT_DB, NOISE_GATE_LUFS,
 };
 pub use opus::{unpack_opus_packet, OpusBandwidth, OpusMode, OpusToc};
 pub use pcm::{unpack_pcm, PcmFormat};
