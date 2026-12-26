@@ -34,6 +34,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.7.0" date="2026-12-26">
+      <description>
+        <p>
+          Syncverse v1.7.0 adds a zero-allocation 512-point FFT audio spectrum
+          visualizer behind album art, zero-config LAN watch-party auto-discovery
+          (SVLAN1), a VS Code/mpv-style fuzzy Command Palette (Ctrl+K), a
+          pure-Rust 4x4 PNG contact sheet exporter, and expanded adversarial
+          fuzz hardening.
+        </p>
+      </description>
+    </release>
     <release version="1.6.0" date="2026-12-26">
       <description>
         <p>
