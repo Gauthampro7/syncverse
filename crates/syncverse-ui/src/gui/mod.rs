@@ -20,6 +20,7 @@ pub mod mpris;
 pub mod playlist;
 pub mod reactions;
 pub mod recent_files;
+pub mod recent_rooms;
 pub mod sidebar;
 pub mod stream_bookmarks;
 pub mod subtitle_overlay;
@@ -74,6 +75,7 @@ pub use playlist::{
 };
 pub use reactions::{ReactionParticle, ReactionSystem, REACTION_PRESETS};
 pub use recent_files::RecentFilesManager;
+pub use recent_rooms::{RecentRoom, RecentRoomStore, MAX_RECENT_ROOMS};
 pub use sidebar::{
     evaluate_file_match, evaluate_file_match_with_hash, format_duration_hms, FileMatchStatus,
     RoomMember, SidebarState,
