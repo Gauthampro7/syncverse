@@ -45,9 +45,14 @@ fn make_temp_dir(prefix: &str) -> TempPathGuard {
     TempPathGuard(dir)
 }
 
-fn find_free_udp_port() -> u16 {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP socket");
-    sock.local_addr().unwrap().port()
+fn probe_dual_stack_ephemeral_port() -> u16 {
+    let server = syncverse_sync::HostServer::bind_dual_stack(0)
+        .expect("bind dual-stack ephemeral UDP socket");
+    server
+        .socket()
+        .local_addr()
+        .expect("read ephemeral local_addr")
+        .port()
 }
 
 fn has_ffmpeg_cli() -> bool {
@@ -564,8 +569,6 @@ fn test_wave2_subtitles_mov_text_ass_buffering_and_autoselect() {
 }
 
 fn run_encrypted_party_sync_case(connect_addr_prefix: &str) {
-    let port = find_free_udp_port();
-    let connect_addr = format!("{}:{}", connect_addr_prefix, port);
     let running = Arc::new(AtomicBool::new(true));
 
     let (host_cmd_tx, host_cmd_rx) = channel::<PlayerCommand>();
@@ -618,20 +621,53 @@ fn run_encrypted_party_sync_case(connect_addr_prefix: &str) {
         })
     };
 
-    // Host opens room with encryption
-    host_cmd_tx
-        .send(PlayerCommand::HostParty {
-            port,
-            room: "wave2-encrypted-room".to_string(),
-            username: "AliceHost".to_string(),
-            password: Some("wave2-passphrase".to_string()),
-            enable_upnp: false,
-        })
-        .unwrap();
+    // Host opens room with encryption using OS-assigned dual-stack ephemeral port
+    // and bounded retry to eliminate transient AddrInUse bind-drop-rebind races.
+    let mut bound_port: Option<u16> = None;
+    for _attempt in 0..8 {
+        let candidate_port = probe_dual_stack_ephemeral_port();
+        host_cmd_tx
+            .send(PlayerCommand::HostParty {
+                port: candidate_port,
+                room: "wave2-encrypted-room".to_string(),
+                username: "AliceHost".to_string(),
+                password: Some("wave2-passphrase".to_string()),
+                enable_upnp: false,
+            })
+            .unwrap();
+
+        let bind_deadline = Instant::now() + Duration::from_millis(400);
+        let mut host_ready = false;
+        while Instant::now() < bind_deadline {
+            if let Ok(UiEvent::RoomMembersUpdated(members)) =
+                host_event_rx.recv_timeout(Duration::from_millis(5))
+            {
+                if members.iter().any(|m| m.username == "AliceHost") {
+                    host_ready = true;
+                    break;
+                }
+            }
+        }
+        if host_ready {
+            bound_port = Some(candidate_port);
+            break;
+        }
+    }
+    let port = bound_port.expect("Host failed to bind dual-stack ephemeral UDP port after retries");
+    let connect_addr = format!("{}:{}", connect_addr_prefix, port);
+
     host_cmd_tx.send(PlayerCommand::SetForcePlay(true)).unwrap();
     client_cmd_tx.send(PlayerCommand::SetForcePlay(true)).unwrap();
     host_cmd_tx.send(PlayerCommand::Seek(12_000)).unwrap();
-    thread::sleep(Duration::from_millis(60));
+
+    // Event-driven wait until host clock reflects the 12_000ms seek before client connects.
+    let seek_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < seek_deadline {
+        if host_clock.current_pts(Instant::now()) >= 11_500.0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
 
     let connect_start = Instant::now();
     client_cmd_tx
