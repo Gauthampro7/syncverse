@@ -348,6 +348,12 @@ impl VideoTextureBuffer {
         }
     }
 
+    /// Returns the most recently unpacked tightly-packed RGBA scratch buffer, if populated.
+    #[inline]
+    pub fn packed_slice(&self) -> &[u8] {
+        &self.packed_rgba
+    }
+
     /// Returns a packed RGBA byte slice, unpacking row padding if stride exceeds `width * 4`.
     pub fn prepare<'a>(&'a mut self, frame: &'a VideoFrameRGBA) -> &'a [u8] {
         self.prepare_with_adjustments(frame, &VideoColorAdjustments::default())
@@ -490,6 +496,7 @@ pub struct VideoViewport {
     pending_planar_frame: Option<VideoFramePlanar>,
     current_pts_ms: Option<u64>,
     last_uploaded_generation: Option<u64>,
+    frame_seq: u64,
     video_width: u32,
     video_height: u32,
     sample_aspect_ratio: (u32, u32),
@@ -531,6 +538,7 @@ impl VideoViewport {
             pending_planar_frame: None,
             current_pts_ms: None,
             last_uploaded_generation: None,
+            frame_seq: 0,
             video_width: 0,
             video_height: 0,
             sample_aspect_ratio: (1, 1),
@@ -769,6 +777,40 @@ impl VideoViewport {
         self.planar_frame.as_ref()
     }
 
+    /// Returns the most recently uploaded packed RGBA video frame, if any.
+    pub fn last_rgba_frame(&self) -> Option<&VideoFrameRGBA> {
+        self.last_frame.as_ref()
+    }
+
+    /// Returns the monotonic sequence counter incremented on every newly uploaded frame or reset.
+    ///
+    /// Used by the zero-allocation video histogram HUD to analyze each presented frame at most once.
+    #[inline]
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq
+    }
+
+    /// Analyzes the currently presented planar or RGBA video frame into `hist` with zero heap
+    /// allocations, clearing `hist` if no frame is currently loaded.
+    pub fn analyze_active_frame_histogram(&self, hist: &mut crate::histogram::VideoHistogram) {
+        if let Some(ref planar) = self.planar_frame {
+            hist.analyze_planar(planar);
+        } else if let Some(ref rgba) = self.last_frame {
+            let row_bytes = (rgba.width as usize).saturating_mul(4);
+            let expected = row_bytes.saturating_mul(rgba.height as usize);
+            let slice = if rgba.stride == row_bytes && rgba.data.len() >= expected {
+                rgba.data.as_slice()
+            } else if self.texture_buffer.packed_slice().len() >= expected {
+                self.texture_buffer.packed_slice()
+            } else {
+                rgba.data.as_slice()
+            };
+            hist.analyze_rgba(rgba.width, rgba.height, slice);
+        } else {
+            hist.clear();
+        }
+    }
+
     /// Returns the [`VideoColorimetry`] metadata of the active planar frame, if any.
     pub fn current_colorimetry(&self) -> Option<VideoColorimetry> {
         self.planar_frame.as_ref().map(|f| f.colorimetry)
@@ -807,6 +849,7 @@ impl VideoViewport {
         self.planar_frame = Some(frame);
         self.texture = None;
         self.last_frame = None;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     /// Uploads a planar YUV/NV12/P010LE frame alongside an `egui::Context`, eagerly preparing
@@ -1090,6 +1133,7 @@ impl VideoViewport {
         self.recent_upload_times.clear();
         self.dropped_frames = 0;
         self.clear_bitmap_subtitle();
+        self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     /// Returns the cumulative count of late video frames dropped during presentation pacing.
@@ -1162,6 +1206,7 @@ impl VideoViewport {
             self.gpu_presenter.reset();
         }
         self.last_frame = Some(frame);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
     }
 
     /// Uploads frame RGBA data to the `egui::TextureHandle`.

@@ -336,6 +336,33 @@ impl FileDialogManager {
         Some(path)
     }
 
+    /// Opens the native system save file dialog to choose the output path for an exported
+    /// Markdown file (`.md`) such as a media bookmarks jump sheet and remembers the last directory.
+    pub fn pick_save_markdown_file(&mut self, default_filename: &str) -> Option<PathBuf> {
+        let trimmed = default_filename.trim();
+        let file_name = if trimmed.is_empty() {
+            "bookmarks.md".to_string()
+        } else if trimmed.to_ascii_lowercase().ends_with(".md") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.md")
+        };
+
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Export Media Bookmarks (Markdown) — Syncverse")
+            .set_file_name(&file_name)
+            .add_filter("Markdown (*.md)", &["md"])
+            .add_filter("All Files (*)", &["*"]);
+
+        if let Some(ref dir) = self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.save_file()?;
+        self.record_path_dir(&path);
+        Some(path)
+    }
+
     /// Polls for completed file dialog result without blocking.
     ///
     /// Returns `Some(FileDialogResult)` when dialog completes with selection, or `None` if pending/dismissed.

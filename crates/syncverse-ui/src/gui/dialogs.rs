@@ -6,11 +6,15 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, RichText, Vec2};
 use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
+use syncverse_common::{
+    build_unified_timeline, format_hms_timestamp, ChapterCategory, MediaBookmark, TimelineEntryKind,
+};
 use syncverse_sync::invite::{InviteError, RoomInvite, INVITE_SCHEME};
 use syncverse_sync::{DiscoveredLanRoom, LanRoomScanner, LAN_DISCOVERY_PORT};
 
 use crate::command::PlayerCommand;
 use crate::gui::aspect_ratio::AspectRatioOverride;
+use crate::gui::recent_rooms::RecentRoomStore;
 use crate::gui::sidebar::{RoomMember, SidebarState};
 use crate::gui::theme::CopyFeedback;
 
@@ -809,17 +813,35 @@ impl ConnectPartyDialog {
         true
     }
 
-    /// Renders the Connect Party modal dialog if open.
+    /// Renders the Connect Party modal dialog if open (without saved/recent room persistence).
     pub fn show(
         &mut self,
         ctx: &Context,
         sidebar: &mut SidebarState,
         command_tx: &Sender<PlayerCommand>,
     ) {
+        let mut empty_rooms = RecentRoomStore::new();
+        let _ = self.show_with_recent_rooms(ctx, sidebar, command_tx, &mut empty_rooms);
+    }
+
+    /// Renders the Connect Party modal dialog alongside the persistent **Saved & Recent Rooms**
+    /// list (pinned-first, 1-click autofill, pin/unpin, remove; never stores passcodes).
+    ///
+    /// Returns `(connected_room, rooms_mutated)`:
+    /// - `connected_room`: `Some((host_addr, relay_addr, username))` when the user initiates a
+    ///   connection during this frame.
+    /// - `rooms_mutated`: `true` when the user pinned, unpinned, or removed a saved room entry.
+    pub fn show_with_recent_rooms(
+        &mut self,
+        ctx: &Context,
+        sidebar: &mut SidebarState,
+        command_tx: &Sender<PlayerCommand>,
+        recent_rooms: &mut RecentRoomStore,
+    ) -> (Option<(String, Option<String>, String)>, bool) {
         if !self.is_open {
             self.lan_scanner = None;
             self.lan_scanner_attempted = false;
-            return;
+            return (None, false);
         }
 
         if !self.manual_lan_rooms {
@@ -836,6 +858,8 @@ impl ConnectPartyDialog {
 
         let mut is_open = self.is_open;
         let mut close_clicked = false;
+        let mut connected_room: Option<(String, Option<String>, String)> = None;
+        let mut rooms_mutated = false;
         let screen = ctx.content_rect();
         let max_size = modal_max_size(ctx);
         let input_w = (max_size.x - 150.0).clamp(80.0, 220.0);
@@ -846,6 +870,7 @@ impl ConnectPartyDialog {
             .resizable(true)
             .vscroll(true)
             .default_width(400.0f32.min(max_size.x))
+            .default_height(560.0f32.min(max_size.y))
             .max_size(max_size)
             .constrain_to(screen)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -936,6 +961,175 @@ impl ConnectPartyDialog {
                         }
                     }
                 });
+
+                // Saved & Recent Watch-Party Rooms (pinned first, 1-click autofill, never stores passcodes)
+                if !recent_rooms.entries().is_empty() {
+                    ui.add_space(4.0);
+                    ui.group(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("⭐ Saved & Recent Rooms")
+                                    .strong()
+                                    .color(Color32::from_rgb(250, 204, 21)),
+                            );
+                            ui.label(
+                                RichText::new(format!("({})", recent_rooms.entries().len()))
+                                    .small()
+                                    .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        });
+
+                        let saved_list_h = (max_size.y * 0.22).clamp(48.0, 96.0);
+                        let mut toggle_pin_host: Option<String> = None;
+                        let mut remove_host: Option<String> = None;
+                        let mut fill_room: Option<(String, Option<String>, String)> = None;
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("connect_party_recent_rooms_scroll")
+                            .max_height(saved_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, entry) in recent_rooms.entries().iter().enumerate() {
+                                    ui.push_id(idx, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (pin_glyph, pin_color, pin_tip) = if entry.pinned {
+                                                (
+                                                    "★",
+                                                    Color32::from_rgb(250, 204, 21),
+                                                    "Unpin saved room",
+                                                )
+                                            } else {
+                                                (
+                                                    "☆",
+                                                    Color32::from_rgb(148, 163, 184),
+                                                    "Pin saved room to top",
+                                                )
+                                            };
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(pin_glyph).color(pin_color),
+                                                )
+                                                .on_hover_text(pin_tip)
+                                                .clicked()
+                                            {
+                                                toggle_pin_host = Some(entry.host_addr.clone());
+                                            }
+
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button(
+                                                            RichText::new("×").color(
+                                                                Color32::from_rgb(148, 163, 184),
+                                                            ),
+                                                        )
+                                                        .on_hover_text("Remove saved room")
+                                                        .clicked()
+                                                    {
+                                                        remove_host = Some(entry.host_addr.clone());
+                                                    }
+
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let is_selected = self
+                                                                .host_addr
+                                                                .trim()
+                                                                .eq_ignore_ascii_case(
+                                                                    &entry.host_addr,
+                                                                );
+                                                            let mut label = if entry.name
+                                                                == entry.host_addr
+                                                            {
+                                                                entry.host_addr.clone()
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {}",
+                                                                    entry.name, entry.host_addr
+                                                                )
+                                                            };
+                                                            if !entry.username.is_empty() {
+                                                                label.push_str(&format!(
+                                                                    " ({})",
+                                                                    entry.username
+                                                                ));
+                                                            }
+                                                            if entry.relay_addr.is_some() {
+                                                                label.push_str(" [Relay]");
+                                                            }
+                                                            let btn = egui::Button::new(
+                                                                RichText::new(label).small().color(
+                                                                    if is_selected {
+                                                                        Color32::from_rgb(
+                                                                            125, 211, 252,
+                                                                        )
+                                                                    } else {
+                                                                        Color32::from_rgb(
+                                                                            226, 232, 240,
+                                                                        )
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .wrap_mode(
+                                                                egui::TextWrapMode::Truncate,
+                                                            )
+                                                            .min_size(Vec2::new(
+                                                                ui.available_width().max(60.0),
+                                                                22.0,
+                                                            ));
+                                                            let tip = match &entry.relay_addr {
+                                                                Some(r) => format!(
+                                                                    "Click to autofill {}\nRelay: {}",
+                                                                    entry.host_addr, r
+                                                                ),
+                                                                None => format!(
+                                                                    "Click to autofill {}",
+                                                                    entry.host_addr
+                                                                ),
+                                                            };
+                                                            if ui
+                                                                .add(btn)
+                                                                .on_hover_text(tip)
+                                                                .clicked()
+                                                            {
+                                                                fill_room = Some((
+                                                                    entry.host_addr.clone(),
+                                                                    entry.relay_addr.clone(),
+                                                                    entry.username.clone(),
+                                                                ));
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+
+                        if let Some(host) = toggle_pin_host {
+                            if recent_rooms.toggle_pin(&host).is_some() {
+                                rooms_mutated = true;
+                            }
+                        }
+                        if let Some(host) = remove_host {
+                            if recent_rooms.remove(&host) {
+                                rooms_mutated = true;
+                            }
+                        }
+                        if let Some((host, relay, user)) = fill_room {
+                            self.host_addr = host;
+                            self.relay_addr = relay.unwrap_or_default();
+                            if !user.is_empty() {
+                                self.username = user;
+                            }
+                            self.error_msg = None;
+                        }
+                    });
+                }
                 ui.add_space(4.0);
 
                 // Quick-paste syncverse:// invite link row
@@ -1123,6 +1317,19 @@ impl ConnectPartyDialog {
                             .clicked()
                             && self.submit_connect(sidebar, command_tx)
                         {
+                            let relay_opt = {
+                                let trimmed = self.relay_addr.trim();
+                                if trimmed.is_empty() {
+                                    None
+                                } else {
+                                    Some(trimmed.to_string())
+                                }
+                            };
+                            connected_room = Some((
+                                self.host_addr.trim().to_string(),
+                                relay_opt,
+                                self.username.trim().to_string(),
+                            ));
                             close_clicked = true;
                         }
                     });
@@ -1134,6 +1341,7 @@ impl ConnectPartyDialog {
             self.lan_scanner = None;
             self.lan_scanner_attempted = false;
         }
+        (connected_room, rooms_mutated)
     }
 }
 
@@ -1894,6 +2102,416 @@ impl SubtitleSearchDialog {
     }
 }
 
+/// Action emitted by [`BookmarksChaptersDialog::show`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarksChaptersAction {
+    /// Seek playback to the clicked chapter or user bookmark timestamp.
+    SeekTo {
+        /// Presentation start timestamp in milliseconds.
+        start_ms: u64,
+        /// Display title of the chapter or bookmark.
+        title: String,
+        /// Formatted `HH:MM:SS` start timecode.
+        timecode: String,
+    },
+    /// Save a new persistent bookmark at the current playback position.
+    AddBookmark {
+        /// Target presentation timestamp in milliseconds.
+        timestamp_ms: u64,
+        /// User-supplied label for the bookmark.
+        label: String,
+    },
+    /// Delete an existing user bookmark anchored at `timestamp_ms`.
+    RemoveBookmark {
+        /// Timestamp of the bookmark to delete in milliseconds.
+        timestamp_ms: u64,
+    },
+    /// Export the active media's bookmarks to a Markdown (`.md`) jump sheet.
+    ExportMarkdown,
+}
+
+/// Unified Chapters & Persistent Media Bookmarks drawer (`Ctrl+Shift+B`).
+///
+/// Interleaves container chapters (with `Intro` / `Recap` / `Outro` / `Preview` pill badges)
+/// and user-saved persistent bookmarks in chronological order via [`build_unified_timeline`].
+#[derive(Debug, Clone, Default)]
+pub struct BookmarksChaptersDialog {
+    /// Whether the Chapters & Bookmarks drawer window is currently open.
+    pub is_open: bool,
+    /// Inline label draft for creating a new bookmark at the current timestamp.
+    pub new_label: String,
+    /// Requests initial focus for the inline label box when opened.
+    request_focus: bool,
+}
+
+impl BookmarksChaptersDialog {
+    /// Constructs a new closed [`BookmarksChaptersDialog`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens the Chapters & Bookmarks drawer.
+    pub fn open(&mut self) {
+        self.is_open = true;
+        self.request_focus = true;
+    }
+
+    /// Closes the Chapters & Bookmarks drawer.
+    pub fn close(&mut self) {
+        self.is_open = false;
+        self.request_focus = false;
+    }
+
+    /// Toggles the Chapters & Bookmarks drawer open or closed.
+    pub fn toggle(&mut self) {
+        if self.is_open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Renders the unified Chapters & Media Bookmarks drawer if open.
+    ///
+    /// Clamps cleanly to compact `480×360` viewports, displays chronologically merged chapters
+    /// and user bookmarks, emits seek actions on click, supports inline `+ Bookmark HH:MM:SS`
+    /// creation, per-bookmark `×` removal, and Markdown `.md` export.
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        media_title: Option<&str>,
+        current_ms: u64,
+        chapters: &[(u64, u64, &str)],
+        bookmarks: &[MediaBookmark],
+    ) -> Option<BookmarksChaptersAction> {
+        if !self.is_open {
+            return None;
+        }
+
+        let timeline = build_unified_timeline(chapters, bookmarks);
+
+        let mut is_open = self.is_open;
+        let mut close_clicked = false;
+        let mut emitted: Option<BookmarksChaptersAction> = None;
+
+        let screen = ctx.content_rect();
+        let max_size = modal_max_size(ctx);
+        let default_size = Vec2::new(480.0, 410.0).min(max_size);
+        let default_pos = screen.center() - default_size * 0.5;
+        let current_tc = format_hms_timestamp(current_ms);
+
+        egui::Window::new("📑 Chapters & Bookmarks")
+            .open(&mut is_open)
+            .collapsible(false)
+            .resizable(true)
+            .movable(true)
+            .vscroll(false)
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .max_size(max_size)
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+                // Header summary
+                ui.horizontal_wrapped(|ui| {
+                    let title_txt = media_title.unwrap_or("No media loaded");
+                    ui.label(
+                        RichText::new(title_txt)
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(186, 230, 253)),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "· {} chapter{} · {} bookmark{}",
+                            chapters.len(),
+                            if chapters.len() == 1 { "" } else { "s" },
+                            bookmarks.len(),
+                            if bookmarks.len() == 1 { "" } else { "s" },
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                });
+
+                ui.add_space(4.0);
+
+                // Inline "+ Bookmark HH:MM:SS" creation bar
+                let input_w = (max_size.x - 190.0).clamp(96.0, 260.0);
+                ui.horizontal_wrapped(|ui| {
+                    let label_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.new_label)
+                            .hint_text("Bookmark label...")
+                            .desired_width(input_w),
+                    );
+                    if self.request_focus {
+                        label_resp.request_focus();
+                        self.request_focus = false;
+                    }
+                    let submitted_by_enter = label_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_btn_label = format!("+ Bookmark {current_tc}");
+                    if ui
+                        .button(
+                            RichText::new(add_btn_label)
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(250, 204, 21)),
+                        )
+                        .on_hover_text("Save persistent bookmark at current playback timestamp")
+                        .clicked()
+                        || submitted_by_enter
+                    {
+                        let trimmed = self.new_label.trim();
+                        let label = if trimmed.is_empty() {
+                            format!("Bookmark at {current_tc}")
+                        } else {
+                            trimmed.to_string()
+                        };
+                        self.new_label.clear();
+                        emitted = Some(BookmarksChaptersAction::AddBookmark {
+                            timestamp_ms: current_ms,
+                            label,
+                        });
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.separator();
+
+                // Unified scrollable chronological Chapters + Bookmarks list
+                let list_h = (max_size.y - 165.0).clamp(64.0, 240.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("bookmarks_chapters_unified_scroll")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if timeline.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(
+                                    "No chapters or bookmarks yet. Use '+ Bookmark' above to save moments along the timeline.",
+                                )
+                                .italics()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                            );
+                        } else {
+                            for (idx, entry) in timeline.iter().enumerate() {
+                                ui.push_id(idx, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let is_bookmark =
+                                            matches!(entry.kind, TimelineEntryKind::Bookmark);
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_bookmark
+                                                    && ui
+                                                        .small_button(
+                                                            RichText::new("×").color(
+                                                                Color32::from_rgb(148, 163, 184),
+                                                            ),
+                                                        )
+                                                        .on_hover_text("Delete bookmark")
+                                                        .clicked()
+                                                {
+                                                    emitted = Some(
+                                                        BookmarksChaptersAction::RemoveBookmark {
+                                                            timestamp_ms: entry.start_ms,
+                                                        },
+                                                    );
+                                                }
+
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        // Timecode pill
+                                                        let (tc_bg, tc_fg) = if is_bookmark {
+                                                            (
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    250, 204, 21, 32,
+                                                                ),
+                                                                Color32::from_rgb(253, 224, 71),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    56, 189, 248, 28,
+                                                                ),
+                                                                Color32::from_rgb(125, 211, 252),
+                                                            )
+                                                        };
+                                                        egui::Frame::new()
+                                                            .fill(tc_bg)
+                                                            .corner_radius(
+                                                                egui::CornerRadius::same(4),
+                                                            )
+                                                            .inner_margin(
+                                                                egui::Margin::symmetric(5, 1),
+                                                            )
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "[{}]",
+                                                                        entry.timecode
+                                                                    ))
+                                                                    .small()
+                                                                    .monospace()
+                                                                    .strong()
+                                                                    .color(tc_fg),
+                                                                );
+                                                            });
+
+                                                        // Category pill badge for special chapters, or 🔖 for bookmarks
+                                                        match entry.kind {
+                                                            TimelineEntryKind::Bookmark => {
+                                                                ui.label(
+                                                                    RichText::new("🔖").small(),
+                                                                );
+                                                            }
+                                                            TimelineEntryKind::Chapter(cat) => {
+                                                                let badge = match cat {
+                                                                    ChapterCategory::Intro => {
+                                                                        Some((
+                                                                            "Intro",
+                                                                            Color32::from_rgb(
+                                                                                56, 189, 248,
+                                                                            ),
+                                                                        ))
+                                                                    }
+                                                                    ChapterCategory::Recap => {
+                                                                        Some((
+                                                                            "Recap",
+                                                                            Color32::from_rgb(
+                                                                                167, 139, 250,
+                                                                            ),
+                                                                        ))
+                                                                    }
+                                                                    ChapterCategory::Outro => {
+                                                                        Some((
+                                                                            "Outro",
+                                                                            Color32::from_rgb(
+                                                                                251, 146, 60,
+                                                                            ),
+                                                                        ))
+                                                                    }
+                                                                    ChapterCategory::Preview => {
+                                                                        Some((
+                                                                            "Preview",
+                                                                            Color32::from_rgb(
+                                                                                74, 222, 128,
+                                                                            ),
+                                                                        ))
+                                                                    }
+                                                                    ChapterCategory::Regular => {
+                                                                        None
+                                                                    }
+                                                                };
+                                                                if let Some((tag, color)) = badge {
+                                                                    egui::Frame::new()
+                                                                        .fill(
+                                                                            Color32::from_rgba_unmultiplied(
+                                                                                color.r(),
+                                                                                color.g(),
+                                                                                color.b(),
+                                                                                32,
+                                                                            ),
+                                                                        )
+                                                                        .corner_radius(
+                                                                            egui::CornerRadius::same(
+                                                                                4,
+                                                                            ),
+                                                                        )
+                                                                        .inner_margin(
+                                                                            egui::Margin::symmetric(
+                                                                                4, 1,
+                                                                            ),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(tag)
+                                                                                    .small()
+                                                                                    .strong()
+                                                                                    .color(color),
+                                                                            );
+                                                                        });
+                                                                }
+                                                            }
+                                                        }
+
+                                                        // Clickable title row to seek
+                                                        let btn = egui::Button::new(
+                                                            RichText::new(&entry.title)
+                                                                .small()
+                                                                .color(Color32::from_rgb(
+                                                                    226, 232, 240,
+                                                                )),
+                                                        )
+                                                        .wrap_mode(egui::TextWrapMode::Truncate)
+                                                        .min_size(Vec2::new(
+                                                            ui.available_width().max(60.0),
+                                                            22.0,
+                                                        ));
+                                                        if ui
+                                                            .add(btn)
+                                                            .on_hover_text(format!(
+                                                                "Seek to [{}] — {}",
+                                                                entry.timecode, entry.title
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            emitted = Some(
+                                                                BookmarksChaptersAction::SeekTo {
+                                                                    start_ms: entry.start_ms,
+                                                                    title: entry.title.clone(),
+                                                                    timecode: entry
+                                                                        .timecode
+                                                                        .clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        }
+                    });
+
+                ui.separator();
+
+                // Footer actions: Export .MD + Close
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !bookmarks.is_empty(),
+                            egui::Button::new("💾 Export .MD"),
+                        )
+                        .on_hover_text("Export saved bookmarks for this media to a Markdown file")
+                        .on_disabled_hover_text("Add at least one bookmark to export Markdown")
+                        .clicked()
+                    {
+                        emitted = Some(BookmarksChaptersAction::ExportMarkdown);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        self.is_open = is_open && !close_clicked;
+        emitted
+    }
+}
+
 /// Zero-allocation mapping from an [`egui::Key`] to Syncverse's framework-agnostic [`LogicalKey`].
 #[inline]
 pub const fn egui_key_to_logical_key(key: egui::Key) -> Option<LogicalKey> {
@@ -2288,6 +2906,12 @@ impl ShortcutsDialog {
                                 ui.end_row();
                                 ui.label(RichText::new("Ctrl+Shift+F").monospace().strong());
                                 ui.label("Search Subtitle Dialogue & Export (.srt / .vtt / .txt)");
+                                ui.end_row();
+                                ui.label(RichText::new("Ctrl+Shift+B").monospace().strong());
+                                ui.label("Chapters & Persistent Media Bookmarks Drawer");
+                                ui.end_row();
+                                ui.label(RichText::new("Shift+W").monospace().strong());
+                                ui.label("Toggle Live Luma / RGB Video Histogram Overlay");
                                 ui.end_row();
                                 ui.label(RichText::new("Ctrl+E / Ctrl+T / Ctrl+L / Ctrl+J").monospace().strong());
                                 ui.label("Effects · Jump Time · Playlist · Media Info");

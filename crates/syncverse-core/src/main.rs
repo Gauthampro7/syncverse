@@ -16,6 +16,11 @@ use std::process::Command;
 use syncverse_chat::{
     export_transcript_markdown, ChatRecord, ChatStore, SlashCommandParser,
 };
+use syncverse_core::cli_tools::{
+    format_clip_usage, format_contact_sheet_usage, format_hms, format_probe_usage,
+    parse_clip_cli_args, parse_contact_sheet_cli_args, parse_probe_cli_args, probe_media,
+    run_clip_cli, run_contact_sheet_cli,
+};
 use syncverse_core::{
     normalize_target_path, InteractivePlayer, PartyRole, PlayerCoordinator,
 };
@@ -214,7 +219,8 @@ fn should_attach_parent_console(args: &[String]) -> bool {
     }
     match args[1].as_str() {
         "--help" | "-h" | "help" | "version" | "--version" | "-v" | "-V" | "verify"
-        | "diagnose" | "--diagnose" | "inspect" | "play" | "party" | "relay" | "chat" => true,
+        | "diagnose" | "--diagnose" | "inspect" | "probe" | "clip" | "contact-sheet" | "play"
+        | "party" | "relay" | "chat" => true,
         first if !first.starts_with('-') || is_play_option_flag(first) => {
             match parse_play_args(&args[1..]) {
                 Ok(opts) => opts.ticks.is_some() || opts.force_terminal,
@@ -338,6 +344,99 @@ fn main() {
                 &args[2]
             };
             inspect_media(&normalize_target_path(target_arg));
+        }
+        "probe" => {
+            let opts = match parse_probe_cli_args(&args[2..]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    eprintln!("{}", format_probe_usage());
+                    std::process::exit(1);
+                }
+            };
+            if opts.show_help {
+                print!("{}", format_probe_usage());
+                return;
+            }
+            match probe_media(&opts.target) {
+                Ok(report) => {
+                    if opts.json {
+                        print!("{}", report.format_json());
+                    } else {
+                        print!("{}", report.format_human());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "clip" => {
+            let opts = match parse_clip_cli_args(&args[2..]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    eprintln!("{}", format_clip_usage());
+                    std::process::exit(1);
+                }
+            };
+            if opts.show_help {
+                print!("{}", format_clip_usage());
+                return;
+            }
+            match run_clip_cli(&opts) {
+                Ok(res) => {
+                    let mode_label = if opts.frame_accurate {
+                        "frame-accurate"
+                    } else {
+                        "lossless"
+                    };
+                    println!(
+                        "Exported {mode_label} clip -> {} ({}, {} bytes, {}v/{}a/{}s packets)",
+                        res.output_path.display(),
+                        format_hms(res.actual_duration_ms),
+                        res.bytes_written,
+                        res.video_packets,
+                        res.audio_packets,
+                        res.subtitle_packets,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "contact-sheet" => {
+            let opts = match parse_contact_sheet_cli_args(&args[2..]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    eprintln!("{}", format_contact_sheet_usage());
+                    std::process::exit(1);
+                }
+            };
+            if opts.show_help {
+                print!("{}", format_contact_sheet_usage());
+                return;
+            }
+            match run_contact_sheet_cli(&opts) {
+                Ok(res) => {
+                    println!(
+                        "Exported contact sheet -> {} ({}x{} px, {} tiles, {} bytes)",
+                        res.output_path.display(),
+                        res.width,
+                        res.height,
+                        res.frames_captured,
+                        res.file_size_bytes,
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         "play" => {
             let opts = match parse_play_args(&args[2..]) {
@@ -516,6 +615,11 @@ fn format_usage(use_color: bool) -> String {
 {b}COMMANDS:{r}
   {g}play{r} [OPTIONS] [FILE...]       Launch desktop player (or headless/terminal mode) and queue files
   {g}inspect{r} <FILE>                 Demux container headers, track inventory, and timescale metadata
+  {g}probe{r} <FILE|URL> [--json]      Probe container metadata, streams, chapters, and fonts (text/JSON)
+  {g}clip{r} <FILE> -s <TS> -e <TS> -o <OUT>
+                                 Export lossless or --accurate media clip headlessly
+  {g}contact-sheet{r} <FILE> -o <OUT.png>
+                                 Generate PNG thumbnail grid storyboard (--cols, --rows)
   {g}party{r} [host|connect]           Run long-distance watch-party sync with NTP filter & PI PLL
   {g}relay{r} [OPTIONS]                Run an opaque-E2EE SVREL1 UDP relay server for CGNAT/Symmetric NAT
   {g}chat{r} [demo|log|query|export]   Interact with or export the local 0xAA55 binary chat log
@@ -536,6 +640,9 @@ fn format_usage(use_color: bool) -> String {
   syncverse episode1.mkv episode2.mkv --hwdec=auto
   syncverse play synthetic-mkv --headless --ticks 10
   syncverse inspect video.mkv
+  syncverse probe video.mkv --json
+  syncverse clip video.mkv --start 00:01:00 --end 00:01:30 -o highlight.mkv
+  syncverse contact-sheet video.mkv -o storyboard.png --cols 4 --rows 4
   syncverse party host --port 18242
   syncverse relay --bind :18243 --max-rooms 256 --max-peers 32
   syncverse chat export transcript.md
@@ -1515,6 +1622,9 @@ mod tests {
             &["syncverse.exe", "help"][..],
             &["syncverse.exe", "verify"][..],
             &["syncverse.exe", "inspect", "synthetic-mkv"][..],
+            &["syncverse.exe", "probe", "movie.mkv", "--json"][..],
+            &["syncverse.exe", "clip", "--help"][..],
+            &["syncverse.exe", "contact-sheet", "--help"][..],
             &["syncverse.exe", "play", "movie.mkv"][..],
             &["syncverse.exe", "party", "host"][..],
             &["syncverse.exe", "relay", "--help"][..],

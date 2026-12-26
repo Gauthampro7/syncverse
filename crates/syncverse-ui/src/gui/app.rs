@@ -22,10 +22,12 @@ use crate::gui::contact_sheet::{
 use crate::gui::controls::{ControlsBarAction, ControlsBarState, PlaybackControlsBar};
 use crate::gui::dialogs::{
     egui_key_to_logical_key, ui_cues_to_common, validate_stream_url, AboutDialog,
-    ConnectPartyDialog, HostPartyDialog, OpenUrlDialog, ShortcutsDialog, SubtitleSearchAction,
-    SubtitleSearchDialog,
+    BookmarksChaptersAction, BookmarksChaptersDialog, ConnectPartyDialog, HostPartyDialog,
+    OpenUrlDialog, ShortcutsDialog, SubtitleSearchAction, SubtitleSearchDialog,
 };
+use crate::gui::recent_rooms::RecentRoomStore;
 use crate::gui::stream_bookmarks::StreamBookmarkStore;
+use crate::histogram::{render_video_histogram, HistogramMode, VideoHistogram};
 use crate::gui::video_effects::VideoDeinterlaceMode;
 use syncverse_common::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset};
 use crate::gui::drag_drop::{DragDropHandler, DroppedFileAction};
@@ -249,6 +251,14 @@ pub struct SyncverseApp {
     command_palette: CommandPalette,
     subtitle_search_dialog: SubtitleSearchDialog,
     stream_bookmarks: StreamBookmarkStore,
+    video_histogram: VideoHistogram,
+    histogram_visible: bool,
+    histogram_mode: HistogramMode,
+    last_histogram_frame_seq: Option<u64>,
+    recent_rooms: RecentRoomStore,
+    media_bookmarks: syncverse_common::MediaBookmarkStore,
+    active_media_bookmark_key: Option<String>,
+    bookmarks_chapters_dialog: BookmarksChaptersDialog,
     audio_visualizer_enabled: bool,
     active_contact_sheet_export: Option<ActiveContactSheetExport>,
 }
@@ -382,6 +392,14 @@ impl Default for SyncverseApp {
             command_palette: CommandPalette::new(),
             subtitle_search_dialog: SubtitleSearchDialog::new(),
             stream_bookmarks: StreamBookmarkStore::new(),
+            video_histogram: VideoHistogram::new(),
+            histogram_visible: false,
+            histogram_mode: HistogramMode::Luma,
+            last_histogram_frame_seq: None,
+            recent_rooms: RecentRoomStore::new(),
+            media_bookmarks: syncverse_common::MediaBookmarkStore::default(),
+            active_media_bookmark_key: None,
+            bookmarks_chapters_dialog: BookmarksChaptersDialog::new(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -671,6 +689,18 @@ impl SyncverseApp {
             stream_bookmarks: StreamBookmarkStore::default_path()
                 .map(|p| StreamBookmarkStore::load(&p))
                 .unwrap_or_default(),
+            video_histogram: VideoHistogram::new(),
+            histogram_visible: false,
+            histogram_mode: HistogramMode::Luma,
+            last_histogram_frame_seq: None,
+            recent_rooms: RecentRoomStore::default_path()
+                .map(|p| RecentRoomStore::load(&p))
+                .unwrap_or_default(),
+            media_bookmarks: syncverse_common::MediaBookmarkStore::default_path()
+                .map(|p| syncverse_common::MediaBookmarkStore::load(&p))
+                .unwrap_or_default(),
+            active_media_bookmark_key: None,
+            bookmarks_chapters_dialog: BookmarksChaptersDialog::new(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -854,6 +884,14 @@ impl SyncverseApp {
             command_palette: CommandPalette::new(),
             subtitle_search_dialog: SubtitleSearchDialog::new(),
             stream_bookmarks: StreamBookmarkStore::new(),
+            video_histogram: VideoHistogram::new(),
+            histogram_visible: false,
+            histogram_mode: HistogramMode::Luma,
+            last_histogram_frame_seq: None,
+            recent_rooms: RecentRoomStore::new(),
+            media_bookmarks: syncverse_common::MediaBookmarkStore::default(),
+            active_media_bookmark_key: None,
+            bookmarks_chapters_dialog: BookmarksChaptersDialog::new(),
             audio_visualizer_enabled: false,
             active_contact_sheet_export: None,
         };
@@ -867,6 +905,7 @@ impl SyncverseApp {
     pub fn is_any_modal_open(&self) -> bool {
         self.command_palette.is_open()
             || self.subtitle_search_dialog.is_open
+            || self.bookmarks_chapters_dialog.is_open
             || self.host_dialog.is_open
             || self.connect_dialog.is_open
             || self.open_url_dialog.is_open
@@ -930,6 +969,216 @@ impl SyncverseApp {
         if self.stream_bookmarks.record_played(url, None, epoch_secs) {
             self.persist_stream_bookmarks();
         }
+    }
+
+    /// Returns a reference to the zero-allocation live video histogram state.
+    pub fn video_histogram(&self) -> &VideoHistogram {
+        &self.video_histogram
+    }
+
+    /// Returns `true` when the live Luma/RGB video histogram corner overlay is visible.
+    #[inline]
+    pub fn is_histogram_visible(&self) -> bool {
+        self.histogram_visible
+    }
+
+    /// Shows or hides the live video histogram overlay (zero per-frame analysis cost when hidden).
+    pub fn set_histogram_visible(&mut self, visible: bool) {
+        self.histogram_visible = visible;
+        if visible {
+            self.last_histogram_frame_seq = None;
+        }
+    }
+
+    /// Toggles the live video histogram overlay (`Shift+W`) and emits an OSD toast.
+    pub fn toggle_histogram(&mut self, now: Instant) -> bool {
+        let next = !self.histogram_visible;
+        self.set_histogram_visible(next);
+        self.osd_overlay.show_notification(
+            if next {
+                format!("📊 Video Histogram: On ({})", self.histogram_mode.label())
+            } else {
+                "📊 Video Histogram: Off".to_string()
+            },
+            now,
+        );
+        next
+    }
+
+    /// Returns the active display mode (`Luma` or `RgbParade`) for the video histogram HUD.
+    #[inline]
+    pub fn histogram_mode(&self) -> HistogramMode {
+        self.histogram_mode
+    }
+
+    /// Sets the video histogram display mode.
+    pub fn set_histogram_mode(&mut self, mode: HistogramMode) {
+        self.histogram_mode = mode;
+    }
+
+    /// Cycles the video histogram display mode between `Luma` and `RGB` and emits an OSD toast.
+    pub fn cycle_histogram_mode(&mut self, now: Instant) -> HistogramMode {
+        self.histogram_mode = self.histogram_mode.toggle();
+        self.osd_overlay.show_notification(
+            format!("📊 Histogram Mode: {}", self.histogram_mode.label()),
+            now,
+        );
+        self.histogram_mode
+    }
+
+    /// Returns a reference to the saved & recent watch-party rooms store.
+    pub fn recent_rooms(&self) -> &RecentRoomStore {
+        &self.recent_rooms
+    }
+
+    /// Returns a mutable reference to the saved & recent watch-party rooms store.
+    pub fn recent_rooms_mut(&mut self) -> &mut RecentRoomStore {
+        &mut self.recent_rooms
+    }
+
+    /// Atomically persists `recent_rooms` to disk when running in persistent desktop mode.
+    fn persist_recent_rooms(&self) {
+        if self.persist_user_settings {
+            if let Some(path) = RecentRoomStore::default_path() {
+                let _ = self.recent_rooms.save(&path);
+            }
+        }
+    }
+
+    /// Records a joined watch-party room (never storing passcodes) and atomically saves on desktop.
+    fn record_recent_room_joined(
+        &mut self,
+        host_addr: &str,
+        relay_addr: Option<&str>,
+        username: &str,
+    ) {
+        let epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if self
+            .recent_rooms
+            .record_joined(host_addr, None, relay_addr, username, epoch_secs)
+        {
+            self.persist_recent_rooms();
+        }
+    }
+
+    /// Returns a reference to the persistent per-media bookmark store.
+    pub fn media_bookmarks(&self) -> &syncverse_common::MediaBookmarkStore {
+        &self.media_bookmarks
+    }
+
+    /// Returns a mutable reference to the persistent per-media bookmark store.
+    pub fn media_bookmarks_mut(&mut self) -> &mut syncverse_common::MediaBookmarkStore {
+        &mut self.media_bookmarks
+    }
+
+    /// Returns the canonical bookmark key for the active media (either `FileKey` text or stream URL).
+    pub fn active_media_bookmark_key(&self) -> Option<&str> {
+        self.active_media_bookmark_key.as_deref()
+    }
+
+    /// Explicitly sets the active media bookmark key (primarily for deterministic testing).
+    pub fn set_active_media_bookmark_key(&mut self, key: Option<String>) {
+        self.active_media_bookmark_key = key;
+    }
+
+    /// Returns a reference to the unified Chapters & Persistent Media Bookmarks drawer (`Ctrl+Shift+B`).
+    pub fn bookmarks_chapters_dialog(&self) -> &BookmarksChaptersDialog {
+        &self.bookmarks_chapters_dialog
+    }
+
+    /// Returns a mutable reference to the unified Chapters & Persistent Media Bookmarks drawer (`Ctrl+Shift+B`).
+    pub fn bookmarks_chapters_dialog_mut(&mut self) -> &mut BookmarksChaptersDialog {
+        &mut self.bookmarks_chapters_dialog
+    }
+
+    /// Atomically persists `media_bookmarks` to disk when running in persistent desktop mode.
+    fn persist_media_bookmarks(&self) {
+        if self.persist_user_settings {
+            if let Some(path) = syncverse_common::MediaBookmarkStore::default_path() {
+                let _ = self.media_bookmarks.save(&path);
+            }
+        }
+    }
+
+    /// Computes a canonical bookmark key for a local media file (`FileKey::to_text`) or stream URL.
+    fn compute_media_bookmark_key(path: &std::path::Path) -> String {
+        let raw = path.to_string_lossy();
+        let lower = raw.to_ascii_lowercase();
+        let is_stream = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("rtsp://")
+            || lower.starts_with("rtmp://");
+        if is_stream {
+            return raw.into_owned();
+        }
+        if let Ok(fk) = syncverse_common::FileKey::from_path(path) {
+            fk.to_text()
+        } else {
+            raw.into_owned()
+        }
+    }
+
+    /// Resolves the active media bookmark key, falling back to `current_file` if needed.
+    fn resolve_active_media_bookmark_key(&mut self) -> Option<String> {
+        if let Some(ref key) = self.active_media_bookmark_key {
+            if !key.trim().is_empty() {
+                return Some(key.clone());
+            }
+        }
+        if let Some(ref path) = self.current_file {
+            let key = Self::compute_media_bookmark_key(path);
+            if !key.trim().is_empty() {
+                self.active_media_bookmark_key = Some(key.clone());
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// Adds a persistent media bookmark for the active media at `timestamp_ms` and saves on desktop.
+    pub fn add_media_bookmark_at(&mut self, timestamp_ms: u64, label: &str, now: Instant) -> bool {
+        let Some(key) = self.resolve_active_media_bookmark_key() else {
+            self.osd_overlay
+                .show_notification("🔖 Load a media file or stream to add bookmarks".to_string(), now);
+            return false;
+        };
+        let epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let tc = syncverse_common::format_hms_timestamp(timestamp_ms);
+        let final_label = if label.trim().is_empty() {
+            format!("Bookmark at {tc}")
+        } else {
+            label.trim().to_string()
+        };
+        let added = self
+            .media_bookmarks
+            .add(&key, timestamp_ms, &final_label, epoch_secs);
+        if added {
+            self.persist_media_bookmarks();
+            self.osd_overlay
+                .show_notification(format!("🔖 Saved [{tc}] {final_label}"), now);
+        }
+        added
+    }
+
+    /// Removes a persistent media bookmark for the active media at `timestamp_ms` and saves on desktop.
+    pub fn remove_media_bookmark_at(&mut self, timestamp_ms: u64, now: Instant) -> bool {
+        let Some(key) = self.resolve_active_media_bookmark_key() else {
+            return false;
+        };
+        let removed = self.media_bookmarks.remove(&key, timestamp_ms);
+        if removed {
+            self.persist_media_bookmarks();
+            let tc = syncverse_common::format_hms_timestamp(timestamp_ms);
+            self.osd_overlay
+                .show_notification(format!("🔖 Removed bookmark [{tc}]"), now);
+        }
+        removed
     }
 
     /// Resolves the active subtitle track label and cue slice for dialogue search & export.
@@ -1256,6 +1505,24 @@ impl SyncverseApp {
                     },
                     now,
                 );
+            }
+            PaletteAction::ToggleVideoHistogram => {
+                self.toggle_histogram(now);
+            }
+            PaletteAction::CycleHistogramMode => {
+                if !self.histogram_visible {
+                    self.set_histogram_visible(true);
+                }
+                self.cycle_histogram_mode(now);
+            }
+            PaletteAction::OpenBookmarksChapters => {
+                self.bookmarks_chapters_dialog.open();
+                self.osd_overlay
+                    .show_notification("📑 Chapters & Bookmarks".to_string(), now);
+            }
+            PaletteAction::AddMediaBookmark => {
+                let current_ms = snapshot.media_position_pts / 1_000_000;
+                self.add_media_bookmark_at(current_ms, "", now);
             }
             PaletteAction::ToggleAudioVisualizer => {
                 self.toggle_audio_visualizer(now);
@@ -2472,6 +2739,9 @@ impl SyncverseApp {
 
     /// Sets the currently displayed media file path without triggering background demuxer commands.
     pub fn set_current_file(&mut self, path: Option<PathBuf>) {
+        self.active_media_bookmark_key = path
+            .as_deref()
+            .map(Self::compute_media_bookmark_key);
         self.current_file = path;
     }
 
@@ -3129,6 +3399,7 @@ impl SyncverseApp {
             self.record_stream_url_played(&path_str);
         }
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
+        self.active_media_bookmark_key = Some(Self::compute_media_bookmark_key(&path));
         self.current_file = Some(path.clone());
         let filename = if is_stream {
             path_str
@@ -4328,6 +4599,8 @@ impl SyncverseApp {
                 self.command_palette.close();
             } else if self.subtitle_search_dialog.is_open {
                 self.subtitle_search_dialog.close();
+            } else if self.bookmarks_chapters_dialog.is_open {
+                self.bookmarks_chapters_dialog.close();
             } else if self.effects_dialog.is_open {
                 self.effects_dialog.close();
             } else if self.jump_time_dialog.is_open {
@@ -4416,6 +4689,31 @@ impl SyncverseApp {
             })
         {
             self.subtitle_search_dialog.toggle();
+            ctx.request_repaint();
+        }
+
+        // Ctrl+Shift+B opens/toggles the unified Chapters & Persistent Media Bookmarks drawer
+        if !self.shortcuts_dialog.is_capturing()
+            && ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    if let egui::Event::Key {
+                        key: egui::Key::B,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                        let alt = modifiers.alt || i.modifiers.alt;
+                        let shift = modifiers.shift || i.modifiers.shift;
+                        ctrl && shift && !alt
+                    } else {
+                        false
+                    }
+                })
+            })
+        {
+            self.bookmarks_chapters_dialog.toggle();
             ctx.request_repaint();
         }
 
@@ -5187,6 +5485,30 @@ impl SyncverseApp {
                 }
             }
 
+            // Live Luma/RGB Video Histogram HUD (Shift+W, zero CPU cost when hidden)
+            if ctx.input(|i| {
+                i.events.iter().any(|ev| {
+                    if let egui::Event::Key {
+                        key: egui::Key::W,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = ev
+                    {
+                        let ctrl = modifiers.ctrl || i.modifiers.ctrl;
+                        let alt = modifiers.alt || i.modifiers.alt;
+                        let shift = modifiers.shift || i.modifiers.shift;
+                        !ctrl && !alt && shift
+                    } else {
+                        false
+                    }
+                })
+            }) && !is_consumed(false, false, true, egui::Key::W)
+            {
+                self.toggle_histogram(now);
+                ctx.request_repaint();
+            }
+
             // Media Info & Codec Statistics Dialog (Ctrl+J)
             if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::J))
                 && !is_consumed(true, false, false, egui::Key::J)
@@ -5392,9 +5714,18 @@ impl SyncverseApp {
                 let _ = self.command_tx.send(PlayerCommand::ConnectParty {
                     addr: addr.clone(),
                     room,
-                    username,
+                    username: username.clone(),
                     password,
                 });
+                let relay_opt = {
+                    let trimmed = self.connect_dialog.relay_addr.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                self.record_recent_room_joined(&addr, relay_opt.as_deref(), &username);
                 self.osd_overlay
                     .show_notification(format!("Rejoining {}...", addr), now);
             } else {
@@ -5802,6 +6133,7 @@ impl SyncverseApp {
                             ui.close();
                             self.viewport.reset();
                             self.current_file = None;
+                            self.active_media_bookmark_key = None;
                             self.is_loading_file = None;
                             self.current_window_title = "Syncverse — Desktop Media Player".to_string();
                             self.subtitle_tracks.clear();
@@ -5876,6 +6208,15 @@ impl SyncverseApp {
                             ui.close();
                             let current_ms = snapshot.media_position_pts / 1_000_000;
                             self.jump_next_chapter(current_ms, now);
+                        }
+                        if ui.button("📑 Chapters & Bookmarks (Ctrl+Shift+B)").clicked() {
+                            ui.close();
+                            self.bookmarks_chapters_dialog.toggle();
+                        }
+                        if ui.button("🔖 Add Bookmark Here").clicked() {
+                            ui.close();
+                            let current_ms = snapshot.media_position_pts / 1_000_000;
+                            self.add_media_bookmark_at(current_ms, "", now);
                         }
 
                         ui.separator();
@@ -7477,6 +7818,65 @@ impl SyncverseApp {
                     self.render_stats_for_nerds_overlay(ui, central_rect, &snapshot, now);
                 }
 
+                // 11d-2. Zero-Alloc Live Luma/RGB Video Histogram HUD (Shift+W) — 0 CPU cost when hidden
+                if self.histogram_visible {
+                    let cur_seq = self.viewport.frame_seq();
+                    if self.last_histogram_frame_seq != Some(cur_seq) {
+                        self.viewport
+                            .analyze_active_frame_histogram(&mut self.video_histogram);
+                        self.last_histogram_frame_seq = Some(cur_seq);
+                    }
+
+                    if central_rect.width() >= 96.0 && central_rect.height() >= 80.0 {
+                        let hist_pos = egui::pos2(
+                            central_rect.right() - 12.0,
+                            central_rect.top() + 12.0,
+                        );
+                        let mut cycle_mode = false;
+                        let current_mode = self.histogram_mode;
+                        egui::Area::new(egui::Id::unique("video_histogram_hud_area"))
+                            .pivot(Align2::RIGHT_TOP)
+                            .fixed_pos(hist_pos)
+                            .constrain_to(central_rect)
+                            .order(egui::Order::Foreground)
+                            .show(&ctx, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                                    ui.horizontal(|ui| {
+                                        let chip_label = match current_mode {
+                                            HistogramMode::Luma => "Mode: Luma ⇄ RGB",
+                                            HistogramMode::RgbParade => "Mode: RGB ⇄ Luma",
+                                        };
+                                        let chip_btn = egui::Button::new(
+                                            egui::RichText::new(chip_label)
+                                                .monospace()
+                                                .size(9.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(186, 230, 253)),
+                                        )
+                                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 224))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(56, 189, 248, 128),
+                                        ))
+                                        .corner_radius(CornerRadius::same(10));
+                                        if ui
+                                            .add(chip_btn)
+                                            .on_hover_text("Toggle between Luma and RGB Parade histogram")
+                                            .clicked()
+                                        {
+                                            cycle_mode = true;
+                                        }
+                                    });
+                                    render_video_histogram(ui, &self.video_histogram, current_mode);
+                                });
+                            });
+                        if cycle_mode {
+                            self.cycle_histogram_mode(now);
+                        }
+                    }
+                }
+
                 // 11e. Viewport-bounded OSD HUD notification banner overlay
                 self.osd_overlay
                     .show_in_viewport(ui, target_video_rect.unwrap_or(central_rect), now);
@@ -7655,7 +8055,18 @@ impl SyncverseApp {
 
         // 12. Modal Dialogs
         self.host_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
-        self.connect_dialog.show(&ctx, &mut self.sidebar_state, &self.command_tx);
+        let (connected_room, rooms_mutated) = self.connect_dialog.show_with_recent_rooms(
+            &ctx,
+            &mut self.sidebar_state,
+            &self.command_tx,
+            &mut self.recent_rooms,
+        );
+        if rooms_mutated {
+            self.persist_recent_rooms();
+        }
+        if let Some((host_addr, relay_addr, username)) = connected_room {
+            self.record_recent_room_joined(&host_addr, relay_addr.as_deref(), &username);
+        }
         let (opened_url, bookmarks_mutated) = self.open_url_dialog.show_with_bookmarks(
             &ctx,
             self.cached_clipboard.as_deref(),
@@ -7667,8 +8078,96 @@ impl SyncverseApp {
         }
         if let Some(url) = opened_url {
             self.record_stream_url_played(&url);
+            self.active_media_bookmark_key = Some(url.clone());
             self.osd_overlay
                 .show_notification(format!("Opening network stream: {}", url), now);
+        }
+
+        if self.bookmarks_chapters_dialog.is_open {
+            let active_key = self.resolve_active_media_bookmark_key();
+            let current_bookmarks: Vec<syncverse_common::MediaBookmark> = active_key
+                .as_deref()
+                .map(|k| self.media_bookmarks.bookmarks_for(k).to_vec())
+                .unwrap_or_default();
+            let media_title_owned: Option<String> = self.current_file.as_ref().map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            }).or_else(|| active_key.clone());
+            let current_ms = snapshot.media_position_pts / 1_000_000;
+            let chapter_refs: Vec<(u64, u64, &str)> = self
+                .controls_state
+                .chapters
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms, c.title.as_str()))
+                .collect();
+            if let Some(bc_action) = self.bookmarks_chapters_dialog.show(
+                &ctx,
+                media_title_owned.as_deref(),
+                current_ms,
+                &chapter_refs,
+                &current_bookmarks,
+            ) {
+                match bc_action {
+                    BookmarksChaptersAction::SeekTo {
+                        start_ms,
+                        title,
+                        timecode,
+                    } => {
+                        self.seek_to(
+                            start_ms,
+                            now,
+                            Some(format!("📑 [{timecode}] {title}")),
+                        );
+                    }
+                    BookmarksChaptersAction::AddBookmark {
+                        timestamp_ms,
+                        label,
+                    } => {
+                        self.add_media_bookmark_at(timestamp_ms, &label, now);
+                    }
+                    BookmarksChaptersAction::RemoveBookmark { timestamp_ms } => {
+                        self.remove_media_bookmark_at(timestamp_ms, now);
+                    }
+                    BookmarksChaptersAction::ExportMarkdown => {
+                        if let Some(key) = active_key.as_deref() {
+                            let title = media_title_owned.as_deref().unwrap_or("Bookmarks");
+                            let default_stem = self
+                                .current_file
+                                .as_ref()
+                                .and_then(|p| p.file_stem())
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("bookmarks");
+                            let default_name = format!("{default_stem}_bookmarks.md");
+                            if let Some(dest) =
+                                self.file_dialog.pick_save_markdown_file(&default_name)
+                            {
+                                let md = self.media_bookmarks.export_markdown(key, title);
+                                match syncverse_common::atomic_write(&dest, md.as_bytes()) {
+                                    Ok(()) => {
+                                        let fname = dest
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("bookmarks.md");
+                                        self.osd_overlay.show_notification(
+                                            format!("💾 Exported bookmarks → {fname}"),
+                                            now,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.osd_overlay.show_notification(
+                                            format!("⚠ Bookmark export failed: {err}"),
+                                            now,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if self.subtitle_search_dialog.is_open {
@@ -8384,12 +8883,32 @@ impl SyncverseApp {
             ui.close();
             self.media_info_dialog.toggle();
         }
+        if ui.button("📑 Chapters & Bookmarks (Ctrl+Shift+B)").clicked() {
+            ui.close();
+            self.bookmarks_chapters_dialog.toggle();
+        }
         let mut vis_enabled = self.audio_visualizer_enabled;
         if ui
             .checkbox(&mut vis_enabled, "🎵 Audio Spectrum Visualizer")
             .changed()
         {
             self.set_audio_visualizer_enabled(vis_enabled, now);
+            ui.close();
+        }
+        let mut hist_visible = self.histogram_visible;
+        if ui
+            .checkbox(&mut hist_visible, "📊 Video Histogram (Shift+W)")
+            .changed()
+        {
+            self.set_histogram_visible(hist_visible);
+            self.osd_overlay.show_notification(
+                if hist_visible {
+                    format!("📊 Video Histogram: On ({})", self.histogram_mode.label())
+                } else {
+                    "📊 Video Histogram: Off".to_string()
+                },
+                now,
+            );
             ui.close();
         }
         let mut hud_visible = self.stats_overlay.is_visible();

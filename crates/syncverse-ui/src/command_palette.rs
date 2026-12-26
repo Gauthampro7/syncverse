@@ -230,6 +230,14 @@ pub enum PaletteAction {
     ToggleSidebar,
     /// Show or hide the Stats for Nerds telemetry HUD (`Shift+I`).
     ToggleStatsHud,
+    /// Show or hide the real-time Luma/RGB video histogram HUD (`Shift+W`).
+    ToggleVideoHistogram,
+    /// Cycle the real-time video histogram display mode between Luma and RGB Parade.
+    CycleHistogramMode,
+    /// Open the unified Chapters & Persistent Media Bookmarks drawer (`Ctrl+Shift+B`).
+    OpenBookmarksChapters,
+    /// Add a persistent media bookmark at the current playback position.
+    AddMediaBookmark,
     /// Toggle the real-time audio spectrum visualizer.
     ToggleAudioVisualizer,
     /// Open the video and audio effects adjustment dialog.
@@ -363,6 +371,20 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         category: "Playback",
         title: "Toggle Smart Chapter Skip (Intro / Outro)",
         keywords: "chapter skip intro outro recap credits auto",
+        shortcut: "",
+    },
+    PaletteEntry {
+        action: PaletteAction::OpenBookmarksChapters,
+        category: "Playback",
+        title: "Chapters & Media Bookmarks Drawer",
+        keywords: "bookmarks chapters timeline jump list intro outro markers markdown",
+        shortcut: "Ctrl+Shift+B",
+    },
+    PaletteEntry {
+        action: PaletteAction::AddMediaBookmark,
+        category: "Playback",
+        title: "Add Media Bookmark at Current Time",
+        keywords: "bookmark mark save timestamp scene favorite marker",
         shortcut: "",
     },
     // --- Video ---
@@ -601,6 +623,20 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         title: "Toggle Stats for Nerds HUD",
         keywords: "stats hud telemetry fps jitter nerds debug overlay",
         shortcut: "Shift+I",
+    },
+    PaletteEntry {
+        action: PaletteAction::ToggleVideoHistogram,
+        category: "View",
+        title: "Toggle Video Histogram (Luma / RGB)",
+        keywords: "histogram luma rgb parade scope exposure waveform clipping overlay",
+        shortcut: "Shift+W",
+    },
+    PaletteEntry {
+        action: PaletteAction::CycleHistogramMode,
+        category: "View",
+        title: "Cycle Video Histogram Mode (Luma / RGB)",
+        keywords: "histogram mode luma rgb parade switch channel scope",
+        shortcut: "",
     },
     PaletteEntry {
         action: PaletteAction::OpenShortcutsDialog,
