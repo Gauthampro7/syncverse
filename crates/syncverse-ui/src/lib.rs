@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 pub mod command;
+pub mod command_palette;
 pub mod debouncer;
 pub mod error;
 pub mod event;
@@ -24,6 +25,7 @@ pub use egui;
 pub use eframe::wgpu;
 
 pub use command::PlayerCommand;
+pub use command_palette::{fuzzy_score, CommandPalette, PaletteAction, PaletteEntry};
 pub use debouncer::SeekDebouncer;
 pub use error::UiError;
 pub use event::UiEvent;
