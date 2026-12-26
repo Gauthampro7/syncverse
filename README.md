@@ -55,6 +55,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Smart Chapter Skip & Sleep Timer**: Multi-language chapter classifier (`Intro`/`OP`, `Recap`, `Outro`/`ED`/`Credits`, `Preview`) with a floating **"⏭ Skip Intro"** pill (solo auto-skip yields to manual prompt in watch parties), plus a **Sleep Timer** (`15m`/`30m`/`45m`/`60m`/`End of File`) with 5-second audio fade-out.
   - **Live Watch-Party Telemetry Graph**: Zero-allocation 60-sample RTT & Drift dual-sparkline graph with `±15 ms` deadband shading, p95 RTT/jitter stats, stability score, and PLL zone/transport indicators.
   - **Expanded Fuzz Hardening**: 15,000+ deterministic adversarial fuzz iterations covering playlists, chat/JSONL export, slash commands, keybinding/settings parsers, and ASS motion/karaoke math.
+- **v1.7.0 Audio Visualizer, LAN Discovery, Command Palette & Storyboards**:
+  - **Zero-Allocation FFT Audio Spectrum Visualizer**: Pure-Rust 512-point radix-2 Cooley-Tukey in-place FFT generating 32 log-spaced smoothed bars with peak-hold caps behind album art on audio-only files & radio streams (0% CPU during video playback).
+  - **Zero-Config LAN Watch-Party Auto-Discovery (`SVLAN1`)**: UDP multicast/broadcast beacon (`239.255.18.243:18244`) and live scanner surfacing **"🏠 Local Rooms on LAN"** inside the Join Watch Party dialog for 1-click joining.
+  - **Fuzzy Command Palette (`Ctrl+K`)**: Instant keyboard launcher searching 35+ actions across Playback, Video/LUT/Transforms, Audio/DSP, Subtitles, Watch Party, and Tools with live fuzzy scoring and shortcut chips.
+  - **Video Contact Sheet / Storyboard PNG Exporter**: Pure-Rust `4×4` multi-frame PNG storyboard generator with dark metadata header, stamped timestamps, cooperative cancellation, and live progress.
+  - **Expanded Fuzz Hardening**: 18,000+ deterministic fuzz iterations hardening `.cube` 3D LUT parsing/trilinear sampling, watch-party sync graph metrics, multi-language chapter classification, and sleep timer math.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -135,6 +141,7 @@ syncverse play ~/Videos/movie.mkv --terminal
 | **Queue dialog** | — | <kbd>Ctrl</kbd> + <kbd>L</kbd> |
 | **Media info and codec statistics** | — | <kbd>Ctrl</kbd> + <kbd>I</kbd> or <kbd>Ctrl</kbd> + <kbd>J</kbd> |
 | **Stats for Nerds telemetry HUD** | — | <kbd>Shift</kbd> + <kbd>I</kbd> |
+| **Command Palette (fuzzy action launcher)** | — | <kbd>Ctrl</kbd> + <kbd>K</kbd> |
 | **Effects (equalizer, video adjustments)** | — | <kbd>Ctrl</kbd> + <kbd>E</kbd> |
 | **Screenshot** | — | <kbd>F8</kbd> or <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 | **Toggle Watch-Party Sidebar** | Chat icon or `View -> Sidebar` | <kbd>Tab</kbd> |

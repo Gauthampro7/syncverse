@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-26
+
+### Added
+- **Zero-Allocation FFT Audio Spectrum Visualizer**: Pure-Rust 512-point radix-2 Cooley-Tukey in-place FFT analyzer generating 32 log-spaced smoothed frequency bars with peak-hold caps and zero heap allocations on the audio hot path; renders live reactive bars behind album art on audio-only files & radio streams (0% CPU when playing video).
+- **Zero-Config LAN Watch-Party Auto-Discovery (`SVLAN1`)**: Local network UDP multicast/broadcast room beacon (`239.255.18.243:18244`) & live scanner surfacing **"🏠 Local Rooms on LAN"** directly inside the Join Watch Party dialog for 1-click local room joining without typing IP addresses.
+- **Fuzzy Command Palette (`Ctrl+K`)**: Instant VS Code / mpv-style keyboard command launcher searching 35+ Syncverse actions across Playback, Video/LUT/Transforms, Audio/DSP, Subtitles, Watch Party, and Tools with live fuzzy scoring and shortcut chips.
+- **Video Contact Sheet / Storyboard PNG Exporter**: Pure-Rust multi-frame PNG contact sheet generator (`4×4` grid with evenly spaced interior frames, dark metadata header, and stamped timestamps) with cooperative cancellation and live progress.
+- **Expanded Adversarial Fuzz Hardening**: 18,000+ deterministic fuzz iterations hardening `.cube` 3D LUT parsing/trilinear sampling, watch-party sync graph metrics, multi-language chapter classification, and sleep timer math.
+
+### Changed
+- Updated `README.md` with `v1.7.0` feature highlights and the `Ctrl+K` Command Palette shortcut.
+
 ## [1.6.0] - 2026-12-26
 
 ### Added
