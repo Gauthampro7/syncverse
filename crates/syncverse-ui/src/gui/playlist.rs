@@ -482,29 +482,9 @@ impl PlaylistManager {
                 continue;
             }
 
-            let unescaped = if let Some(after) = trimmed.strip_prefix("file://") {
-                let path_part = after.strip_prefix("localhost").unwrap_or(after);
-                let mut decoded = decode_percent_encoded(path_part);
-                if decoded.starts_with('/') && decoded.len() >= 3 && decoded.as_bytes()[2] == b':' {
-                    decoded.remove(0);
-                }
-                decoded
-            } else {
-                decode_percent_encoded(trimmed)
-            };
-
-            let is_abs = unescaped.is_empty()
-                || Path::new(&unescaped).is_absolute()
-                || (unescaped.len() >= 3
-                    && unescaped.as_bytes()[0].is_ascii_alphabetic()
-                    && unescaped.as_bytes()[1] == b':'
-                    && (unescaped.as_bytes()[2] == b'/' || unescaped.as_bytes()[2] == b'\\'));
-
-            let p = PathBuf::from(unescaped);
-            let full_path = if is_abs {
-                p
-            } else {
-                parent.join(p)
+            let Some(full_path) = resolve_playlist_location(trimmed, parent) else {
+                last_title = None;
+                continue;
             };
 
             if !self.contains(&full_path) {
@@ -522,6 +502,202 @@ impl PlaylistManager {
             self.rebuild_shuffle_order();
         }
         Ok(added)
+    }
+
+    /// Saves the current playlist queue to a PLS (`.pls`, Version 2) INI file at `path`.
+    pub fn save_to_pls(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        writeln!(file, "[playlist]")?;
+        writeln!(file, "NumberOfEntries={}", self.items.len())?;
+        for (idx, item) in self.items.iter().enumerate() {
+            let n = idx + 1;
+            let loc: String = item
+                .path
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n'))
+                .collect();
+            let title: String = item
+                .filename
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            writeln!(file, "File{n}={loc}")?;
+            writeln!(file, "Title{n}={title}")?;
+        }
+        writeln!(file, "Version=2")?;
+        Ok(())
+    }
+
+    /// Loads multimedia items from a PLS (`.pls`, Shoutcast/Icecast/Winamp/VLC INI) playlist file.
+    ///
+    /// Matches `[playlist]` sections case-insensitively, parses `File1=`..`FileN=` and optional
+    /// `Title1=`..`TitleN=` in ascending numerical order, supports `file://` URIs, relative paths,
+    /// and HTTP(S)/RTSP stream URLs, and bounds entries against malformed inputs.
+    pub fn load_from_pls(&mut self, path: &Path) -> std::io::Result<usize> {
+        use std::collections::BTreeMap;
+        use std::io::BufRead;
+
+        let file = std::fs::File::open(path)?;
+        let reader = std::io::BufReader::new(file);
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut in_playlist_section = false;
+        let mut saw_any_section = false;
+        let mut files: BTreeMap<usize, String> = BTreeMap::new();
+        let mut titles: BTreeMap<usize, String> = BTreeMap::new();
+
+        for line in reader.lines() {
+            let line = line?;
+            let trimmed = line.trim().trim_start_matches('\u{feff}');
+            if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                saw_any_section = true;
+                let section = trimmed[1..trimmed.len() - 1].trim();
+                in_playlist_section = section.eq_ignore_ascii_case("playlist");
+                continue;
+            }
+            if saw_any_section && !in_playlist_section {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = raw_key.trim();
+            let val = raw_val.trim();
+            if val.is_empty() {
+                continue;
+            }
+
+            if key.len() > 4 && key[..4].eq_ignore_ascii_case("file") {
+                if let Ok(idx) = key[4..].parse::<usize>() {
+                    if (1..=MAX_PLAYLIST_ENTRIES).contains(&idx)
+                        && files.len() < MAX_PLAYLIST_ENTRIES
+                    {
+                        files.insert(idx, val.to_string());
+                    }
+                }
+            } else if key.len() > 5 && key[..5].eq_ignore_ascii_case("title") {
+                if let Ok(idx) = key[5..].parse::<usize>() {
+                    if (1..=MAX_PLAYLIST_ENTRIES).contains(&idx)
+                        && titles.len() < MAX_PLAYLIST_ENTRIES
+                    {
+                        titles.insert(idx, val.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut added = 0;
+        for (idx, raw_loc) in files {
+            let Some(full_path) = resolve_playlist_location(&raw_loc, parent) else {
+                continue;
+            };
+            if !self.contains(&full_path) {
+                let item = match titles.remove(&idx).filter(|t| !t.is_empty()) {
+                    Some(t) => PlaylistItem::with_title(full_path, t),
+                    None => PlaylistItem::new(full_path),
+                };
+                self.items.push(item);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.rebuild_shuffle_order();
+        }
+        Ok(added)
+    }
+
+    /// Saves the current playlist queue to a UTF-8 XSPF 1.0 (`.xspf`) XML playlist file at `path`.
+    pub fn save_to_xspf(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        writeln!(file, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+        writeln!(file, "<playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">")?;
+        writeln!(file, "  <trackList>")?;
+        for item in &self.items {
+            let loc = escape_xml_entities(&item.path.to_string_lossy());
+            let title = escape_xml_entities(&item.filename);
+            writeln!(file, "    <track>")?;
+            writeln!(file, "      <location>{loc}</location>")?;
+            writeln!(file, "      <title>{title}</title>")?;
+            writeln!(file, "    </track>")?;
+        }
+        writeln!(file, "  </trackList>")?;
+        writeln!(file, "</playlist>")?;
+        Ok(())
+    }
+
+    /// Loads multimedia items from an XSPF (`.xspf`, XML Shareable Playlist Format) file.
+    ///
+    /// Extracts `<track>` blocks for `<location>` and optional `<title>`, unescapes XML entities,
+    /// decodes `file://` URIs, relative paths, and HTTP(S)/RTSP stream URLs, and handles
+    /// malformed or unclosed XML safely without panicking.
+    pub fn load_from_xspf(&mut self, path: &Path) -> std::io::Result<usize> {
+        let bytes = std::fs::read(path)?;
+        let content = String::from_utf8_lossy(&bytes);
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut added = 0;
+        let mut cursor = 0usize;
+        let mut tracks_parsed = 0usize;
+
+        while tracks_parsed < MAX_PLAYLIST_ENTRIES {
+            let Some((block_start, block_end, next_cursor)) =
+                find_xml_element_inner(&content, cursor, "track")
+            else {
+                break;
+            };
+            cursor = next_cursor;
+            tracks_parsed += 1;
+
+            let block = &content[block_start..block_end];
+            let Some((loc_start, loc_end, _)) = find_xml_element_inner(block, 0, "location") else {
+                continue;
+            };
+            let raw_loc = unescape_xml_entities(block[loc_start..loc_end].trim());
+            let Some(full_path) = resolve_playlist_location(&raw_loc, parent) else {
+                continue;
+            };
+
+            let title = find_xml_element_inner(block, 0, "title")
+                .map(|(ts, te, _)| unescape_xml_entities(block[ts..te].trim()))
+                .filter(|t| !t.is_empty());
+
+            if !self.contains(&full_path) {
+                let item = match title {
+                    Some(t) => PlaylistItem::with_title(full_path, t),
+                    None => PlaylistItem::new(full_path),
+                };
+                self.items.push(item);
+                added += 1;
+            }
+        }
+
+        if added > 0 {
+            self.rebuild_shuffle_order();
+        }
+        Ok(added)
+    }
+
+    /// Auto-detects the playlist format from `path`'s extension and loads its tracks.
+    ///
+    /// Dispatches `.pls` to [`Self::load_from_pls`], `.xspf` to [`Self::load_from_xspf`],
+    /// and `.m3u` / `.m3u8` (or any other extension) to [`Self::load_from_m3u`].
+    pub fn load_playlist_auto(&mut self, path: &Path) -> std::io::Result<usize> {
+        match path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("pls") => self.load_from_pls(path),
+            Some("xspf") => self.load_from_xspf(path),
+            _ => self.load_from_m3u(path),
+        }
     }
 
     /// Clears all items from the playlist queue.
@@ -824,13 +1000,17 @@ impl PlaylistDialog {
                     if ui.button("➕ Add...").on_hover_text("Add media files to queue").clicked() {
                         action = Some(PlaylistAction::AddMediaFiles);
                     }
-                    if ui.button("📂 Load M3U...").on_hover_text("Load playlist from .m3u or .m3u8 file").clicked() {
+                    if ui
+                        .button("📂 Load Playlist...")
+                        .on_hover_text("Load playlist from .m3u, .m3u8, .pls, or .xspf file")
+                        .clicked()
+                    {
                         action = Some(PlaylistAction::LoadM3u);
                     }
                     let has_items = !manager.items.is_empty();
                     let save_btn = ui
-                        .add_enabled(has_items, egui::Button::new("💾 Save M3U..."))
-                        .on_hover_text("Save current queue as .m3u playlist")
+                        .add_enabled(has_items, egui::Button::new("💾 Save Playlist..."))
+                        .on_hover_text("Save current queue as .m3u, .pls, or .xspf playlist")
                         .on_disabled_hover_text("Add tracks to save a playlist");
                     if save_btn.clicked() {
                         action = Some(PlaylistAction::SaveM3u);
@@ -1009,6 +1189,182 @@ impl PlaylistDialog {
         self.is_open = is_open;
         action
     }
+}
+
+/// Upper bound on entries parsed from a single PLS or XSPF playlist file.
+const MAX_PLAYLIST_ENTRIES: usize = 100_000;
+
+/// Returns `true` if `s` starts with a recognized network stream URL scheme.
+fn is_stream_url(s: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "http://", "https://", "rtsp://", "rtsps://", "rtmp://", "mms://", "udp://", "rtp://",
+    ];
+    SCHEMES.iter().any(|scheme| {
+        s.len() >= scheme.len() && s[..scheme.len()].eq_ignore_ascii_case(scheme)
+    })
+}
+
+/// Resolves a playlist location (stream URL, `file://` URI, absolute path, or relative path)
+/// against the playlist's `parent` directory.
+fn resolve_playlist_location(raw: &str, parent: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_stream_url(trimmed) {
+        return Some(PathBuf::from(trimmed));
+    }
+
+    let unescaped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after = &trimmed[7..];
+        let path_part = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("localhost") {
+            &after[9..]
+        } else {
+            after
+        };
+        let mut decoded = decode_percent_encoded(path_part);
+        if decoded.starts_with('/') && decoded.len() >= 3 && decoded.as_bytes()[2] == b':' {
+            decoded.remove(0);
+        }
+        decoded
+    } else {
+        decode_percent_encoded(trimmed)
+    };
+
+    if unescaped.is_empty() {
+        return None;
+    }
+
+    let is_abs = Path::new(&unescaped).is_absolute()
+        || (unescaped.len() >= 3
+            && unescaped.as_bytes()[0].is_ascii_alphabetic()
+            && unescaped.as_bytes()[1] == b':'
+            && (unescaped.as_bytes()[2] == b'/' || unescaped.as_bytes()[2] == b'\\'));
+
+    let p = PathBuf::from(unescaped);
+    if is_abs {
+        Some(p)
+    } else {
+        Some(parent.join(p))
+    }
+}
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) for safe XSPF serialization.
+fn escape_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Unescapes standard XML named and numeric character references without panicking on malformed input.
+fn unescape_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded: Option<char> = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with('#') => {
+                    let num_part = &entity[1..];
+                    let code = if let Some(hex) = num_part.strip_prefix('x').or_else(|| num_part.strip_prefix('X')) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num_part.parse::<u32>().ok()
+                    };
+                    code.and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Finds the next `<tag ...>inner</tag>` element in `xml` starting at byte offset `from`
+/// (case-insensitive tag name). Returns `(inner_start, inner_end, next_cursor)` or `None`.
+fn find_xml_element_inner(xml: &str, from: usize, tag: &str) -> Option<(usize, usize, usize)> {
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let mut pos = from;
+
+    while pos < bytes.len() {
+        let rel = xml[pos..].find('<')?;
+        let open_start = pos + rel;
+        let name_start = open_start + 1;
+        let name_end = name_start.checked_add(tag_bytes.len())?;
+        if name_end > bytes.len() {
+            return None;
+        }
+
+        if bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes) {
+            let next_byte = bytes.get(name_end).copied();
+            let valid_delim = matches!(
+                next_byte,
+                Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+            );
+            if valid_delim {
+                let gt_rel = xml[name_end..].find('>')?;
+                let gt_pos = name_end + gt_rel;
+                // Self-closing tag `<tag .../>` has no inner content; skip past it.
+                let before_gt = xml[name_end..gt_pos].trim_end();
+                if before_gt.ends_with('/') {
+                    pos = gt_pos + 1;
+                    continue;
+                }
+                let inner_start = gt_pos + 1;
+
+                // Search for matching closing `</tag>` (case-insensitive).
+                let mut close_search = inner_start;
+                while close_search < bytes.len() {
+                    let c_rel = xml[close_search..].find("</")?;
+                    let close_start = close_search + c_rel;
+                    let c_name_start = close_start + 2;
+                    let c_name_end = c_name_start.checked_add(tag_bytes.len())?;
+                    if c_name_end > bytes.len() {
+                        return None;
+                    }
+                    if bytes[c_name_start..c_name_end].eq_ignore_ascii_case(tag_bytes) {
+                        let after_name = &xml[c_name_end..];
+                        if let Some(c_gt_rel) = after_name.find('>') {
+                            if after_name[..c_gt_rel].trim().is_empty() {
+                                let next_cursor = c_name_end + c_gt_rel + 1;
+                                return Some((inner_start, close_start, next_cursor));
+                            }
+                        }
+                    }
+                    close_search = close_start + 2;
+                }
+                return None;
+            }
+        }
+        pos = open_start + 1;
+    }
+    None
 }
 
 /// Decodes URL percent-encoded characters (e.g. `%20` to space).
