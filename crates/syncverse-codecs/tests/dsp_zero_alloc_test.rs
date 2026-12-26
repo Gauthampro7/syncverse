@@ -5,7 +5,8 @@
 //! - [`WsolaTimeStretcher`]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use syncverse_codecs::audio::dsp::NightModeProcessor;
 use syncverse_codecs::{
@@ -15,16 +16,34 @@ use syncverse_codecs::{
 
 struct CountingAllocator;
 
+/// Fast global gate so allocations are only inspected while a test is actively
+/// measuring a hot path. Per-thread tracking prevents unrelated threads (such
+/// as the `libtest` harness thread) from causing false-positive counts.
 static TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
-static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter when
-// allocation tracking is enabled on the single-threaded test section.
+thread_local! {
+    static IN_HOT_PATH: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_alloc() {
+    if !TRACKING_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = IN_HOT_PATH.try_with(|in_hot| {
+        if in_hot.get() {
+            let _ = THREAD_ALLOC_CALLS.try_with(|count| {
+                count.set(count.get() + 1);
+            });
+        }
+    });
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing a
+// thread-local counter when allocation tracking is enabled on the current thread.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         // SAFETY: Forwards exact layout to System allocator.
         unsafe { System.alloc(layout) }
     }
@@ -35,9 +54,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING_ENABLED.load(Ordering::Relaxed) {
-            ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        record_alloc();
         // SAFETY: Forwards exact arguments to System allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -47,11 +64,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL: CountingAllocator = CountingAllocator;
 
 fn assert_zero_allocs<F: FnOnce()>(label: &str, f: F) {
-    ALLOC_CALLS.store(0, Ordering::SeqCst);
+    // Ensure thread-local slots are initialized before measuring.
+    THREAD_ALLOC_CALLS.with(|count| count.set(0));
+    IN_HOT_PATH.with(|in_hot| in_hot.set(true));
     TRACKING_ENABLED.store(true, Ordering::SeqCst);
     f();
     TRACKING_ENABLED.store(false, Ordering::SeqCst);
-    let count = ALLOC_CALLS.load(Ordering::SeqCst);
+    IN_HOT_PATH.with(|in_hot| in_hot.set(false));
+    let count = THREAD_ALLOC_CALLS.with(Cell::get);
     assert_eq!(
         count, 0,
         "hot path `{label}` performed {count} heap allocation(s); expected 0"
