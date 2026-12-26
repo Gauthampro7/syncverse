@@ -4,6 +4,18 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-26
+
+### Added
+- **External Audio Track Engine & Auto-Discovery**: Load separate `.mka`, `.flac`, `.aac`, `.mp3`, `.opus`, and `.wav` dubbed or commentary audio tracks synchronized to the main video clock with seek/delay/output-mode parity, plus automatic sibling audio track discovery alongside opened media.
+- **3D Cube LUT (`.cube`) Color Grading & GPU Lookup**: Pure-Rust Adobe/DaVinci `.cube` 3D LUT parser (`LUT_3D_SIZE` up to 65), built-in cinematic presets (`Warm Cinema 2383`, `Teal & Orange`, `Anime Vivid`, `Monochrome Noir`), adjustable LUT intensity (`0%–100%`), and single-pass GPU trilinear LUT atlas sampling inside `GPU_VIDEO_WGSL` (zero cost when disabled).
+- **Smart Chapter Skip & Sleep Timer**: Multi-language chapter classifier (`Intro`/`OP`, `Recap`, `Outro`/`ED`/`Credits`, `Preview`) with a non-intrusive floating **"⏭ Skip Intro"** pill (plus solo auto-skip option that safely yields to manual prompt in watch parties), and a built-in **Sleep Timer** (`15m`/`30m`/`45m`/`60m`/`End of File`) with smooth 5-second audio fade-out before pausing.
+- **Live Watch-Party Network & Sync Telemetry Graph**: Zero-allocation 60-sample RTT & Drift dual-sparkline graph with `±15 ms` deadband shading, p95 RTT/jitter stats, stability score, and PLL zone/transport indicators inside the Watch-Party sidebar.
+- **Expanded Adversarial Fuzz Hardening**: 15,000+ deterministic fuzz iterations hardening PLS/XSPF/M3U playlists, chat/JSONL export, slash commands, keybinding/settings parsers, and ASS motion/karaoke math.
+
+### Changed
+- Updated `README.md` with `v1.6.0` feature highlights.
+
 ## [1.5.0] - 2026-12-26
 
 ### Added

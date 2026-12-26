@@ -49,6 +49,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Watch-Party Moderation & Room Lock**: Host `/kick`, `/ban`, `/unban`, and `/lock` / `/unlock` controls with peer-IP and username banlist enforcement.
   - **Customizable Keybindings & Presets**: Zero-allocation `KeyBindings` registry with **Syncverse Default**, **mpv**, **VLC**, and **YouTube** presets, live conflict detection, and atomic `settings.cfg` persistence.
   - **Chat Transcript & Playlist Support**: Pure-Rust `/export-chat [md|txt|jsonl|bookmarks]` exporter and `.pls` / `.xspf` playlist parsers/exporters with automatic drag-and-drop detection.
+- **v1.6.0 External Audio, 3D LUT Grading, Smart Skip, Sleep Timer & Telemetry**:
+  - **External Audio Tracks & Auto-Discovery**: Load separate `.mka`/`.flac`/`.aac`/`.mp3`/`.opus`/`.wav` dubbed or commentary tracks synchronized to the main video clock with seek/delay/output-mode parity and automatic sibling discovery.
+  - **3D Cube LUT (`.cube`) Color Grading**: Pure-Rust Adobe/DaVinci `.cube` parser (`LUT_3D_SIZE` up to 65), built-in cinematic presets (`Warm Cinema 2383`, `Teal & Orange`, `Anime Vivid`, `Monochrome Noir`), intensity slider (`0%–100%`), and single-pass GPU trilinear sampling in `GPU_VIDEO_WGSL`.
+  - **Smart Chapter Skip & Sleep Timer**: Multi-language chapter classifier (`Intro`/`OP`, `Recap`, `Outro`/`ED`/`Credits`, `Preview`) with a floating **"⏭ Skip Intro"** pill (solo auto-skip yields to manual prompt in watch parties), plus a **Sleep Timer** (`15m`/`30m`/`45m`/`60m`/`End of File`) with 5-second audio fade-out.
+  - **Live Watch-Party Telemetry Graph**: Zero-allocation 60-sample RTT & Drift dual-sparkline graph with `±15 ms` deadband shading, p95 RTT/jitter stats, stability score, and PLL zone/transport indicators.
+  - **Expanded Fuzz Hardening**: 15,000+ deterministic adversarial fuzz iterations covering playlists, chat/JSONL export, slash commands, keybinding/settings parsers, and ASS motion/karaoke math.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
