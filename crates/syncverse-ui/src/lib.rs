@@ -11,6 +11,7 @@ pub mod event;
 pub mod gui;
 pub mod osd;
 pub mod overlay;
+pub mod qr_code;
 pub mod render;
 pub mod scrubber;
 pub mod snapshot;
@@ -52,6 +53,7 @@ pub use overlay::{
     evaluate_sync_health, format_timecode_hud, BoundedChatOverlay, ChatBubble, FontAtlasAlpha8,
     SyncBadgeColor, TransportGlyph, TransportGlyphKind,
 };
+pub use qr_code::{render_qr_code, QrCode, QrError};
 pub use render::{
     render_half_block_canvas, render_half_block_row, render_styled_scrubber_bar,
     render_sync_diagnostics_panel, ScrubberStyle,
