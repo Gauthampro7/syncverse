@@ -61,6 +61,12 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Fuzzy Command Palette (`Ctrl+K`)**: Instant keyboard launcher searching 35+ actions across Playback, Video/LUT/Transforms, Audio/DSP, Subtitles, Watch Party, and Tools with live fuzzy scoring and shortcut chips.
   - **Video Contact Sheet / Storyboard PNG Exporter**: Pure-Rust `4×4` multi-frame PNG storyboard generator with dark metadata header, stamped timestamps, cooperative cancellation, and live progress.
   - **Expanded Fuzz Hardening**: 18,000+ deterministic fuzz iterations hardening `.cube` 3D LUT parsing/trilinear sampling, watch-party sync graph metrics, multi-language chapter classification, and sleep timer math.
+- **v1.8.0 Loudness Leveler, Invite QR Codes, Subtitle Search & Stream Bookmarks**:
+  - **Real-Time Dynamic Loudness Leveler (ITU-R BS.1770 AGC)**: Zero-allocation loudness normalization (`Web -14 LUFS`, `Cinema -16 LUFS`, `Broadcast -23 LUFS`) with a `-55 LUFS` noise gate, smooth gain riding, brickwall true-peak limiter, and live gain HUD in the Effects dialog.
+  - **Pure-Rust Scannable Invite QR Codes**: Zero-dependency ISO/IEC 18004 QR generator (Versions 1–10, GF(256) Reed-Solomon ECC) rendered pixel-snapped inside the Host Watch Party dialog for instant sharing.
+  - **Subtitle Dialogue Search (`Ctrl+Shift+F`) & Export**: Instant multi-token & CJK subtitle search modal with click-to-seek, plus 1-click export to `.srt`, `.vtt`, or `.txt` transcript.
+  - **Saved Stream Bookmarks & Recent URL History (`Ctrl+U`)**: Pinned and recent HTTP(S)/HLS/DASH/RTSP stream bookmarks persisted atomically in the Open Network URL dialog.
+  - **CI Resilience & Fuzz Hardening**: OS-assigned ephemeral `:0` UDP test bindings and 15,000+ deterministic fuzz iterations hardening `fuzzy_score`, Contact Sheet rendering, and the 512-pt FFT spectrum analyzer.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---
@@ -142,6 +148,7 @@ syncverse play ~/Videos/movie.mkv --terminal
 | **Media info and codec statistics** | — | <kbd>Ctrl</kbd> + <kbd>I</kbd> or <kbd>Ctrl</kbd> + <kbd>J</kbd> |
 | **Stats for Nerds telemetry HUD** | — | <kbd>Shift</kbd> + <kbd>I</kbd> |
 | **Command Palette (fuzzy action launcher)** | — | <kbd>Ctrl</kbd> + <kbd>K</kbd> |
+| **Subtitle Dialogue Search** | — | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> |
 | **Effects (equalizer, video adjustments)** | — | <kbd>Ctrl</kbd> + <kbd>E</kbd> |
 | **Screenshot** | — | <kbd>F8</kbd> or <kbd>Ctrl</kbd> + <kbd>S</kbd> |
 | **Toggle Watch-Party Sidebar** | Chat icon or `View -> Sidebar` | <kbd>Tab</kbd> |

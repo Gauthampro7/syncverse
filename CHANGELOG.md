@@ -4,6 +4,20 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-26
+
+### Added
+- **Zero-Allocation Real-Time Dynamic Loudness Leveler (ITU-R BS.1770 AGC)**: Automatically normalizes untagged movies, streams, and podcasts to selectable targets (`Web -14 LUFS`, `Cinema -16 LUFS`, `Broadcast -23 LUFS`) with a `-55 LUFS` anti-pumping noise gate, smooth attack/release gain riding, brickwall true-peak limiter, and live gain HUD in the Effects dialog (`0` heap allocations on the audio hot path).
+- **Pure-Rust Scannable Invite QR Codes**: Zero-dependency ISO/IEC 18004 Byte-mode QR code generator (Versions 1–10 with GF(256) Reed-Solomon ECC and optimal 8-mask penalty scoring) rendered pixel-snapped inside the Host Watch Party dialog for instant mobile/laptop invite sharing.
+- **Subtitle Dialogue Search (`Ctrl+Shift+F`) & SRT/VTT/Transcript Export**: Instant case-insensitive multi-token & CJK subtitle search modal clicking straight to any line's timestamp, plus 1-click export of loaded subtitles to `.srt`, `.vtt`, or plain-text `.txt` transcript.
+- **Saved Stream Bookmarks & Recent URL History (`Ctrl+U`)**: Atomic TSV-persisted pinned and recent HTTP(S)/HLS/DASH/RTSP stream bookmarks integrated directly inside the Open Network URL dialog with pin/unpin, search, and 1-click playback.
+
+### Changed
+- Updated `README.md` with `v1.8.0` feature highlights and the `Ctrl+Shift+F` Subtitle Dialogue Search shortcut.
+
+### Fixed
+- **CI Port-Flake Elimination & v1.7 Adversarial Fuzz Hardening**: Replaced hardcoded test UDP ports with OS-assigned ephemeral `:0` bindings and added 15,000+ deterministic fuzz iterations hardening `fuzzy_score`, Contact Sheet rendering, and the 512-pt FFT spectrum analyzer.
+
 ## [1.7.0] - 2026-12-26
 
 ### Added
