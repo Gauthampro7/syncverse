@@ -9,6 +9,7 @@ pub mod debouncer;
 pub mod error;
 pub mod event;
 pub mod gui;
+pub mod histogram;
 pub mod osd;
 pub mod overlay;
 pub mod qr_code;
@@ -44,6 +45,9 @@ pub use gui::{
     VolumeControlState, WindowsMediaController, WindowsMediaMetadata, ZoomMode,
     compute_effective_pts, find_active_cue, find_active_cue_text, find_active_cues,
     REACTION_PRESETS, SUPPORTED_EXTENSIONS, SUPPORTED_PLAYLIST_EXTENSIONS, SUPPORTED_SPEEDS,
+};
+pub use histogram::{
+    render_video_histogram, HistogramMode, VideoHistogram, HISTOGRAM_BINS,
 };
 pub use osd::{
     calculate_alpha_dwell_fade, evaluate_tight_sync_badge, render_faded_chat_comment,
