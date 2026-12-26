@@ -1200,7 +1200,8 @@ fn is_stream_url(s: &str) -> bool {
         "http://", "https://", "rtsp://", "rtsps://", "rtmp://", "mms://", "udp://", "rtp://",
     ];
     SCHEMES.iter().any(|scheme| {
-        s.len() >= scheme.len() && s[..scheme.len()].eq_ignore_ascii_case(scheme)
+        s.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
     })
 }
 
@@ -1215,9 +1216,15 @@ fn resolve_playlist_location(raw: &str, parent: &Path) -> Option<PathBuf> {
         return Some(PathBuf::from(trimmed));
     }
 
-    let unescaped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let unescaped = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
         let after = &trimmed[7..];
-        let path_part = if after.len() >= 9 && after[..9].eq_ignore_ascii_case("localhost") {
+        let path_part = if after
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost"))
+        {
             &after[9..]
         } else {
             after
