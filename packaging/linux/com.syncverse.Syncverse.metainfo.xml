@@ -34,6 +34,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.8.0" date="2026-12-26">
+      <description>
+        <p>
+          Syncverse v1.8.0 adds a zero-allocation ITU-R BS.1770 real-time
+          dynamic loudness leveler (AGC), pure-Rust scannable invite QR codes
+          in the Host Watch Party dialog, Ctrl+Shift+F subtitle dialogue search
+          with SRT/VTT/transcript export, saved stream bookmarks (Ctrl+U), and
+          CI port-flake elimination with expanded adversarial fuzz hardening.
+        </p>
+      </description>
+    </release>
     <release version="1.7.0" date="2026-12-26">
       <description>
         <p>
