@@ -6,6 +6,7 @@ pub mod equalizer;
 pub mod opus;
 pub mod pcm;
 pub mod resampler;
+pub mod spectrum;
 pub mod universal;
 pub mod vorbis;
 pub mod wsola;
@@ -23,6 +24,9 @@ pub use equalizer::{
 pub use opus::{unpack_opus_packet, OpusBandwidth, OpusMode, OpusToc};
 pub use pcm::{unpack_pcm, PcmFormat};
 pub use resampler::LinearResampler;
+pub use spectrum::{
+    AudioSpectrumAnalyzer, SpectrumSnapshot, SPECTRUM_BAR_COUNT, SPECTRUM_FFT_SIZE,
+};
 pub use universal::{AudioOutputMode, UniversalAudioDecoder, UniversalAudioError};
 pub use vorbis::{unpack_vorbis_audio_packet, VorbisIdentificationHeader};
 pub use wsola::{
