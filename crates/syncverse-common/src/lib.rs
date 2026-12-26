@@ -6,6 +6,7 @@
 
 pub mod crc;
 pub mod error;
+pub mod keybindings;
 pub mod path;
 pub mod reader;
 pub mod subtitles;
@@ -14,6 +15,7 @@ pub mod userdata;
 
 pub use crc::Crc32;
 pub use error::CommonError;
+pub use keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset, LogicalKey};
 pub use path::{find_next_episode, normalize_target_path};
 pub use reader::{BitReader, ByteReader};
 pub use subtitles::{

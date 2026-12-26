@@ -16,6 +16,7 @@
 //! * [`ResumeStore`] is an LRU (500) map from [`FileKey`] to [`ResumeEntry`].
 
 use crate::crc::Crc32;
+use crate::keybindings::{KeyAction, KeyBindings, KeyCombo, KeybindPreset};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -329,6 +330,10 @@ pub mod keys {
     pub const PREFERRED_AUDIO_LANGS: &str = "preferred_audio_langs";
     /// Comma-separated preferred subtitle ISO 639-1/639-2 language codes (e.g. `"eng,en"`).
     pub const PREFERRED_SUB_LANGS: &str = "preferred_sub_langs";
+    /// Active keyboard shortcut preset identifier (`"syncverse"`, `"mpv"`, `"vlc"`, `"youtube"`, or `"custom"`).
+    pub const KEYBIND_PRESET: &str = "keybind.preset";
+    /// Key prefix for per-action keyboard shortcut overrides (`keybind.<action_key>=<combo|none>`).
+    pub const KEYBIND_PREFIX: &str = "keybind.";
 }
 
 /// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
@@ -529,6 +534,54 @@ impl Settings {
     pub fn set_preferred_sub_langs(&mut self, langs: &str) {
         let normalized = parse_lang_list(langs).join(",");
         self.set(keys::PREFERRED_SUB_LANGS, normalized);
+    }
+
+    /// Loads [`KeyBindings`] from `keybind.preset` and `keybind.<action>` entries.
+    ///
+    /// Missing or malformed entries fall back safely to the selected preset (or
+    /// [`KeybindPreset::SyncverseDefault`] when unset). A value of `"none"` unbinds
+    /// that action.
+    pub fn load_keybindings(&self) -> KeyBindings {
+        let mut kb = self
+            .get(keys::KEYBIND_PRESET)
+            .and_then(KeybindPreset::from_id)
+            .map(KeyBindings::from_preset)
+            .unwrap_or_default();
+
+        for &action in KeyAction::ALL {
+            let key = format!("{}{}", keys::KEYBIND_PREFIX, action.config_key());
+            if let Some(raw) = self.get(&key) {
+                let val = raw.trim();
+                if val.eq_ignore_ascii_case("none") {
+                    kb.unbind(action);
+                } else if let Some(combo) = KeyCombo::parse(val) {
+                    let _ = kb.rebind(action, combo);
+                }
+            }
+        }
+
+        kb
+    }
+
+    /// Persists [`KeyBindings`] into `settings.conf` using `keybind.preset=<id>` and
+    /// `keybind.<action_key>=<combo|none>` without disturbing any unrelated settings keys.
+    pub fn save_keybindings(&mut self, bindings: &KeyBindings) {
+        if let Some(preset) = bindings.preset() {
+            self.set(keys::KEYBIND_PRESET, preset.id());
+            for &action in KeyAction::ALL {
+                let key = format!("{}{}", keys::KEYBIND_PREFIX, action.config_key());
+                self.remove(&key);
+            }
+        } else {
+            self.set(keys::KEYBIND_PRESET, "custom");
+            for &action in KeyAction::ALL {
+                let key = format!("{}{}", keys::KEYBIND_PREFIX, action.config_key());
+                match bindings.binding_for(action) {
+                    Some(combo) => self.set(&key, combo.to_string()),
+                    None => self.set(&key, "none"),
+                }
+            }
+        }
     }
 }
 
