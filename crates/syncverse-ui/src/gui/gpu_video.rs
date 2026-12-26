@@ -13,6 +13,7 @@ use syncverse_codecs::{
     VideoFrameRGBA, VideoTransferFunction,
 };
 
+use crate::gui::cube_lut::CubeLut3D;
 use crate::gui::video_effects::{VideoColorAdjustments, VideoDeinterlaceMode, VideoScalingFilter};
 
 /// Pixel format discriminant for 8-bit tri-planar YUV 4:2:0 (`I420`).
@@ -254,6 +255,12 @@ struct VideoUniforms {
     frame_dims: vec4<f32>,
     // x: sharpness (0..1), y: deband_threshold (0..1), z: deband_grain (0..1), w: scaling_filter (0=Bilinear, 1=BicubicCatmullRom)
     post_params: vec4<f32>,
+    // x: lut_size (0 or >=2), y: lut_intensity (0..1), zw: reserved
+    lut_params: vec4<f32>,
+    // xyz: 3D LUT input domain minimum, w: unused
+    lut_domain_min: vec4<f32>,
+    // xyz: 3D LUT input domain maximum, w: unused
+    lut_domain_max: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VideoUniforms;
@@ -261,6 +268,7 @@ struct VideoUniforms {
 @group(0) @binding(2) var tex_uv: texture_2d<f32>;
 @group(0) @binding(3) var tex_v: texture_2d<f32>;
 @group(0) @binding(4) var video_sampler: sampler;
+@group(0) @binding(5) var tex_lut: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -607,6 +615,34 @@ fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
     return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
 }
 
+// Single-pass hardware-bilinear trilinear 3D LUT sampler over a horizontal strip atlas
+// packed as width = N*N, height = N, where lattice entry (r, g, b) sits at texel (b*N + r, g).
+fn sample_cube_lut_3d(
+    rgb: vec3<f32>,
+    lut_size: f32,
+    dom_min: vec3<f32>,
+    dom_max: vec3<f32>,
+) -> vec3<f32> {
+    let span = max(dom_max - dom_min, vec3<f32>(1e-5));
+    let norm = clamp((rgb - dom_min) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+    let max_idx = lut_size - 1.0;
+
+    let b_coord = norm.z * max_idx;
+    let b0 = floor(b_coord);
+    let b1 = min(b0 + 1.0, max_idx);
+    let b_frac = clamp(b_coord - b0, 0.0, 1.0);
+
+    let atlas_w = lut_size * lut_size;
+    let r_off = norm.x * max_idx + 0.5;
+    let v = (norm.y * max_idx + 0.5) / lut_size;
+    let u0 = (b0 * lut_size + r_off) / atlas_w;
+    let u1 = (b1 * lut_size + r_off) / atlas_w;
+
+    let c0 = textureSampleLevel(tex_lut, video_sampler, vec2<f32>(u0, v), 0.0).rgb;
+    let c1 = textureSampleLevel(tex_lut, video_sampler, vec2<f32>(u1, v), 0.0).rgb;
+    return mix(c0, c1, b_frac);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let y_uv = in.uv * u.tex_uv_scale.xy;
@@ -813,6 +849,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = clamp(mix(vec3<f32>(luma), rgb, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
+    // Single-pass 3D Cube LUT color grading (0 GPU cost when disabled)
+    let lut_size = u.lut_params.x;
+    let lut_intensity = clamp(u.lut_params.y, 0.0, 1.0);
+    if (lut_intensity > 0.0 && lut_size >= 2.0) {
+        let graded = sample_cube_lut_3d(rgb, lut_size, u.lut_domain_min.xyz, u.lut_domain_max.xyz);
+        rgb = clamp(mix(rgb, graded, lut_intensity), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
     // Convert to linear light if presenting into an sRGB-aware framebuffer
     if (u.tonemap_params.w > 0.5) {
         rgb = srgb_to_linear(rgb);
@@ -824,7 +868,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 /// 16-byte WGSL std140-aligned uniform buffer uploaded to the GPU video shader.
 ///
-/// Exact memory size: `6 * 16 = 96` bytes (strictly aligned to 16-byte uniform boundaries).
+/// Exact memory size: `9 * 16 = 144` bytes (strictly aligned to 16-byte uniform boundaries).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct VideoShaderUniforms {
@@ -840,14 +884,20 @@ pub struct VideoShaderUniforms {
     pub frame_dims: [f32; 4],
     /// `[sharpness, deband_threshold, deband_grain, scaling_filter]`.
     pub post_params: [f32; 4],
+    /// `[lut_size, lut_intensity, 0.0, 0.0]`.
+    pub lut_params: [f32; 4],
+    /// `[domain_min_r, domain_min_g, domain_min_b, 0.0]`.
+    pub lut_domain_min: [f32; 4],
+    /// `[domain_max_r, domain_max_g, domain_max_b, 1.0]`.
+    pub lut_domain_max: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>() == 96);
+const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>() == 144);
 const _: () = assert!(std::mem::size_of::<VideoShaderUniforms>().is_multiple_of(16));
 
 impl VideoShaderUniforms {
-    /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`96` bytes).
-    pub const SIZE_BYTES: usize = 96;
+    /// Exact byte size of [`VideoShaderUniforms`] in WGSL std140 uniform layout (`144` bytes).
+    pub const SIZE_BYTES: usize = 144;
 
     /// Builds GPU shader uniforms from a [`VideoFramePlanar`], color adjustments, and tone-mapper
     /// with `0°` rotation.
@@ -974,7 +1024,44 @@ impl VideoShaderUniforms {
                 chroma_h as f32,
             ],
             post_params: post,
+            lut_params: [0.0, 0.0, 0.0, 0.0],
+            lut_domain_min: [0.0, 0.0, 0.0, 0.0],
+            lut_domain_max: [1.0, 1.0, 1.0, 1.0],
         }
+    }
+
+    /// Attaches active 3D Cube LUT dimensions, blend intensity (`[0.0, 1.0]`), and input domain
+    /// bounds to these shader uniforms. Passing `None` or `intensity <= 0.0` leaves the LUT
+    /// disabled (`0` GPU shader cost).
+    #[inline]
+    pub fn with_cube_lut(mut self, lut: Option<&CubeLut3D>, intensity: f32) -> Self {
+        let clamped_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(cube) = lut {
+            if cube.size >= 2 && clamped_intensity > 0.0 {
+                self.lut_params = [cube.size as f32, clamped_intensity, 0.0, 0.0];
+                self.lut_domain_min = [
+                    cube.domain_min[0],
+                    cube.domain_min[1],
+                    cube.domain_min[2],
+                    0.0,
+                ];
+                self.lut_domain_max = [
+                    cube.domain_max[0],
+                    cube.domain_max[1],
+                    cube.domain_max[2],
+                    1.0,
+                ];
+                return self;
+            }
+        }
+        self.lut_params = [0.0, 0.0, 0.0, 0.0];
+        self.lut_domain_min = [0.0, 0.0, 0.0, 0.0];
+        self.lut_domain_max = [1.0, 1.0, 1.0, 1.0];
+        self
     }
 
     /// Selects hardware-filtered `R16Unorm`/`Rg16Unorm` sampling for `P010LE` frames when
@@ -1042,6 +1129,9 @@ impl VideoShaderUniforms {
             self.tex_uv_scale,
             self.frame_dims,
             self.post_params,
+            self.lut_params,
+            self.lut_domain_min,
+            self.lut_domain_max,
         ] {
             for val in group {
                 out[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
@@ -1070,6 +1160,9 @@ pub struct GpuVideoResources {
     tex_y: wgpu::Texture,
     tex_uv: wgpu::Texture,
     tex_v: wgpu::Texture,
+    tex_lut: wgpu::Texture,
+    lut_dims: (u32, u32),
+    lut_generation: u64,
     bind_group: wgpu::BindGroup,
     current_key: Option<PlaneTextureKey>,
     target_is_srgb: bool,
@@ -1136,6 +1229,16 @@ impl GpuVideoResources {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1200,6 +1303,8 @@ impl GpuVideoResources {
         let tex_y = Self::create_plane_texture(device, "syncverse_y", 1, 1, wgpu::TextureFormat::R8Unorm);
         let tex_uv = Self::create_plane_texture(device, "syncverse_uv", 1, 1, wgpu::TextureFormat::R8Unorm);
         let tex_v = Self::create_plane_texture(device, "syncverse_v", 1, 1, wgpu::TextureFormat::R8Unorm);
+        let tex_lut =
+            Self::create_plane_texture(device, "syncverse_cube_lut", 1, 1, wgpu::TextureFormat::Rgba8Unorm);
 
         let bind_group = Self::create_bind_group(
             device,
@@ -1208,6 +1313,7 @@ impl GpuVideoResources {
             &tex_y,
             &tex_uv,
             &tex_v,
+            &tex_lut,
             &sampler,
         );
 
@@ -1219,6 +1325,9 @@ impl GpuVideoResources {
             tex_y,
             tex_uv,
             tex_v,
+            tex_lut,
+            lut_dims: (1, 1),
+            lut_generation: 0,
             bind_group,
             current_key: None,
             target_is_srgb: target_format.is_srgb(),
@@ -1262,6 +1371,7 @@ impl GpuVideoResources {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_bind_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -1269,11 +1379,13 @@ impl GpuVideoResources {
         tex_y: &wgpu::Texture,
         tex_uv: &wgpu::Texture,
         tex_v: &wgpu::Texture,
+        tex_lut: &wgpu::Texture,
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         let view_y = tex_y.create_view(&wgpu::TextureViewDescriptor::default());
         let view_uv = tex_uv.create_view(&wgpu::TextureViewDescriptor::default());
         let view_v = tex_v.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_lut = tex_lut.create_view(&wgpu::TextureViewDescriptor::default());
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("syncverse_gpu_video_bg"),
@@ -1299,11 +1411,78 @@ impl GpuVideoResources {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&view_lut),
+                },
             ],
         })
     }
 
+    /// Uploads a 3D LUT 2D horizontal strip atlas ONLY when `lut_generation` changes,
+    /// keeping steady-state per-frame GPU LUT upload cost strictly zero.
+    fn ensure_lut_uploaded(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cube_lut: Option<&CubeLut3D>,
+        lut_generation: u64,
+    ) {
+        if self.lut_generation == lut_generation {
+            return;
+        }
+        self.lut_generation = lut_generation;
+
+        let Some(cube) = cube_lut else {
+            return;
+        };
+        let (w, h, pixels) = cube.pack_rgba8_atlas();
+        if w == 0 || h == 0 || pixels.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        if self.lut_dims != (w, h) {
+            self.tex_lut = Self::create_plane_texture(
+                device,
+                "syncverse_cube_lut",
+                w,
+                h,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            self.lut_dims = (w, h);
+            self.bind_group = Self::create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &self.tex_y,
+                &self.tex_uv,
+                &self.tex_v,
+                &self.tex_lut,
+                &self.sampler,
+            );
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.tex_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     /// Ensures plane textures match `frame` dimensions/format and uploads plane data + uniforms.
+    #[allow(clippy::too_many_arguments)]
     fn upload_frame(
         &mut self,
         device: &wgpu::Device,
@@ -1312,6 +1491,9 @@ impl GpuVideoResources {
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
         rotation_degrees: i32,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+        lut_generation: u64,
     ) {
         if frame.width == 0 || frame.height == 0 {
             return;
@@ -1372,10 +1554,14 @@ impl GpuVideoResources {
                 &self.tex_y,
                 &self.tex_uv,
                 &self.tex_v,
+                &self.tex_lut,
                 &self.sampler,
             );
             self.current_key = Some(key);
         }
+
+        // Upload 3D LUT atlas only when LUT generation changes (0 GPU upload cost otherwise).
+        self.ensure_lut_uploaded(device, queue, cube_lut, lut_generation);
 
         // Upload plane 0 (Y)
         let y_bytes = frame.y_plane.as_slice();
@@ -1463,7 +1649,8 @@ impl GpuVideoResources {
             self.target_is_srgb,
             rotation_degrees,
         )
-        .with_native_p010(self.supports_16bit_norm);
+        .with_native_p010(self.supports_16bit_norm)
+        .with_cube_lut(cube_lut, lut_intensity);
         queue.write_buffer(&self.uniform_buffer, 0, &uniforms.to_bytes());
     }
 }
@@ -1492,6 +1679,12 @@ pub struct GpuVideoCallback {
     pub tonemap: ToneMapOperator,
     /// Clockwise rotation in degrees (`0`, `90`, `180`, or `270`).
     pub rotation_degrees: i32,
+    /// Optional active 3D Cube LUT applied on the GPU fragment shader.
+    pub cube_lut: Option<Arc<CubeLut3D>>,
+    /// Blend intensity for `cube_lut` in `[0.0, 1.0]`.
+    pub lut_intensity: f32,
+    /// Monotonic generation counter for caching 3D LUT GPU atlas uploads.
+    pub lut_generation: u64,
 }
 
 impl egui_wgpu::CallbackTrait for GpuVideoCallback {
@@ -1511,6 +1704,9 @@ impl egui_wgpu::CallbackTrait for GpuVideoCallback {
                 &self.adjustments,
                 self.tonemap,
                 self.rotation_degrees,
+                self.cube_lut.as_deref(),
+                self.lut_intensity,
+                self.lut_generation,
             );
         }
         Vec::new()
@@ -1550,6 +1746,31 @@ pub fn create_gpu_video_paint_callback_with_rotation(
     tonemap: ToneMapOperator,
     rotation_degrees: i32,
 ) -> PaintCallback {
+    create_gpu_video_paint_callback_with_lut(
+        video_rect,
+        frame,
+        adjustments,
+        tonemap,
+        rotation_degrees,
+        None,
+        0.0,
+        0,
+    )
+}
+
+/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] targeting `video_rect`
+/// with clockwise rotation and optional single-pass 3D Cube LUT grading.
+#[allow(clippy::too_many_arguments)]
+pub fn create_gpu_video_paint_callback_with_lut(
+    video_rect: Rect,
+    frame: Arc<VideoFramePlanar>,
+    adjustments: VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+    rotation_degrees: i32,
+    cube_lut: Option<Arc<CubeLut3D>>,
+    lut_intensity: f32,
+    lut_generation: u64,
+) -> PaintCallback {
     egui_wgpu::Callback::new_paint_callback(
         video_rect,
         GpuVideoCallback {
@@ -1557,6 +1778,9 @@ pub fn create_gpu_video_paint_callback_with_rotation(
             adjustments,
             tonemap,
             rotation_degrees: normalize_rotation_degrees(rotation_degrees),
+            cube_lut,
+            lut_intensity,
+            lut_generation,
         },
     )
 }
@@ -2139,6 +2363,8 @@ struct FallbackCacheKey {
     flip_vertical: bool,
     user_rotation_degrees: u16,
     deinterlace: VideoDeinterlaceMode,
+    lut_generation: u64,
+    lut_intensity_bits: u32,
 }
 
 impl FallbackCacheKey {
@@ -2146,6 +2372,8 @@ impl FallbackCacheKey {
         frame: &VideoFramePlanar,
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
+        lut_generation: u64,
+        lut_intensity: f32,
     ) -> Self {
         Self {
             pts_ms: frame.pts_ms,
@@ -2174,6 +2402,8 @@ impl FallbackCacheKey {
             flip_vertical: adjustments.flip_vertical,
             user_rotation_degrees: adjustments.normalized_rotation(),
             deinterlace: adjustments.deinterlace,
+            lut_generation,
+            lut_intensity_bits: lut_intensity.to_bits(),
         }
     }
 }
@@ -2185,6 +2415,9 @@ pub struct GpuVideoPresenter {
     fallback_packed_rgba: Vec<u8>,
     last_fallback_key: Option<FallbackCacheKey>,
     tonemap: ToneMapOperator,
+    cube_lut: Option<Arc<CubeLut3D>>,
+    lut_intensity: f32,
+    lut_generation: u64,
 }
 
 impl Default for GpuVideoPresenter {
@@ -2205,6 +2438,53 @@ impl GpuVideoPresenter {
             fallback_packed_rgba: Vec::new(),
             last_fallback_key: None,
             tonemap: ToneMapOperator::Bt2390,
+            cube_lut: None,
+            lut_intensity: 0.0,
+            lut_generation: 0,
+        }
+    }
+
+    /// Returns a reference to the active 3D Cube LUT, if any.
+    #[inline]
+    pub fn cube_lut(&self) -> Option<&Arc<CubeLut3D>> {
+        self.cube_lut.as_ref()
+    }
+
+    /// Returns the active 3D Cube LUT blend intensity (`[0.0, 1.0]`).
+    #[inline]
+    pub fn lut_intensity(&self) -> f32 {
+        self.lut_intensity
+    }
+
+    /// Returns the monotonic generation counter bumped whenever the active LUT table changes.
+    #[inline]
+    pub fn lut_generation(&self) -> u64 {
+        self.lut_generation
+    }
+
+    /// Sets the active 3D Cube LUT and blend intensity (`[0.0, 1.0]`).
+    ///
+    /// Increments `lut_generation` only when the underlying `Arc<CubeLut3D>` changes so sliding
+    /// `intensity` updates uniforms with zero GPU texture re-uploads.
+    pub fn set_cube_lut(&mut self, lut: Option<Arc<CubeLut3D>>, intensity: f32) {
+        let clamped_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lut_changed = match (&self.cube_lut, &lut) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            _ => true,
+        };
+        if lut_changed {
+            self.cube_lut = lut;
+            self.lut_generation = self.lut_generation.wrapping_add(1);
+            self.last_fallback_key = None;
+        }
+        if (self.lut_intensity - clamped_intensity).abs() > f32::EPSILON {
+            self.lut_intensity = clamped_intensity;
+            self.last_fallback_key = None;
         }
     }
 
@@ -2256,7 +2536,13 @@ impl GpuVideoPresenter {
         if frame.width == 0 || frame.height == 0 {
             return;
         }
-        let key = FallbackCacheKey::new(frame, &adjustments, self.tonemap);
+        let key = FallbackCacheKey::new(
+            frame,
+            &adjustments,
+            self.tonemap,
+            self.lut_generation,
+            self.lut_intensity,
+        );
         if self.last_fallback_key == Some(key) && self.fallback_texture.is_some() {
             return;
         }
@@ -2275,6 +2561,11 @@ impl GpuVideoPresenter {
                 let start = y * rgba.stride;
                 self.fallback_packed_rgba
                     .extend_from_slice(&rgba.data[start..start + w * 4]);
+            }
+        }
+        if let Some(ref lut) = self.cube_lut {
+            if self.lut_intensity > 0.0 {
+                lut.apply_to_rgba_in_place(&mut self.fallback_packed_rgba, self.lut_intensity);
             }
         }
         let img = ColorImage::from_rgba_unmultiplied([w, h], &self.fallback_packed_rgba);
@@ -2331,12 +2622,15 @@ impl GpuVideoPresenter {
         let rot = normalize_rotation_degrees(rotation_degrees);
         let painter = ui.painter().with_clip_rect(clip_rect);
         if self.wgpu_available {
-            let cb = create_gpu_video_paint_callback_with_rotation(
+            let cb = create_gpu_video_paint_callback_with_lut(
                 video_rect,
                 Arc::clone(frame),
                 adjustments,
                 self.tonemap,
                 rot,
+                self.cube_lut.clone(),
+                self.lut_intensity,
+                self.lut_generation,
             );
             painter.add(cb);
         } else {
@@ -2403,9 +2697,9 @@ mod tests {
 
     #[test]
     fn test_uniform_buffer_16_byte_std140_alignment_and_serialization() {
-        assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 144);
         assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
-        assert_eq!(VideoShaderUniforms::SIZE_BYTES, 96);
+        assert_eq!(VideoShaderUniforms::SIZE_BYTES, 144);
 
         let colorimetry = VideoColorimetry {
             color_space: VideoColorSpace::Bt2020Ncl,
@@ -2455,7 +2749,7 @@ mod tests {
         assert_eq!(native.color_params[0], SHADER_PIXEL_FORMAT_P010LE_NATIVE16);
 
         let bytes = uniforms.to_bytes();
-        assert_eq!(bytes.len(), 96);
+        assert_eq!(bytes.len(), 144);
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHADER_PIXEL_FORMAT_P010LE);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), SHADER_COLOR_SPACE_BT2020);
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), SHADER_RANGE_LIMITED);
@@ -2721,7 +3015,7 @@ mod tests {
                 true,
                 input_deg,
             );
-            assert_eq!(std::mem::size_of_val(&u), 96);
+            assert_eq!(std::mem::size_of_val(&u), VideoShaderUniforms::SIZE_BYTES);
             assert_eq!(u.color_params[0], SHADER_PIXEL_FORMAT_NV12);
             assert_eq!(u.color_params[2] & 0xFF, SHADER_RANGE_FULL);
             assert_eq!(u.rotation_degrees(), expected_deg);

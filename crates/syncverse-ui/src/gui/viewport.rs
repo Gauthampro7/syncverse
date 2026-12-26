@@ -11,6 +11,7 @@ use egui::{
 use syncverse_clock::{MasterClock, PresentationAction, SpscRingBuffer};
 use syncverse_codecs::{VideoColorimetry, VideoFramePlanar, VideoFrameRGBA};
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
+use crate::gui::cube_lut::CubeLut3D;
 use crate::gui::gpu_video::{
     convert_planar_frame_cpu, normalize_rotation_degrees, paint_transformed_texture,
     GpuVideoPresenter, ToneMapOperator,
@@ -350,6 +351,48 @@ impl VideoTextureBuffer {
         self.prepare_with_adjustments(frame, &VideoColorAdjustments::default())
     }
 
+    /// Returns a packed RGBA byte slice applying real-time color adjustments, optional 3D Cube LUT
+    /// grading, and unpacking row padding.
+    pub fn prepare_with_adjustments_and_lut<'a>(
+        &'a mut self,
+        frame: &'a VideoFrameRGBA,
+        adjustments: &VideoColorAdjustments,
+        cube_lut: Option<&CubeLut3D>,
+        lut_intensity: f32,
+    ) -> &'a [u8] {
+        let has_lut = cube_lut.is_some() && lut_intensity > 0.0;
+        if !has_lut {
+            return self.prepare_with_adjustments(frame, adjustments);
+        }
+
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let stride = frame.stride;
+        let total_packed = w * h * 4;
+
+        if adjustments.is_identity() {
+            self.packed_rgba.clear();
+            self.packed_rgba.reserve(total_packed);
+            if stride == w * 4 {
+                self.packed_rgba.extend_from_slice(&frame.data[..total_packed]);
+            } else {
+                let src = &frame.data;
+                for y in 0..h {
+                    let start = y * stride;
+                    let end = start + w * 4;
+                    self.packed_rgba.extend_from_slice(&src[start..end]);
+                }
+            }
+        } else {
+            adjustments.apply_to_rgba(&frame.data, &mut self.packed_rgba, w, h, stride);
+        }
+
+        if let Some(lut) = cube_lut {
+            lut.apply_to_rgba_in_place(&mut self.packed_rgba, lut_intensity);
+        }
+        &self.packed_rgba
+    }
+
     /// Returns a packed RGBA byte slice applying real-time color adjustments and unpacking row padding.
     pub fn prepare_with_adjustments<'a>(
         &'a mut self,
@@ -458,6 +501,8 @@ pub struct VideoViewport {
     pending_click: Option<(Instant, bool)>,
     last_double_click: Option<Instant>,
     video_adjustments: VideoColorAdjustments,
+    cube_lut: Option<Arc<CubeLut3D>>,
+    lut_intensity: f32,
     recent_upload_times: VecDeque<Instant>,
     dropped_frames: u64,
     bitmap_subtitle: Option<crate::gui::subtitle_overlay::BitmapSubtitleOverlay>,
@@ -495,6 +540,8 @@ impl VideoViewport {
             pending_click: None,
             last_double_click: None,
             video_adjustments: VideoColorAdjustments::default(),
+            cube_lut: None,
+            lut_intensity: 0.0,
             recent_upload_times: VecDeque::with_capacity(64),
             dropped_frames: 0,
             bitmap_subtitle: None,
@@ -905,9 +952,12 @@ impl VideoViewport {
 
         let w = frame.width as usize;
         let h = frame.height as usize;
-        let bytes = self
-            .texture_buffer
-            .prepare_with_adjustments(&frame, &self.video_adjustments);
+        let bytes = self.texture_buffer.prepare_with_adjustments_and_lut(
+            &frame,
+            &self.video_adjustments,
+            self.cube_lut.as_deref(),
+            self.lut_intensity,
+        );
         let color_image = egui::ColorImage::from_rgba_unmultiplied([w, h], bytes);
 
         if let Some(ref mut handle) = self.texture {
@@ -978,21 +1028,84 @@ impl VideoViewport {
         self.video_adjustments
     }
 
+    /// Sets the active 3D Cube LUT and blend intensity (`[0.0, 1.0]`), forwarding to
+    /// [`GpuVideoPresenter`] and refreshing the active frame immediately.
+    pub fn set_cube_lut(
+        &mut self,
+        ctx: &Context,
+        lut: Option<Arc<CubeLut3D>>,
+        intensity: f32,
+    ) {
+        let clamped_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.cube_lut = lut.clone();
+        self.lut_intensity = clamped_intensity;
+        self.gpu_presenter.set_cube_lut(lut, clamped_intensity);
+
+        if let Some(frame) = self.last_frame.take() {
+            self.current_pts_ms = None;
+            self.last_uploaded_generation = None;
+            self.upload_frame(ctx, frame);
+            ctx.request_repaint();
+        } else if let Some(ref planar) = self.planar_frame {
+            if !self.gpu_presenter.is_wgpu_available() {
+                self.gpu_presenter
+                    .prepare_fallback_texture(ctx, planar, self.video_adjustments);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Returns a reference to the currently active 3D Cube LUT, if any.
+    #[inline]
+    pub fn cube_lut(&self) -> Option<&Arc<CubeLut3D>> {
+        self.cube_lut.as_ref()
+    }
+
+    /// Returns the active 3D Cube LUT blend intensity (`[0.0, 1.0]`).
+    #[inline]
+    pub fn lut_intensity(&self) -> f32 {
+        self.lut_intensity
+    }
+
     /// Returns a copy of the most recently presented video frame for lossless screenshot saving.
     ///
     /// When the viewport holds a planar GPU frame, performs on-demand CPU color/HDR conversion
     /// only when invoked (zero overhead during normal playback).
     pub fn capture_frame(&self) -> Option<VideoFrameRGBA> {
-        if let Some(ref frame) = self.last_frame {
-            return Some(frame.clone());
+        let mut frame = if let Some(ref frame) = self.last_frame {
+            frame.clone()
+        } else {
+            self.planar_frame.as_ref().map(|planar| {
+                convert_planar_frame_cpu(
+                    planar,
+                    &self.video_adjustments,
+                    self.gpu_presenter.tonemap_operator(),
+                )
+            })?
+        };
+        if let Some(ref lut) = self.cube_lut {
+            if self.lut_intensity > 0.0 {
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                let row_bytes = w * 4;
+                if frame.stride == row_bytes {
+                    lut.apply_to_rgba_in_place(&mut frame.data[..row_bytes * h], self.lut_intensity);
+                } else {
+                    for y in 0..h {
+                        let start = y * frame.stride;
+                        lut.apply_to_rgba_in_place(
+                            &mut frame.data[start..start + row_bytes],
+                            self.lut_intensity,
+                        );
+                    }
+                }
+            }
         }
-        self.planar_frame.as_ref().map(|planar| {
-            convert_planar_frame_cpu(
-                planar,
-                &self.video_adjustments,
-                self.gpu_presenter.tonemap_operator(),
-            )
-        })
+        Some(frame)
     }
 
     /// Alias for [`Self::capture_frame`], returning a packed RGBA frame from either the active

@@ -81,6 +81,11 @@ pub enum PlayerCommand {
     SelectAudioTrack(u64),
     /// Cycle to the next discovered audio track.
     CycleAudioTrack,
+    /// Load an external audio sidecar file (`.mka`, `.flac`, `.aac`, `.mp3`, `.opus`, `.wav`, etc.)
+    /// synchronized to the active video timeline.
+    LoadExternalAudio(PathBuf),
+    /// Clear any active external audio sidecar track and revert to the container's embedded audio track.
+    ClearExternalAudio,
     /// Set presentation audio delay in milliseconds.
     SetAudioDelay(i64),
     /// Adjust presentation audio delay by delta milliseconds.

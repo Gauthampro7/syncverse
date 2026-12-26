@@ -218,6 +218,8 @@ impl PlayerCoordinator {
             | PlayerCommand::ForcePlay
             | PlayerCommand::SelectAudioTrack(_)
             | PlayerCommand::CycleAudioTrack
+            | PlayerCommand::LoadExternalAudio(_)
+            | PlayerCommand::ClearExternalAudio
             | PlayerCommand::SetAudioDelay(_)
             | PlayerCommand::AdjustAudioDelay(_)
             | PlayerCommand::SelectSubtitleTrack(_)

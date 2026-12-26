@@ -16,6 +16,9 @@ All notable changes to Syncverse are documented in this file.
 ### Changed
 - Updated `README.md` with `v1.6.0` feature highlights.
 
+### Fixed
+- **Playlist UTF-8 Slicing Hardening**: Fixed a multi-byte UTF-8 character boundary slicing panic in `playlist.rs` uncovered by the `v1.6.0` adversarial fuzz harness.
+
 ## [1.5.0] - 2026-12-26
 
 ### Added

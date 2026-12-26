@@ -241,6 +241,23 @@ impl FileDialogManager {
         Some(path)
     }
 
+    /// Opens the native system file dialog to pick an Adobe / DaVinci `.cube` 3D LUT file
+    /// and remembers the last directory.
+    pub fn pick_cube_lut_file(&mut self) -> Option<PathBuf> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load 3D Color LUT (.cube) — Syncverse")
+            .add_filter("3D Cube LUT (*.cube)", &["cube"])
+            .add_filter("All Files (*)", &["*"]);
+
+        if let Some(ref dir) = self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+
+        let path = dialog.pick_file()?;
+        self.record_path_dir(&path);
+        Some(path)
+    }
+
     /// Polls for completed file dialog result without blocking.
     ///
     /// Returns `Some(FileDialogResult)` when dialog completes with selection, or `None` if pending/dismissed.

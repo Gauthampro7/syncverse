@@ -99,9 +99,9 @@ fn test_video_scaling_filter_defaults_labels_and_adjustments_identity() {
 #[test]
 fn test_video_uniforms_alignment_and_scaling_filter_encoding() {
     // 16-byte WGSL std140 uniform buffer alignment invariant
-    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
+    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), VideoShaderUniforms::SIZE_BYTES);
     assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
-    assert_eq!(VideoShaderUniforms::SIZE_BYTES, 96);
+    assert_eq!(VideoShaderUniforms::SIZE_BYTES, 144);
 
     let hdr_color = VideoColorimetry {
         color_space: VideoColorSpace::Bt2020Ncl,
@@ -142,7 +142,7 @@ fn test_video_uniforms_alignment_and_scaling_filter_encoding() {
     assert_eq!(u_bil.post_params[3], 0.0);
     assert_eq!(u_bil.scaling_filter(), VideoScalingFilter::Bilinear);
     let bytes_bil = u_bil.to_bytes();
-    assert_eq!(bytes_bil.len(), 96);
+    assert_eq!(bytes_bil.len(), VideoShaderUniforms::SIZE_BYTES);
     assert_eq!(f32::from_le_bytes(bytes_bil[92..96].try_into().unwrap()), 0.0);
 
     // 2. Enabled BicubicCatmullRom encodes post_params[3] == 1.0 across I420, NV12, and native P010LE

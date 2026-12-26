@@ -1,10 +1,12 @@
 //! Unified Audio & Video Effects and Adjustments dialog (Ctrl+E) conforming to VLC extended settings.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use egui::{Color32, ComboBox, Context, CornerRadius, RichText, Slider, Stroke, Vec2, Window};
 use syncverse_codecs::audio::{
     AudioEqualizerConfig, AudioOutputMode, EqualizerPreset, BAND_FREQUENCIES,
 };
+use crate::gui::cube_lut::{CubeLut3D, CubeLutPreset};
 use crate::gui::video_effects::{
     VideoColorAdjustments, VideoDeinterlaceMode, VideoScalingFilter,
 };
@@ -93,6 +95,17 @@ pub enum EffectsAction {
     NightModeChanged(bool),
     /// Video picture color adjustments updated.
     VideoAdjustmentsChanged(VideoColorAdjustments),
+    /// 3D Cube LUT or LUT blend intensity updated (`lut = None` disables LUT grading).
+    CubeLutChanged {
+        /// Active parsed or preset 3D LUT, or `None` when disabled.
+        lut: Option<Arc<CubeLut3D>>,
+        /// Blend intensity in `[0.0, 1.0]`.
+        intensity: f32,
+        /// Human-readable display label of the active LUT, or `None` when cleared.
+        label: Option<String>,
+    },
+    /// User clicked "📂 Load .cube..." to pick an external `.cube` 3D LUT file from disk.
+    RequestLoadCubeLutFile,
     /// Playback speed requested by a viewing preset.
     SpeedPresetChanged(f64),
 }
@@ -136,6 +149,14 @@ pub struct EffectsDialog {
     pub active_channels: u16,
     /// Active video picture adjustments.
     pub video_adjustments: VideoColorAdjustments,
+    /// Selected built-in 3D Cube LUT preset (`CubeLutPreset::None` when disabled or custom file loaded).
+    pub cube_lut_preset: CubeLutPreset,
+    /// Active parsed or preset 3D Cube LUT applied to the video viewport.
+    pub active_cube_lut: Option<Arc<CubeLut3D>>,
+    /// Display label of the active 3D Cube LUT (preset name or `.cube` title/filename).
+    pub cube_lut_label: Option<String>,
+    /// 3D Cube LUT blend intensity in `[0.0, 1.0]` (`1.0` = 100%).
+    pub cube_lut_intensity: f32,
     /// Whether any EQ band slider has been manually edited since the last preset selection.
     pub is_custom_preset: bool,
     /// Transient deadline for displaying `"✓ Auto-enabled"` next to the EQ toggle.
@@ -167,6 +188,10 @@ impl Default for EffectsDialog {
             active_sample_rate: 48_000,
             active_channels: 2,
             video_adjustments: VideoColorAdjustments::default(),
+            cube_lut_preset: CubeLutPreset::None,
+            active_cube_lut: None,
+            cube_lut_label: None,
+            cube_lut_intensity: 1.0,
             is_custom_preset: false,
             eq_auto_enabled_until: None,
             compressor_auto_enabled_until: None,
@@ -257,9 +282,67 @@ impl EffectsDialog {
         }
     }
 
-    /// Returns `true` if any audio or video effect is currently active and non-neutral.
+    /// Returns `true` if any audio or video effect (including an active 3D Cube LUT) is active.
     pub fn has_active_effects(&self) -> bool {
-        self.has_active_audio_effects() || !self.video_adjustments.is_identity()
+        let lut_active = self.active_cube_lut.is_some() && self.cube_lut_intensity > 0.005;
+        self.has_active_audio_effects() || !self.video_adjustments.is_identity() || lut_active
+    }
+
+    /// Selects a built-in [`CubeLutPreset`] and returns the corresponding [`EffectsAction::CubeLutChanged`].
+    pub fn set_cube_lut_preset(&mut self, preset: CubeLutPreset) -> EffectsAction {
+        self.cube_lut_preset = preset;
+        match preset.generate_lut() {
+            Some(lut) => {
+                let arc = Arc::new(lut);
+                let label = preset.label().to_string();
+                self.active_cube_lut = Some(Arc::clone(&arc));
+                self.cube_lut_label = Some(label.clone());
+                if self.cube_lut_intensity <= 0.005 {
+                    self.cube_lut_intensity = 1.0;
+                }
+                EffectsAction::CubeLutChanged {
+                    lut: Some(arc),
+                    intensity: self.cube_lut_intensity,
+                    label: Some(label),
+                }
+            }
+            None => {
+                self.active_cube_lut = None;
+                self.cube_lut_label = None;
+                EffectsAction::CubeLutChanged {
+                    lut: None,
+                    intensity: 0.0,
+                    label: None,
+                }
+            }
+        }
+    }
+
+    /// Installs a custom `.cube` 3D LUT loaded from disk and returns [`EffectsAction::CubeLutChanged`].
+    pub fn set_custom_cube_lut(&mut self, lut: Arc<CubeLut3D>, label: String) -> EffectsAction {
+        self.cube_lut_preset = CubeLutPreset::None;
+        self.active_cube_lut = Some(Arc::clone(&lut));
+        self.cube_lut_label = Some(label.clone());
+        if self.cube_lut_intensity <= 0.005 {
+            self.cube_lut_intensity = 1.0;
+        }
+        EffectsAction::CubeLutChanged {
+            lut: Some(lut),
+            intensity: self.cube_lut_intensity,
+            label: Some(label),
+        }
+    }
+
+    /// Clears the active 3D Cube LUT and returns [`EffectsAction::CubeLutChanged`].
+    pub fn clear_cube_lut(&mut self) -> EffectsAction {
+        self.cube_lut_preset = CubeLutPreset::None;
+        self.active_cube_lut = None;
+        self.cube_lut_label = None;
+        EffectsAction::CubeLutChanged {
+            lut: None,
+            intensity: 0.0,
+            label: None,
+        }
     }
 
     /// Returns the display label for the equalizer preset selector (`"Custom"` when manually edited).
@@ -936,6 +1019,9 @@ impl EffectsDialog {
                                 self.video_adjustments.reset();
                                 self.video_auto_enabled_until = None;
                                 vid_changed = true;
+                                if self.active_cube_lut.is_some() {
+                                    actions.push(self.clear_cube_lut());
+                                }
                             }
                         });
 
@@ -1213,6 +1299,116 @@ impl EffectsDialog {
                                             }
                                         }
                                     });
+                            });
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Color LUT (.cube)")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(156, 163, 175)),
+                            );
+
+                            // Preset selector + Load .cube... + Clear button
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Preset:")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let combo_text = if self.cube_lut_preset == CubeLutPreset::None
+                                    && self.active_cube_lut.is_some()
+                                {
+                                    "Custom (.cube)"
+                                } else {
+                                    self.cube_lut_preset.label()
+                                };
+                                ComboBox::from_id_salt("effects_video_cube_lut_preset")
+                                    .selected_text(combo_text)
+                                    .show_ui(ui, |ui| {
+                                        for preset in CubeLutPreset::ALL {
+                                            let selected = self.cube_lut_preset == preset
+                                                && (preset != CubeLutPreset::None
+                                                    || self.active_cube_lut.is_none());
+                                            if ui
+                                                .selectable_label(selected, preset.label())
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                actions.push(self.set_cube_lut_preset(preset));
+                                            }
+                                        }
+                                    });
+
+                                if ui
+                                    .button("📂 Load .cube...")
+                                    .on_hover_text(
+                                        "Load an Adobe / DaVinci Resolve .cube 3D color grading LUT",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(EffectsAction::RequestLoadCubeLutFile);
+                                }
+
+                                let has_lut = self.active_cube_lut.is_some();
+                                if ui
+                                    .add_enabled(has_lut, egui::Button::new("Clear").small())
+                                    .on_hover_text("Disable active 3D Cube LUT")
+                                    .clicked()
+                                {
+                                    actions.push(self.clear_cube_lut());
+                                }
+                            });
+
+                            if let Some(ref label) = self.cube_lut_label {
+                                ui.horizontal_wrapped(|ui| {
+                                    let dims_info = self
+                                        .active_cube_lut
+                                        .as_ref()
+                                        .map(|l| format!(" ({}³)", l.size))
+                                        .unwrap_or_default();
+                                    ui.label(
+                                        RichText::new(format!("● Active LUT: {label}{dims_info}"))
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(56, 189, 248)),
+                                    );
+                                });
+                            }
+
+                            // LUT Intensity slider (0–100%)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("LUT Intensity:")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let resp = ui
+                                    .add_enabled(
+                                        self.active_cube_lut.is_some(),
+                                        Slider::new(&mut self.cube_lut_intensity, 0.0..=1.0)
+                                            .step_by(0.01)
+                                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                            .custom_parser(|s| {
+                                                s.trim()
+                                                    .trim_end_matches('%')
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .ok()
+                                                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+                                            })
+                                            .text_color(Color32::WHITE),
+                                    )
+                                    .on_hover_text(
+                                        "Blend intensity between original video (0%) and 3D Cube LUT output (100%)",
+                                    );
+                                if resp.changed() {
+                                    actions.push(EffectsAction::CubeLutChanged {
+                                        lut: self.active_cube_lut.clone(),
+                                        intensity: self.cube_lut_intensity,
+                                        label: self.cube_lut_label.clone(),
+                                    });
+                                }
                             });
                         });
 

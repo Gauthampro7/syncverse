@@ -176,6 +176,8 @@ pub struct ControlsBarState {
     pub hovered_seek_pts_ms: Option<u64>,
     /// Active background smart clip export progress `(percent 0..=100, frame_accurate)`, or `None` when idle.
     pub clip_export_progress: Option<(u8, bool)>,
+    /// Compact live sleep timer readout badge (e.g. `"🌙 14:52"` or `"🌙 EOF"`), or `None` when off.
+    pub sleep_timer_badge: Option<String>,
 }
 
 impl Default for ControlsBarState {
@@ -213,6 +215,7 @@ impl Default for ControlsBarState {
             bookmark_markers: Vec::new(),
             hovered_seek_pts_ms: None,
             clip_export_progress: None,
+            sleep_timer_badge: None,
         }
     }
 }
@@ -367,6 +370,8 @@ pub enum ControlsBarAction {
     },
     /// Cancel an active background smart clip export immediately.
     CancelClipExport,
+    /// Cancel the active sleep timer immediately (restoring volume if fading).
+    CancelSleepTimer,
 }
 
 /// Modern sleek dark aesthetics palette for player controls bar.
@@ -1301,6 +1306,28 @@ impl PlaybackControlsBar {
                 },
             );
             menu_resp.response.on_hover_text("Select Chapter");
+        }
+
+        if let Some(ref badge) = state.sleep_timer_badge {
+            if bar_width >= 420.0 && left_ui.available_width() >= 76.0 {
+                let badge_resp = theme::control_button_styled(
+                    &mut left_ui,
+                    RichText::new(badge)
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(Color32::from_rgb(199, 210, 254)),
+                    Vec2::new(66.0, 28.0),
+                    ControlButtonState::Active,
+                    ControlAccent::Sky,
+                    true,
+                    false,
+                    "Sleep Timer active — click to cancel",
+                );
+                if badge_resp.clicked() {
+                    actions.push(ControlsBarAction::CancelSleepTimer);
+                }
+            }
         }
 
         // 2. Measure exact left boundary and allocate strictly bounded right sub-UI

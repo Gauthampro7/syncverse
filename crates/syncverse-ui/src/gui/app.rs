@@ -221,6 +221,16 @@ pub struct SyncverseApp {
     cached_recent_progress: Vec<Option<(u64, u64)>>,
     is_mini_player: bool,
     pre_mini_window_size: Option<egui::Vec2>,
+    active_external_audio_label: Option<String>,
+    discovered_external_audio: Vec<(PathBuf, String)>,
+    chapter_skip_tracker: syncverse_common::ChapterSkipTracker,
+    chapter_skip_policy: syncverse_common::ChapterSkipPolicy,
+    active_chapter_skip_prompt: Option<syncverse_common::SkippableChapterHit>,
+    sleep_timer: syncverse_common::SleepTimer,
+    sleep_timer_base_volume: Option<f32>,
+    sleep_timer_last_sent_volume: Option<f32>,
+    last_sync_telemetry_sample_at: Option<Instant>,
+    last_cube_lut_label: Option<String>,
 }
 
 /// Backwards-compatible type alias for [`SyncverseApp`].
@@ -339,6 +349,16 @@ impl Default for SyncverseApp {
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
+            active_external_audio_label: None,
+            discovered_external_audio: Vec::new(),
+            chapter_skip_tracker: syncverse_common::ChapterSkipTracker::new(),
+            chapter_skip_policy: syncverse_common::ChapterSkipPolicy::ManualPrompt,
+            active_chapter_skip_prompt: None,
+            sleep_timer: syncverse_common::SleepTimer::new(),
+            sleep_timer_base_volume: None,
+            sleep_timer_last_sent_volume: None,
+            last_sync_telemetry_sample_at: None,
+            last_cube_lut_label: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -611,6 +631,16 @@ impl SyncverseApp {
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
+            active_external_audio_label: None,
+            discovered_external_audio: Vec::new(),
+            chapter_skip_tracker: syncverse_common::ChapterSkipTracker::new(),
+            chapter_skip_policy: syncverse_common::ChapterSkipPolicy::ManualPrompt,
+            active_chapter_skip_prompt: None,
+            sleep_timer: syncverse_common::SleepTimer::new(),
+            sleep_timer_base_volume: None,
+            sleep_timer_last_sent_volume: None,
+            last_sync_telemetry_sample_at: None,
+            last_cube_lut_label: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -779,6 +809,16 @@ impl SyncverseApp {
             cached_recent_progress: Vec::new(),
             is_mini_player: false,
             pre_mini_window_size: None,
+            active_external_audio_label: None,
+            discovered_external_audio: Vec::new(),
+            chapter_skip_tracker: syncverse_common::ChapterSkipTracker::new(),
+            chapter_skip_policy: syncverse_common::ChapterSkipPolicy::ManualPrompt,
+            active_chapter_skip_prompt: None,
+            sleep_timer: syncverse_common::SleepTimer::new(),
+            sleep_timer_base_volume: None,
+            sleep_timer_last_sent_volume: None,
+            last_sync_telemetry_sample_at: None,
+            last_cube_lut_label: None,
         };
         app.controls_state
             .subtitle_dialog
@@ -1627,6 +1667,13 @@ impl SyncverseApp {
             if let Some(preset) = self.keybindings.preset() {
                 self.shortcuts_dialog.active_preset = preset;
             }
+            if let Some(skip_policy) = settings.get(keys::CHAPTER_SKIP_POLICY) {
+                self.chapter_skip_policy = match skip_policy.trim().to_ascii_lowercase().as_str() {
+                    "auto" | "auto_skip_solo" => syncverse_common::ChapterSkipPolicy::AutoSkipSolo,
+                    "off" | "disabled" => syncverse_common::ChapterSkipPolicy::Disabled,
+                    _ => syncverse_common::ChapterSkipPolicy::ManualPrompt,
+                };
+            }
         }
     }
 
@@ -1660,6 +1707,12 @@ impl SyncverseApp {
             settings.set(keys::LAST_HOST_PORT, self.host_dialog.port.to_string());
             settings.set(keys::HWDEC_MODE, &self.controls_state.video_dialog.hwdec_mode);
             settings.save_keybindings(&self.keybindings);
+            let skip_str = match self.chapter_skip_policy {
+                syncverse_common::ChapterSkipPolicy::ManualPrompt => "manual",
+                syncverse_common::ChapterSkipPolicy::AutoSkipSolo => "auto",
+                syncverse_common::ChapterSkipPolicy::Disabled => "off",
+            };
+            settings.set(keys::CHAPTER_SKIP_POLICY, skip_str);
         }
         let _ = settings.save(&path);
     }
@@ -1702,6 +1755,138 @@ impl SyncverseApp {
     /// Sets the currently displayed media file path without triggering background demuxer commands.
     pub fn set_current_file(&mut self, path: Option<PathBuf>) {
         self.current_file = path;
+    }
+
+    /// Returns the active smart chapter skip policy.
+    pub fn chapter_skip_policy(&self) -> syncverse_common::ChapterSkipPolicy {
+        self.chapter_skip_policy
+    }
+
+    /// Updates the smart chapter skip policy.
+    pub fn set_chapter_skip_policy(&mut self, policy: syncverse_common::ChapterSkipPolicy) {
+        self.chapter_skip_policy = policy;
+        if policy == syncverse_common::ChapterSkipPolicy::Disabled {
+            self.active_chapter_skip_prompt = None;
+        }
+    }
+
+    /// Returns a reference to the currently displayed skippable chapter prompt, if any.
+    pub fn active_chapter_skip_prompt(&self) -> Option<&syncverse_common::SkippableChapterHit> {
+        self.active_chapter_skip_prompt.as_ref()
+    }
+
+    /// Returns a reference to the active [`syncverse_common::SleepTimer`].
+    pub fn sleep_timer(&self) -> &syncverse_common::SleepTimer {
+        &self.sleep_timer
+    }
+
+    /// Returns a mutable reference to the active [`syncverse_common::SleepTimer`].
+    pub fn sleep_timer_mut(&mut self) -> &mut syncverse_common::SleepTimer {
+        &mut self.sleep_timer
+    }
+
+    /// Arms a countdown sleep timer for `duration` starting at `now`.
+    pub fn arm_sleep_timer_countdown(&mut self, duration: Duration, now: Instant) {
+        if let Some(base) = self.sleep_timer_base_volume.take() {
+            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+            self.sleep_timer_last_sent_volume = None;
+        }
+        self.sleep_timer.set_countdown(duration, now);
+        self.refresh_sleep_timer_badge(now);
+        if let Some(rem) = self.sleep_timer.format_remaining(now) {
+            self.osd_overlay
+                .show_notification(format!("🌙 Sleep Timer: {rem}"), now);
+        }
+    }
+
+    /// Arms the sleep timer to pause playback automatically at end-of-file.
+    pub fn arm_sleep_timer_eof(&mut self, now: Instant) {
+        if let Some(base) = self.sleep_timer_base_volume.take() {
+            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+            self.sleep_timer_last_sent_volume = None;
+        }
+        self.sleep_timer.set_end_of_file();
+        self.refresh_sleep_timer_badge(now);
+        self.osd_overlay
+            .show_notification("🌙 Sleep Timer: End of File".to_string(), now);
+    }
+
+    /// Cancels any active sleep timer and restores base audio volume if a fade-out was in progress.
+    pub fn cancel_sleep_timer(&mut self, now: Instant) {
+        let was_active = self.sleep_timer.is_active();
+        self.sleep_timer.cancel();
+        if let Some(base) = self.sleep_timer_base_volume.take() {
+            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+        }
+        self.sleep_timer_last_sent_volume = None;
+        self.controls_state.sleep_timer_badge = None;
+        if was_active {
+            self.osd_overlay
+                .show_notification("🌙 Sleep Timer: Off".to_string(), now);
+        }
+    }
+
+    /// Updates [`ControlsBarState::sleep_timer_badge`] from the active sleep timer state.
+    fn refresh_sleep_timer_badge(&mut self, now: Instant) {
+        self.controls_state.sleep_timer_badge = match self.sleep_timer.mode() {
+            syncverse_common::SleepTimerMode::Off => None,
+            syncverse_common::SleepTimerMode::EndOfFile => Some("🌙 EOF".to_string()),
+            syncverse_common::SleepTimerMode::Countdown { .. } => self
+                .sleep_timer
+                .format_remaining(now)
+                .map(|rem| format!("🌙 {rem}")),
+        };
+    }
+
+    /// Advances the sleep timer at monotonic timestamp `now`, applying smooth 5-second volume
+    /// fade-out before pausing playback and cleanly restoring the base volume afterwards.
+    pub fn tick_sleep_timer(&mut self, snapshot: &PlayerUiSnapshot, now: Instant) {
+        if !self.sleep_timer.is_active() {
+            self.controls_state.sleep_timer_badge = None;
+            return;
+        }
+
+        let fade_mult = self.sleep_timer.fade_volume_multiplier(now);
+        if fade_mult < 1.0 && !self.controls_state.volume.is_muted {
+            let base = *self
+                .sleep_timer_base_volume
+                .get_or_insert(self.controls_state.volume.volume);
+            let faded = (base * fade_mult).clamp(0.0, crate::gui::controls::VolumeControlState::MAX_VOLUME);
+            let should_send = self
+                .sleep_timer_last_sent_volume
+                .is_none_or(|prev| (prev - faded).abs() > 0.005);
+            if should_send {
+                self.sleep_timer_last_sent_volume = Some(faded);
+                let _ = self.command_tx.send(PlayerCommand::SetVolume(faded));
+            }
+        }
+
+        if self.sleep_timer.tick(now) == syncverse_common::SleepTimerEvent::PauseNow {
+            if snapshot.is_playing() || self.clock.is_playing() {
+                let _ = self.command_tx.send(PlayerCommand::TogglePause);
+                self.trigger_transport_glyph(TransportGlyphKind::Pause, now);
+            }
+            if let Some(base) = self.sleep_timer_base_volume.take() {
+                let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+            }
+            self.sleep_timer_last_sent_volume = None;
+            self.controls_state.sleep_timer_badge = None;
+            self.osd_overlay
+                .show_notification("🌙 Sleep Timer: Playback Paused".to_string(), now);
+            return;
+        }
+
+        self.refresh_sleep_timer_badge(now);
+    }
+
+    /// Returns the display label of the currently active external audio track, if any.
+    pub fn active_external_audio_label(&self) -> Option<&str> {
+        self.active_external_audio_label.as_deref()
+    }
+
+    /// Returns the auto-discovered sibling external audio tracks `(path, label)`.
+    pub fn discovered_external_audio(&self) -> &[(PathBuf, String)] {
+        &self.discovered_external_audio
     }
 
     /// Returns the currently displayed media file path, if any.
@@ -2266,8 +2451,12 @@ impl SyncverseApp {
         self.subtitle_delay_ms = 0;
         self.audio_track_index = 0;
         self.audio_tracks.clear();
+        self.active_external_audio_label = None;
+        self.discovered_external_audio.clear();
         self.controls_state.audio_dialog.tracks.clear();
         self.controls_state.chapters.clear();
+        self.chapter_skip_tracker.reset();
+        self.active_chapter_skip_prompt = None;
         self.controls_state.pending_seek_ms = None;
         self.controls_state.drag_pts_ms = None;
         self.ab_repeat.clear();
@@ -2801,6 +2990,8 @@ impl SyncverseApp {
                 }
                 UiEvent::ChaptersDiscovered(chapters) => {
                     self.controls_state.chapters = chapters;
+                    self.chapter_skip_tracker.reset();
+                    self.active_chapter_skip_prompt = None;
                 }
                 UiEvent::CoverArtDiscovered(bytes) => {
                     self.mpris_manager.set_cover_art_bytes(bytes.as_deref());
@@ -2829,7 +3020,17 @@ impl SyncverseApp {
                     self.controls_state.barrier_pending = barrier_countdown.is_some();
                 }
                 UiEvent::PlaybackEofReached => {
-                    if self.ab_repeat.is_active() {
+                    if self.sleep_timer.on_eof() == syncverse_common::SleepTimerEvent::PauseNow {
+                        if let Some(base) = self.sleep_timer_base_volume.take() {
+                            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+                        }
+                        self.sleep_timer_last_sent_volume = None;
+                        self.controls_state.sleep_timer_badge = None;
+                        self.osd_overlay.show_notification(
+                            "🌙 Sleep Timer: Paused at End of File".to_string(),
+                            now,
+                        );
+                    } else if self.ab_repeat.is_active() {
                         if let Some(a_ms) = self.ab_repeat.point_a() {
                             self.seek_to(a_ms, now, Some("A-B Loop Restart".to_string()));
                             let _ = self.command_tx.send(PlayerCommand::TogglePause);
@@ -2895,6 +3096,8 @@ impl SyncverseApp {
                         }
                         crate::event::PartyConnectionState::Failed { reason } => {
                             self.sidebar_state.room_locked = false;
+                            self.sidebar_state.sync_telemetry_history.clear();
+                            self.last_sync_telemetry_sample_at = None;
                             self.osd_overlay.show_notification(
                                 format!("Watch party failed: {}", reason),
                                 now,
@@ -2902,6 +3105,8 @@ impl SyncverseApp {
                         }
                         crate::event::PartyConnectionState::Closed => {
                             self.sidebar_state.room_locked = false;
+                            self.sidebar_state.sync_telemetry_history.clear();
+                            self.last_sync_telemetry_sample_at = None;
                             self.osd_overlay
                                 .show_notification("Watch party closed", now);
                         }
@@ -3029,6 +3234,14 @@ impl SyncverseApp {
                         });
                     }
                     self.about_dialog.set_update_info(Some(info));
+                    ctx.request_repaint();
+                }
+                UiEvent::ExternalAudioChanged {
+                    active_label,
+                    discovered,
+                } => {
+                    self.active_external_audio_label = active_label;
+                    self.discovered_external_audio = discovered;
                     ctx.request_repaint();
                 }
             }
@@ -3240,6 +3453,87 @@ impl SyncverseApp {
                     self.seek_to(loop_target_ms, now, None);
                 }
             }
+        }
+
+        // Tick Sleep Timer (5s smooth volume fade-out + auto-pause + live HUD badge)
+        self.tick_sleep_timer(&snapshot, now);
+
+        // Push live Watch-Party Sync Telemetry Graph samples at ~2 Hz while in an active room
+        if self.sidebar_state.is_in_room_or_connecting() {
+            let due = self
+                .last_sync_telemetry_sample_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(500));
+            if due {
+                self.last_sync_telemetry_sample_at = Some(now);
+                let rtt_ms = snapshot.network_rtt_nanos as f32 / 1_000_000.0;
+                let drift_ms = snapshot.phase_error_nanos as f32 / 1_000_000.0;
+                let pll_rate = if snapshot.pll_speed_ratio_q16 == 0 {
+                    1.0
+                } else {
+                    snapshot.pll_speed_ratio_q16 as f64 / 65536.0
+                };
+                self.sidebar_state
+                    .sync_telemetry_history
+                    .push(crate::sync_graph::SyncTelemetrySample {
+                        rtt_ms,
+                        drift_ms,
+                        pll_rate,
+                        dispersion_ms: 5.0,
+                    });
+                let has_relay = !self.host_dialog.relay_addr.trim().is_empty()
+                    || !self.connect_dialog.relay_addr.trim().is_empty();
+                self.sidebar_state.sync_transport_label = if has_relay {
+                    "Relay (SVREL1)".to_string()
+                } else {
+                    "Direct P2P".to_string()
+                };
+                self.sidebar_state.sync_pll_zone_label = if drift_ms.abs() > 1500.0 {
+                    "Hard Seek".to_string()
+                } else if drift_ms.abs() >= 15.0 || (pll_rate - 1.0).abs() > 0.001 {
+                    "Micro-Speed".to_string()
+                } else {
+                    "Deadband".to_string()
+                };
+            }
+        } else if !self.sidebar_state.sync_telemetry_history.is_empty() {
+            self.sidebar_state.sync_telemetry_history.clear();
+            self.last_sync_telemetry_sample_at = None;
+        }
+
+        // Evaluate Smart Chapter Skip against active container chapters & current media PTS
+        if !self.controls_state.chapters.is_empty()
+            && self.chapter_skip_policy != syncverse_common::ChapterSkipPolicy::Disabled
+        {
+            let current_ms = self
+                .controls_state
+                .effective_position_ms(snapshot.media_position_pts / 1_000_000, now);
+            let in_watch_party = self.sidebar_state.is_in_room_or_connecting();
+            let chapter_tuples: Vec<(u64, u64, &str)> = self
+                .controls_state
+                .chapters
+                .iter()
+                .map(|c| (c.start_ms, c.end_ms, c.title.as_str()))
+                .collect();
+            match self.chapter_skip_tracker.evaluate(
+                &chapter_tuples,
+                current_ms,
+                self.chapter_skip_policy,
+                in_watch_party,
+            ) {
+                syncverse_common::ChapterSkipDecision::AutoSeek(target_ms, hit) => {
+                    let kind = hit.label.trim_start_matches("⏭ Skip ");
+                    self.active_chapter_skip_prompt = None;
+                    self.seek_to(target_ms, now, Some(format!("⏭ Auto-skipped {kind}")));
+                }
+                syncverse_common::ChapterSkipDecision::Prompt(hit) => {
+                    self.active_chapter_skip_prompt = Some(hit);
+                }
+                syncverse_common::ChapterSkipDecision::None => {
+                    self.active_chapter_skip_prompt = None;
+                }
+            }
+        } else {
+            self.active_chapter_skip_prompt = None;
         }
 
         // 2b. Focus-loss seekbar drag guard: if the window loses OS focus mid-scrub (e.g. Alt-Tab),
@@ -4723,8 +5017,12 @@ impl SyncverseApp {
                             self.controls_state.subtitle_dialog.status_is_error = false;
                             self.audio_tracks.clear();
                             self.audio_track_index = 0;
+                            self.active_external_audio_label = None;
+                            self.discovered_external_audio.clear();
                             self.controls_state.audio_dialog.tracks.clear();
                             self.controls_state.chapters.clear();
+                            self.chapter_skip_tracker.reset();
+                            self.active_chapter_skip_prompt = None;
                             self.controls_state.pending_seek_ms = None;
                             self.controls_state.drag_pts_ms = None;
                             self.clear_thumbnail_preview();
@@ -5017,17 +5315,102 @@ impl SyncverseApp {
                                 }
                             }
                         });
+
+                        ui.separator();
+
+                        ui.menu_button("⏭ Chapter Skip", |ui| {
+                            let mut changed_policy = None;
+                            for (policy, label) in [
+                                (
+                                    syncverse_common::ChapterSkipPolicy::ManualPrompt,
+                                    "Manual Prompt",
+                                ),
+                                (
+                                    syncverse_common::ChapterSkipPolicy::AutoSkipSolo,
+                                    "Auto-Skip (Solo)",
+                                ),
+                                (syncverse_common::ChapterSkipPolicy::Disabled, "Off"),
+                            ] {
+                                let selected = self.chapter_skip_policy == policy;
+                                if ui.selectable_label(selected, label).clicked() {
+                                    ui.close();
+                                    changed_policy = Some((policy, label));
+                                }
+                            }
+                            if let Some((policy, label)) = changed_policy {
+                                self.set_chapter_skip_policy(policy);
+                                self.osd_overlay.show_notification(
+                                    format!("⏭ Chapter Skip: {label}"),
+                                    now,
+                                );
+                                if self.persist_user_settings {
+                                    if let Ok(dirs) =
+                                        syncverse_common::userdata::UserDirs::from_env()
+                                    {
+                                        self.save_settings_to_dirs(&dirs);
+                                    }
+                                }
+                            }
+                        });
+
+                        let sleep_menu_title = match self.controls_state.sleep_timer_badge {
+                            Some(ref badge) => format!("🌙 Sleep Timer ({badge})"),
+                            None => "🌙 Sleep Timer".to_string(),
+                        };
+                        ui.menu_button(sleep_menu_title, |ui| {
+                            let mode = self.sleep_timer.mode();
+                            if ui
+                                .selectable_label(
+                                    mode == syncverse_common::SleepTimerMode::Off,
+                                    "Off",
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                                self.cancel_sleep_timer(now);
+                            }
+                            ui.separator();
+                            for mins in [15u64, 30, 45, 60] {
+                                let secs = mins * 60;
+                                let is_active = mode
+                                    == syncverse_common::SleepTimerMode::Countdown {
+                                        duration_secs: secs,
+                                    };
+                                if ui
+                                    .selectable_label(is_active, format!("{mins} min"))
+                                    .clicked()
+                                {
+                                    ui.close();
+                                    self.arm_sleep_timer_countdown(
+                                        Duration::from_secs(secs),
+                                        now,
+                                    );
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    mode == syncverse_common::SleepTimerMode::EndOfFile,
+                                    "End of File",
+                                )
+                                .clicked()
+                            {
+                                ui.close();
+                                self.arm_sleep_timer_eof(now);
+                            }
+                        });
                     });
 
                     // --- AUDIO MENU ---
                     ui.menu_button("Audio", |ui| {
                         ui.menu_button("Audio Track (B)", |ui| {
+                            let external_active = self.active_external_audio_label.is_some();
                             if self.audio_tracks.is_empty() {
                                 ui.label(egui::RichText::new("Default Track").italics().color(egui::Color32::GRAY));
                             } else {
                                 let mut selected_audio_idx = None;
                                 for (idx, track_name) in self.audio_tracks.iter().enumerate() {
-                                    let is_selected = self.audio_track_index == idx;
+                                    let is_selected = !external_active && self.audio_track_index == idx;
                                     let display_label = format!("Track {} - {}", idx + 1, track_name);
                                     if ui.selectable_label(is_selected, display_label).clicked() {
                                         ui.close();
@@ -5036,6 +5419,7 @@ impl SyncverseApp {
                                 }
                                 if let Some(idx) = selected_audio_idx {
                                     self.audio_track_index = idx;
+                                    self.active_external_audio_label = None;
                                     let stream_id = self.resolve_audio_stream_id(idx);
                                     self.controls_state.audio_dialog.select_track(stream_id);
                                     let _ = self.command_tx.send(PlayerCommand::SelectAudioTrack(stream_id));
@@ -5047,6 +5431,65 @@ impl SyncverseApp {
                                 }
                             }
                         });
+
+                        if ui.button("🎵 Load External Audio...").clicked() {
+                            ui.close();
+                            if let Some(ext_path) = self.file_dialog.pick_external_audio_file() {
+                                let label = ext_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("External Audio")
+                                    .to_string();
+                                let _ = self
+                                    .command_tx
+                                    .send(PlayerCommand::LoadExternalAudio(ext_path));
+                                self.osd_overlay
+                                    .show_notification(format!("🎵 Loading External Audio: {label}"), now);
+                            }
+                        }
+
+                        if !self.discovered_external_audio.is_empty() {
+                            ui.menu_button(
+                                format!(
+                                    "Discovered External Audio ({})",
+                                    self.discovered_external_audio.len()
+                                ),
+                                |ui| {
+                                    let mut chosen_ext: Option<(PathBuf, String)> = None;
+                                    for (path, label) in &self.discovered_external_audio {
+                                        let is_active = self.active_external_audio_label.as_deref()
+                                            == Some(label.as_str());
+                                        if ui.selectable_label(is_active, label).clicked() {
+                                            ui.close();
+                                            chosen_ext = Some((path.clone(), label.clone()));
+                                        }
+                                    }
+                                    if let Some((ext_path, label)) = chosen_ext {
+                                        let _ = self
+                                            .command_tx
+                                            .send(PlayerCommand::LoadExternalAudio(ext_path));
+                                        self.osd_overlay.show_notification(
+                                            format!("🎵 External Audio: {label}"),
+                                            now,
+                                        );
+                                    }
+                                },
+                            );
+                        }
+
+                        if let Some(ref active_ext) = self.active_external_audio_label.clone() {
+                            if ui
+                                .button(format!("↩ Revert to Embedded Audio (active: {active_ext})"))
+                                .clicked()
+                            {
+                                ui.close();
+                                let _ = self.command_tx.send(PlayerCommand::ClearExternalAudio);
+                                self.osd_overlay.show_notification(
+                                    "Audio: Reverting to Embedded Track".to_string(),
+                                    now,
+                                );
+                            }
+                        }
 
                         ui.separator();
 
@@ -5623,6 +6066,9 @@ impl SyncverseApp {
                         }
                         ControlsBarAction::CancelClipExport => {
                             let _ = self.command_tx.send(PlayerCommand::CancelClipExport);
+                        }
+                        ControlsBarAction::CancelSleepTimer => {
+                            self.cancel_sleep_timer(now);
                         }
                     }
                 }
@@ -6221,6 +6667,87 @@ impl SyncverseApp {
                     .show_in_viewport(ui, target_video_rect.unwrap_or(central_rect), now);
             });
 
+        // 11e-2. Smart Chapter Skip floating pill ("⏭ Skip Intro" + compact × dismiss)
+        if let Some(hit) = self.active_chapter_skip_prompt.clone() {
+            if central_viewport_rect.width() >= 140.0 && central_viewport_rect.height() >= 80.0 {
+                let mut perform_skip = false;
+                let mut dismiss_prompt = false;
+                let pill_pos = egui::pos2(
+                    central_viewport_rect.right() - 16.0,
+                    central_viewport_rect.bottom() - 16.0,
+                );
+                egui::Area::new(egui::Id::unique("smart_chapter_skip_pill"))
+                    .pivot(Align2::RIGHT_BOTTOM)
+                    .fixed_pos(pill_pos)
+                    .constrain_to(central_viewport_rect)
+                    .order(egui::Order::Foreground)
+                    .show(&ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 232))
+                            .stroke(Stroke::new(1.25, Color32::from_rgb(56, 189, 248)))
+                            .corner_radius(CornerRadius::same(18))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+                                    let skip_btn = egui::Button::new(
+                                        egui::RichText::new(hit.label)
+                                            .strong()
+                                            .size(13.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(14, 165, 233, 64))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(12));
+                                    if ui
+                                        .add(skip_btn)
+                                        .on_hover_text(format!(
+                                            "Skip to {}",
+                                            ControlsBarState::format_timestamp(hit.end_ms)
+                                        ))
+                                        .clicked()
+                                    {
+                                        perform_skip = true;
+                                    }
+                                    let dismiss_btn = egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .strong()
+                                            .size(13.0)
+                                            .color(Color32::from_rgb(148, 163, 184)),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(10));
+                                    if ui
+                                        .add(dismiss_btn)
+                                        .on_hover_text("Dismiss skip prompt for this chapter")
+                                        .clicked()
+                                    {
+                                        dismiss_prompt = true;
+                                    }
+                                });
+                            });
+                    });
+
+                if perform_skip {
+                    self.chapter_skip_tracker.dismiss(hit.chapter_index);
+                    self.active_chapter_skip_prompt = None;
+                    self.seek_to(
+                        hit.end_ms,
+                        now,
+                        Some(format!(
+                            "{} → {}",
+                            hit.label,
+                            ControlsBarState::format_timestamp(hit.end_ms)
+                        )),
+                    );
+                } else if dismiss_prompt {
+                    self.chapter_skip_tracker.dismiss(hit.chapter_index);
+                    self.active_chapter_skip_prompt = None;
+                }
+            }
+        }
+
         // 11f. On-screen Unpause Blocked Alert Banner over Viewport (horizontal_wrapped + clamped)
         if let Some(ref banner) = self.unpause_blocked_banner.clone() {
             if snapshot.is_playing() {
@@ -6299,6 +6826,16 @@ impl SyncverseApp {
             || self.is_loading_file.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else if matches!(
+            self.sleep_timer.mode(),
+            syncverse_common::SleepTimerMode::Countdown { .. }
+        ) {
+            let delay = if self.sleep_timer.fade_volume_multiplier(now) < 1.0 {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(500)
+            };
+            ctx.request_repaint_after(delay);
         }
 
         // 12. Modal Dialogs
@@ -6548,6 +7085,56 @@ impl SyncverseApp {
                 }
                 crate::gui::EffectsAction::VideoAdjustmentsChanged(adj) => {
                     self.viewport.set_video_adjustments(&ctx, adj);
+                }
+                crate::gui::EffectsAction::CubeLutChanged {
+                    lut,
+                    intensity,
+                    label,
+                } => {
+                    self.viewport.set_cube_lut(&ctx, lut, intensity);
+                    if self.last_cube_lut_label != label {
+                        self.last_cube_lut_label = label.clone();
+                        let toast = match label {
+                            Some(ref name) => {
+                                format!("🎨 Color LUT: {name} ({:.0}%)", intensity * 100.0)
+                            }
+                            None => "🎨 Color LUT: Off".to_string(),
+                        };
+                        self.osd_overlay.show_notification(toast, now);
+                    }
+                }
+                crate::gui::EffectsAction::RequestLoadCubeLutFile => {
+                    if let Some(path) = self.file_dialog.pick_cube_lut_file() {
+                        match crate::gui::cube_lut::CubeLut3D::from_file(&path) {
+                            Ok(parsed) => {
+                                let label = if !parsed.title.trim().is_empty() {
+                                    parsed.title.clone()
+                                } else {
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Custom LUT")
+                                        .to_string()
+                                };
+                                let arc = Arc::new(parsed);
+                                let _ = self
+                                    .effects_dialog
+                                    .set_custom_cube_lut(Arc::clone(&arc), label.clone());
+                                let intensity = self.effects_dialog.cube_lut_intensity;
+                                self.viewport.set_cube_lut(&ctx, Some(arc), intensity);
+                                self.last_cube_lut_label = Some(label.clone());
+                                self.osd_overlay.show_notification(
+                                    format!("🎨 Color LUT: {label} ({:.0}%)", intensity * 100.0),
+                                    now,
+                                );
+                            }
+                            Err(err) => {
+                                self.osd_overlay.show_notification(
+                                    format!("Color LUT Error: {err}"),
+                                    now,
+                                );
+                            }
+                        }
+                    }
                 }
                 crate::gui::EffectsAction::SpeedPresetChanged(spd) => {
                     self.controls_state.speed = spd;
@@ -6902,6 +7489,8 @@ impl SyncverseApp {
                 ui.close();
                 let _ = self.command_tx.send(PlayerCommand::DisconnectParty);
                 self.sidebar_state.party_connection_state = None;
+                self.sidebar_state.sync_telemetry_history.clear();
+                self.last_sync_telemetry_sample_at = None;
                 self.sidebar_state.members = vec![crate::gui::sidebar::RoomMember::new(
                     self.sidebar_state.local_username.clone(),
                     true,

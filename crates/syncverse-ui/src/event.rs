@@ -329,6 +329,14 @@ pub enum UiEvent {
     },
     /// Complete remote update metadata including optional `SHA256SUMS.txt` manifest URL and digest.
     UpdateInfoDiscovered(crate::gui::updater::UpdateInfo),
+    /// Active external audio sidecar track or auto-discovered sibling external audio tracks changed.
+    ExternalAudioChanged {
+        /// Human-readable display label of the currently active external audio track, or `None`
+        /// when embedded container audio is active.
+        active_label: Option<String>,
+        /// Auto-discovered sibling external audio tracks `(path, label)` adjacent to the opened media.
+        discovered: Vec<(std::path::PathBuf, String)>,
+    },
 }
 
 #[cfg(test)]

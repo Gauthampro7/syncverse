@@ -2027,6 +2027,9 @@ struct PlaybackSession {
     demuxer: UniversalDemuxer,
     video_decoder: Option<UniversalVideoDecoder>,
     audio_decoder: Option<UniversalAudioDecoder>,
+    external_audio: Option<crate::external_audio::ExternalAudioSource>,
+    external_audio_label: Option<String>,
+    discovered_external_audio: Vec<(PathBuf, String)>,
     video_track_id: Option<u64>,
     audio_track_id: Option<u64>,
     available_audio_tracks: Vec<TrackInfo>,
@@ -2357,6 +2360,9 @@ impl PlaybackSession {
             demuxer,
             video_decoder,
             audio_decoder,
+            external_audio: None,
+            external_audio_label: None,
+            discovered_external_audio: Vec::new(),
             video_track_id,
             audio_track_id,
             available_audio_tracks,
@@ -2459,16 +2465,186 @@ impl PlaybackSession {
     }
 
     /// Applies the active [`AudioOutputMode`] and native Hi-Res sample-rate preservation setting
-    /// to the open [`UniversalAudioDecoder`].
+    /// to both the open embedded [`UniversalAudioDecoder`] and any active [`ExternalAudioSource`].
     fn apply_audio_decoder_settings(&mut self) {
+        let target_rate = if self.preserve_native_sample_rate {
+            None
+        } else {
+            Some(48_000)
+        };
         if let Some(ref mut adec) = self.audio_decoder {
             adec.set_output_mode(self.audio_output_mode);
-            adec.set_target_sample_rate(if self.preserve_native_sample_rate {
-                None
-            } else {
-                Some(48_000)
-            });
+            adec.set_target_sample_rate(target_rate);
         }
+        if let Some(ref mut ext) = self.external_audio {
+            ext.set_output_mode(self.audio_output_mode);
+            ext.set_target_sample_rate(target_rate);
+        }
+    }
+
+    /// Loads an external audio sidecar file synchronized to `current_pts_ms`, replacing embedded
+    /// container audio output until cleared or switched back to an embedded track.
+    fn load_external_audio(
+        &mut self,
+        path: &Path,
+        current_pts_ms: u64,
+    ) -> Result<String, CoreError> {
+        let target_rate = if self.preserve_native_sample_rate {
+            None
+        } else {
+            Some(48_000)
+        };
+        let mut ext = crate::external_audio::ExternalAudioSource::open(
+            path,
+            self.audio_output_mode,
+            target_rate,
+        )
+        .map_err(|e| CoreError::Runtime(e.to_string()))?;
+
+        if current_pts_ms > 0 {
+            let _ = ext.seek_ms(current_pts_ms);
+        }
+
+        let label = self
+            .discovered_external_audio
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "External Audio".to_string())
+            });
+
+        self.external_audio = Some(ext);
+        self.external_audio_label = Some(label.clone());
+        self.last_demuxed_audio_pts_ms = Some(current_pts_ms);
+
+        // When a video stream drives primary demuxing, discard embedded audio packets to save CPU.
+        if self.video_track_id.is_some() {
+            self.demuxer
+                .set_active_streams(self.video_track_id, None, false);
+            self.demuxer.set_active_subtitle_tracks(
+                self.subtitle_track_id,
+                self.secondary_subtitle_track_id,
+            );
+        }
+
+        Ok(label)
+    }
+
+    /// Drops any active external audio sidecar track and restores embedded container audio streams.
+    ///
+    /// Returns `true` if an external audio source was active and cleared.
+    fn clear_external_audio(&mut self) -> bool {
+        let was_active = self.external_audio.take().is_some();
+        self.external_audio_label = None;
+        if was_active {
+            self.demuxer
+                .set_active_streams(self.video_track_id, self.audio_track_id, false);
+            self.demuxer.set_active_subtitle_tracks(
+                self.subtitle_track_id,
+                self.secondary_subtitle_track_id,
+            );
+            if let Some(ref mut adec) = self.audio_decoder {
+                adec.flush_buffers();
+            }
+        }
+        was_active
+    }
+
+    /// Prerolls decoded frames from the active external audio source starting at `target_ms`.
+    fn preroll_external_audio(
+        &mut self,
+        target_ms: u64,
+        audio_tx: &Sender<AudioWorkerCommand>,
+        audio_generation: u64,
+        audio_delay_ms: i64,
+    ) -> bool {
+        let Some(ref mut ext) = self.external_audio else {
+            return false;
+        };
+        let mut sent_any = false;
+        const MAX_PREROLL_FRAMES: usize = 256;
+        let lead_target = target_ms.saturating_add(250);
+        for _ in 0..MAX_PREROLL_FRAMES {
+            match ext.next_frame() {
+                Ok(Some(pcm)) => {
+                    let frame_pts = pcm.pts_ms;
+                    self.last_demuxed_audio_pts_ms = Some(frame_pts);
+                    if Self::trim_and_send_audio_frames(
+                        vec![pcm],
+                        target_ms,
+                        audio_delay_ms,
+                        audio_tx,
+                        audio_generation,
+                    ) {
+                        sent_any = true;
+                    }
+                    let effective_pts = (frame_pts as i64 + audio_delay_ms).max(0) as u64;
+                    if sent_any && effective_pts >= lead_target {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        sent_any
+    }
+
+    /// Streams upcoming PCM frames from the active external audio source up to 500 ms ahead
+    /// of `clock_pts_ms`, keeping `AudioWorkerCommand::ConfigureFormat` synchronized.
+    fn pump_external_audio(
+        &mut self,
+        clock_pts_ms: f64,
+        audio_tx: &Sender<AudioWorkerCommand>,
+        audio_generation: u64,
+        audio_delay_ms: i64,
+        last_audio_format: &mut (u32, u16),
+    ) -> bool {
+        let Some(ref mut ext) = self.external_audio else {
+            return false;
+        };
+        if ext.is_eof() {
+            return false;
+        }
+        let target_ahead_ms = clock_pts_ms + 500.0;
+        let mut pumped = false;
+        const MAX_FRAMES_PER_ITER: usize = 16;
+        for _ in 0..MAX_FRAMES_PER_ITER {
+            if let Some(last_pts) = self.last_demuxed_audio_pts_ms {
+                let effective_last = (last_pts as i64 + audio_delay_ms).max(0) as f64;
+                if effective_last > target_ahead_ms {
+                    break;
+                }
+            }
+            match ext.next_frame() {
+                Ok(Some(pcm)) => {
+                    self.last_demuxed_audio_pts_ms = Some(pcm.pts_ms);
+                    if !pcm.samples.is_empty() {
+                        if pcm.sample_rate > 0
+                            && pcm.channels > 0
+                            && (pcm.sample_rate, pcm.channels) != *last_audio_format
+                        {
+                            *last_audio_format = (pcm.sample_rate, pcm.channels);
+                            let _ = audio_tx.send(AudioWorkerCommand::ConfigureFormat {
+                                sample_rate: pcm.sample_rate,
+                                channels: pcm.channels,
+                            });
+                        }
+                        let _ = audio_tx.send(AudioWorkerCommand::TimestampedSamples {
+                            pts_ms: pcm.pts_ms,
+                            samples: pcm.samples,
+                            generation: audio_generation,
+                        });
+                        pumped = true;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        pumped
     }
 
     /// Non-disruptively backfills cues for a newly selected embedded subtitle track across
@@ -2633,6 +2809,8 @@ impl PlaybackSession {
             )?
         };
 
+        self.external_audio = None;
+        self.external_audio_label = None;
         self.audio_decoder = Some(new_decoder);
         self.apply_audio_decoder_settings();
         self.audio_track_id = Some(track_id);
@@ -3019,6 +3197,9 @@ impl PlaybackSession {
         if let Some(ref mut adec) = self.audio_decoder {
             adec.flush_buffers();
         }
+        if let Some(ref mut ext) = self.external_audio {
+            let _ = ext.seek_ms(target_ms);
+        }
         self.eof_reached = false;
 
         let mut first_video_frame: Option<DecodedVideoFrame> = None;
@@ -3105,7 +3286,9 @@ impl PlaybackSession {
                         } else {
                             self.pending_video_packets.push_back(packet);
                         }
-                    } else if Some(packet.track_id) == self.audio_track_id {
+                    } else if self.external_audio.is_none()
+                        && Some(packet.track_id) == self.audio_track_id
+                    {
                         let dur = packet.duration_ms.unwrap_or(25);
                         let delayed_pts = (packet.pts_ms as i64 + audio_delay_ms).max(0) as u64;
                         if delayed_pts + dur >= target_ms {
@@ -3137,7 +3320,9 @@ impl PlaybackSession {
                     }
 
                     let v_done = self.video_track_id.is_none() || first_video_frame.is_some();
-                    let a_done = self.audio_track_id.is_none() || first_audio_sent;
+                    let a_done = self.audio_track_id.is_none()
+                        || self.external_audio.is_some()
+                        || first_audio_sent;
                     if v_done && a_done {
                         break;
                     }
@@ -3243,6 +3428,20 @@ impl PlaybackSession {
         } else {
             target_ms
         };
+
+        if self.external_audio.is_some() {
+            if actual_landed_pts != target_ms {
+                if let Some(ref mut ext) = self.external_audio {
+                    let _ = ext.seek_ms(actual_landed_pts);
+                }
+            }
+            self.preroll_external_audio(
+                actual_landed_pts,
+                audio_tx,
+                audio_generation,
+                audio_delay_ms,
+            );
+        }
 
         // Composite active bitmap subtitle onto packed RGBA frames only (planar frames emit
         // UiEvent::BitmapSubtitleOverlay with zero CPU RGBA alpha-blending on the decode thread).
@@ -4257,6 +4456,19 @@ fn run_playback_worker_core(
                                     name: format_track_info(at),
                                 });
                             }
+                            let discovered_ext: Vec<(PathBuf, String)> = if is_stream {
+                                Vec::new()
+                            } else {
+                                crate::external_audio::scan_external_audio_tracks(&path)
+                                    .into_iter()
+                                    .map(|t| (t.path, t.label))
+                                    .collect()
+                            };
+                            new_session.discovered_external_audio = discovered_ext.clone();
+                            let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                active_label: None,
+                                discovered: discovered_ext,
+                            });
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
                                 new_session.active_audio_replay_gain(replay_gain_mode),
                             ));
@@ -5007,12 +5219,14 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::SelectAudioTrack(track_id) => {
                     if let Some(ref mut sess) = session {
+                        let had_external = sess.external_audio.is_some();
                         match sess.select_audio_track(track_id) {
                             Ok(name) => {
                                 let now = Instant::now();
                                 let current_pts = clock.current_pts(now).max(0.0) as u64;
 
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
+                                last_audio_format = (0, 0);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
@@ -5035,6 +5249,12 @@ fn run_playback_worker_core(
                                     let _ = audio_tx.send(AudioWorkerCommand::Pause);
                                 }
 
+                                if had_external {
+                                    let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                        active_label: None,
+                                        discovered: sess.discovered_external_audio.clone(),
+                                    });
+                                }
                                 let _ = event_tx.send(UiEvent::AudioTrackSelected {
                                     track_id,
                                     name: name.clone(),
@@ -5052,11 +5272,13 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::CycleAudioTrack => {
                     if let Some(ref mut sess) = session {
+                        let had_external = sess.external_audio.is_some();
                         if let Some((next_id, name)) = sess.cycle_audio_track() {
                             let now = Instant::now();
                             let current_pts = clock.current_pts(now).max(0.0) as u64;
 
                             current_audio_generation = current_audio_generation.wrapping_add(1);
+                            last_audio_format = (0, 0);
                             let _ = audio_tx.send(AudioWorkerCommand::Reset);
                             let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
@@ -5079,12 +5301,110 @@ fn run_playback_worker_core(
                                 let _ = audio_tx.send(AudioWorkerCommand::Pause);
                             }
 
+                            if had_external {
+                                let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                    active_label: None,
+                                    discovered: sess.discovered_external_audio.clone(),
+                                });
+                            }
                             let _ = event_tx.send(UiEvent::AudioTrackSelected {
                                 track_id: next_id,
                                 name: name.clone(),
                             });
                             let _ = event_tx.send(UiEvent::HudNotification {
                                 text: format!("Audio: {name}"),
+                                timestamp: Instant::now(),
+                            });
+                        }
+                    }
+                }
+                PlayerCommand::LoadExternalAudio(ext_path) => {
+                    if let Some(ref mut sess) = session {
+                        let now = Instant::now();
+                        let current_pts = clock.current_pts(now).max(0.0) as u64;
+                        match sess.load_external_audio(&ext_path, current_pts) {
+                            Ok(label) => {
+                                current_audio_generation = current_audio_generation.wrapping_add(1);
+                                last_audio_format = (0, 0);
+                                let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                                let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
+
+                                sess.preroll_external_audio(
+                                    current_pts,
+                                    &audio_tx,
+                                    current_audio_generation,
+                                    audio_delay_ms,
+                                );
+
+                                if clock.is_playing() {
+                                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                                } else {
+                                    let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                }
+
+                                let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                    active_label: Some(label.clone()),
+                                    discovered: sess.discovered_external_audio.clone(),
+                                });
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: format!("🎵 External Audio: {label}"),
+                                    timestamp: Instant::now(),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: format!("External Audio Error: {e}"),
+                                    timestamp: Instant::now(),
+                                });
+                            }
+                        }
+                    } else {
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: "Open a media file before loading an external audio track".to_string(),
+                            timestamp: Instant::now(),
+                        });
+                    }
+                }
+                PlayerCommand::ClearExternalAudio => {
+                    if let Some(ref mut sess) = session {
+                        if sess.clear_external_audio() {
+                            let now = Instant::now();
+                            let current_pts = clock.current_pts(now).max(0.0) as u64;
+
+                            current_audio_generation = current_audio_generation.wrapping_add(1);
+                            last_audio_format = (0, 0);
+                            let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                            let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                            let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                sess.active_audio_replay_gain(replay_gain_mode),
+                            ));
+                            let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
+                            let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
+                            let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
+
+                            sess.switch_audio_track_preroll(
+                                current_pts,
+                                &audio_tx,
+                                current_audio_generation,
+                                audio_delay_ms,
+                            );
+
+                            if clock.is_playing() {
+                                let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                            } else {
+                                let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                            }
+
+                            let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                active_label: None,
+                                discovered: sess.discovered_external_audio.clone(),
+                            });
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: "Audio: Reverted to Embedded Track".to_string(),
                                 timestamp: Instant::now(),
                             });
                         }
@@ -7201,6 +7521,7 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::SetAudioOutputMode(mode) => {
                     audio_output_mode = mode;
+                    last_audio_format = (0, 0);
                     if let Some(ref mut sess) = session {
                         sess.audio_output_mode = mode;
                         sess.apply_audio_decoder_settings();
@@ -7218,6 +7539,7 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::SetPreserveNativeSampleRate(preserve) => {
                     preserve_native_sample_rate = preserve;
+                    last_audio_format = (0, 0);
                     if let Some(ref mut sess) = session {
                         sess.preserve_native_sample_rate = preserve;
                         sess.apply_audio_decoder_settings();
@@ -7775,7 +8097,9 @@ fn run_playback_worker_core(
                                     } else {
                                         sess.pending_video_packets.push_back(packet);
                                     }
-                                } else if Some(packet.track_id) == sess.audio_track_id {
+                                } else if sess.external_audio.is_none()
+                                    && Some(packet.track_id) == sess.audio_track_id
+                                {
                                     sess.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
                                     if let Some(ref mut adec) = sess.audio_decoder {
                                         if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
@@ -7901,6 +8225,19 @@ fn run_playback_worker_core(
                             }
                             Err(_) => break,
                         }
+                    }
+                }
+                // Stream frames from active external audio sidecar track synchronized to MasterClock
+                if sess.external_audio.is_some() {
+                    let clock_pts_ms = clock.current_pts(Instant::now());
+                    if sess.pump_external_audio(
+                        clock_pts_ms,
+                        &audio_tx,
+                        current_audio_generation,
+                        audio_delay_ms,
+                        &mut last_audio_format,
+                    ) {
+                        did_work = true;
                     }
                 }
             }

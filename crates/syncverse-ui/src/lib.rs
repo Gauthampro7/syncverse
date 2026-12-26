@@ -20,6 +20,9 @@ pub mod terminal;
 /// Re-exported `egui` crate for headless UI rendering and cross-crate integration tests.
 pub use egui;
 
+/// Re-exported `wgpu` crate (from `eframe`) for GPU video shader/pipeline integration verification.
+pub use eframe::wgpu;
+
 pub use command::PlayerCommand;
 pub use debouncer::SeekDebouncer;
 pub use error::UiError;

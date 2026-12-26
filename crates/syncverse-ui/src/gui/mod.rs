@@ -52,9 +52,9 @@ pub use drag_drop::{is_supported_media, DragDropHandler, SUPPORTED_EXTENSIONS};
 pub use effects_dialog::{EffectsAction, EffectsDialog, EffectsTab};
 pub use file_dialog::FileDialogManager;
 pub use gpu_video::{
-    convert_planar_frame_cpu, create_gpu_video_paint_callback, init_gpu_video_resources,
-    GpuVideoCallback, GpuVideoPresenter, GpuVideoResources, ToneMapOperator, VideoShaderUniforms,
-    GPU_VIDEO_WGSL,
+    convert_planar_frame_cpu, create_gpu_video_paint_callback,
+    create_gpu_video_paint_callback_with_lut, init_gpu_video_resources, GpuVideoCallback,
+    GpuVideoPresenter, GpuVideoResources, ToneMapOperator, VideoShaderUniforms, GPU_VIDEO_WGSL,
 };
 pub use inhibit::IdleInhibitor;
 pub use ipc::{IpcError, SingleInstanceIpc, SingleInstanceServer};

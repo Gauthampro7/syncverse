@@ -159,10 +159,10 @@ fn test_deinterlace_mode_and_adjustments_rotation_flip_identity_reset() {
 
 #[test]
 fn test_uniforms_alignment_bit_packing_and_additive_rotation() {
-    // 16-byte WGSL std140 uniform buffer alignment invariant preserved at 96 bytes
-    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
+    // 16-byte WGSL std140 uniform buffer alignment invariant preserved at 144 bytes
+    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), VideoShaderUniforms::SIZE_BYTES);
     assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
-    assert_eq!(VideoShaderUniforms::SIZE_BYTES, 96);
+    assert_eq!(VideoShaderUniforms::SIZE_BYTES, 144);
 
     let full_range_color = VideoColorimetry {
         color_space: VideoColorSpace::Bt709,
@@ -239,7 +239,7 @@ fn test_uniforms_alignment_bit_packing_and_additive_rotation() {
 
     // Verify exact little-endian serialized word for color_params[2] (bytes 8..12)
     let bytes = u_nv12.to_bytes();
-    assert_eq!(bytes.len(), 96);
+    assert_eq!(bytes.len(), VideoShaderUniforms::SIZE_BYTES);
     let packed_z = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let expected_z = SHADER_RANGE_FULL
         | (3u32 << 8)

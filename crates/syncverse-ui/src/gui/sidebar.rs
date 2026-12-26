@@ -307,6 +307,12 @@ pub struct SidebarState {
     pub room_locked: bool,
     /// Shared room playlist queue items: `(title, duration_ms, found_locally)`.
     pub shared_queue_items: Vec<(String, u64, bool)>,
+    /// Zero-allocation 60-sample watch-party RTT, drift, and PI-PLL telemetry ring buffer.
+    pub sync_telemetry_history: crate::sync_graph::SyncTelemetryHistory,
+    /// Human-readable transport path label for the telemetry graph (e.g. `"Direct P2P"`, `"Relay (SVREL1)"`).
+    pub sync_transport_label: String,
+    /// Human-readable PI-PLL operating zone label for the telemetry graph (e.g. `"Deadband"`, `"Micro-Speed"`).
+    pub sync_pll_zone_label: String,
 }
 
 impl Default for SidebarState {
@@ -347,6 +353,9 @@ impl Default for SidebarState {
             host_locked: false,
             room_locked: false,
             shared_queue_items: Vec::new(),
+            sync_telemetry_history: crate::sync_graph::SyncTelemetryHistory::new(),
+            sync_transport_label: "Direct P2P".to_string(),
+            sync_pll_zone_label: "Deadband".to_string(),
         }
     }
 }
@@ -651,6 +660,7 @@ impl SidebarState {
                                 self.active_invite_link = None;
                                 self.host_locked = false;
                                 self.room_locked = false;
+                                self.sync_telemetry_history.clear();
                                 self.members = vec![RoomMember::new(
                                     self.local_username.clone(),
                                     true,
@@ -753,6 +763,24 @@ impl SidebarState {
 
                     // --- 2. SYNC HEALTH & DIAGNOSTICS HUD ---
                     self.render_sync_health_hud(ui, snapshot);
+
+                    // --- 2a. LIVE NETWORK & SYNC TELEMETRY GRAPH ---
+                    if is_in_room || !self.sync_telemetry_history.is_empty() {
+                        ui.add_space(2.0);
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("📈 Sync Telemetry Graph").strong(),
+                        )
+                        .id_salt("watch_party_sync_telemetry_graph")
+                        .default_open(!compact_height)
+                        .show(ui, |ui| {
+                            crate::sync_graph::render_sync_telemetry_graph(
+                                ui,
+                                &self.sync_telemetry_history,
+                                &self.sync_transport_label,
+                                &self.sync_pll_zone_label,
+                            );
+                        });
+                    }
 
                     // --- 2b. LIVE WATCH-PARTY STATUS BANNERS (COUNTDOWN / BUFFERING / MISMATCH) ---
                     self.render_party_status_banners(ui, command_tx);

@@ -298,7 +298,7 @@ fn test_transport_glyphs_and_screenshot_shutter_flash() {
 fn test_viewport_planar_gpu_fallback_and_shader_uniforms() {
     assert!(GPU_VIDEO_WGSL.contains("fn vs_main("));
     assert!(GPU_VIDEO_WGSL.contains("fn fs_main("));
-    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), 96);
+    assert_eq!(std::mem::size_of::<VideoShaderUniforms>(), VideoShaderUniforms::SIZE_BYTES);
     assert_eq!(std::mem::size_of::<VideoShaderUniforms>() % 16, 0);
 
     let hdr_color = VideoColorimetry {
@@ -449,7 +449,7 @@ fn test_v11_cas_deband_hdr10_bt2390_and_native_p010() {
     };
     let frame = VideoFramePlanar::new(1920, 1080, 0, 1, PlanarPixelFormat::P010Le, hdr10);
     let u_packed = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
-    assert_eq!(std::mem::size_of_val(&u_packed), 96);
+    assert_eq!(std::mem::size_of_val(&u_packed), VideoShaderUniforms::SIZE_BYTES);
     assert_eq!(u_packed.color_params[0], SHADER_PIXEL_FORMAT_P010LE);
     assert_eq!(u_packed.tonemap_params[0], ToneMapOperator::Bt2390.as_shader_f32());
     assert!((u_packed.tonemap_params[2] - 1800.0).abs() < 1e-3);

@@ -334,6 +334,8 @@ pub mod keys {
     pub const KEYBIND_PRESET: &str = "keybind.preset";
     /// Key prefix for per-action keyboard shortcut overrides (`keybind.<action_key>=<combo|none>`).
     pub const KEYBIND_PREFIX: &str = "keybind.";
+    /// Smart chapter skip policy (`"manual"`, `"auto"`, or `"off"`).
+    pub const CHAPTER_SKIP_POLICY: &str = "chapter_skip_policy";
 }
 
 /// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
