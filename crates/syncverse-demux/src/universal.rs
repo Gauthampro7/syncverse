@@ -434,9 +434,13 @@ impl UniversalDemuxer {
         let mut options = ffmpeg::Dictionary::new();
         options.set("reconnect", "1");
         options.set("reconnect_streamed", "1");
+        options.set("reconnect_on_network_error", "1");
         options.set("reconnect_delay_max", "5");
         options.set("rw_timeout", "10000000");
-        options.set("user_agent", "Syncverse/1.2.0");
+        options.set(
+            "user_agent",
+            concat!("Syncverse/", env!("CARGO_PKG_VERSION")),
+        );
 
         let interrupt_opaque = InterruptOpaque::new(cancel);
 

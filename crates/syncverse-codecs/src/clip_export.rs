@@ -215,6 +215,17 @@ fn validate_arguments(
             return Err(ClipExportError::SameInputAndOutput);
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(in_meta), Ok(out_meta)) =
+            (std::fs::metadata(input_path), std::fs::metadata(output_path))
+        {
+            if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
+                return Err(ClipExportError::SameInputAndOutput);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -522,6 +533,7 @@ fn run_remux(
     let mut video_packets = 0u64;
     let mut audio_packets = 0u64;
     let mut subtitle_packets = 0u64;
+    let mut reached_window_start = false;
 
     /// Rebases a packet relative to `origin_us`, enforces monotonic DTS, and writes it interleaved.
     #[allow(clippy::too_many_arguments)]
@@ -643,6 +655,11 @@ fn run_remux(
                         let b_raw_pts = b_pkt.pts().or_else(|| b_pkt.dts()).unwrap_or(0);
                         let b_pts_us = ts_to_us(b_raw_pts, b_ist_tb);
                         if b_pts_us >= origin && b_pts_us <= window_end_us {
+                            if b_pts_us >= window_start_us
+                                && matches!(b_medium, media::Type::Video | media::Type::Audio)
+                            {
+                                reached_window_start = true;
+                            }
                             write_rebased_packet(
                                 &mut octx,
                                 b_pkt,
@@ -694,6 +711,11 @@ fn run_remux(
             continue;
         }
 
+        if pkt_pts_us >= window_start_us && matches!(medium, media::Type::Video | media::Type::Audio)
+        {
+            reached_window_start = true;
+        }
+
         write_rebased_packet(
             &mut octx,
             packet,
@@ -718,7 +740,9 @@ fn run_remux(
 
     check_cancelled(options)?;
 
-    if video_packets == 0 && audio_packets == 0 && subtitle_packets == 0 {
+    if !reached_window_start
+        || (video_packets == 0 && audio_packets == 0 && subtitle_packets == 0)
+    {
         return Err(ClipExportError::NoPacketsInRange { start_ms, end_ms });
     }
 
@@ -777,7 +801,16 @@ fn audio_encoder_candidates(output_path: &Path, fmt_name: &str) -> &'static [&'s
 
     if ext == "webm" || fmt.contains("webm") {
         &["libopus", "libvorbis"]
-    } else if matches!(ext.as_str(), "ogg" | "ogv" | "oga") || fmt == "ogg" {
+    } else if ext == "flac" || fmt == "flac" {
+        &["flac"]
+    } else if ext == "mp3" || fmt == "mp3" {
+        &["libmp3lame", "mp2"]
+    } else if ext == "wav" || fmt == "wav" {
+        &["pcm_s16le"]
+    } else if matches!(ext.as_str(), "opus" | "ogg" | "ogv" | "oga")
+        || fmt == "ogg"
+        || fmt == "opus"
+    {
         &["libopus", "libvorbis", "flac"]
     } else {
         &["aac", "libopus", "mp2", "pcm_s16le"]
@@ -936,7 +969,7 @@ fn open_portable_audio_encoder(
         audio_enc.set_channel_layout(ChannelLayout::STEREO);
         audio_enc.set_format(sample_fmt);
         audio_enc.set_time_base(Rational(1, sample_rate as i32));
-        if name != "pcm_s16le" {
+        if name != "pcm_s16le" && name != "flac" {
             audio_enc.set_bit_rate(128_000);
         }
         if global_header {
@@ -1119,6 +1152,11 @@ fn run_frame_accurate(
         .flags()
         .contains(format::Flags::GLOBAL_HEADER);
 
+    let is_audio_only_output = matches!(
+        container_label.as_str(),
+        "wav" | "mp3" | "flac" | "opus" | "oga"
+    );
+
     // Discover primary video and audio streams.
     let mut video_ist_idx: Option<usize> = None;
     let mut audio_ist_idx: Option<usize> = None;
@@ -1133,7 +1171,7 @@ fn run_frame_accurate(
         }
         let params = ist.parameters();
         let medium = params.medium();
-        if medium == media::Type::Video && video_ist_idx.is_none() {
+        if medium == media::Type::Video && video_ist_idx.is_none() && !is_audio_only_output {
             video_ist_idx = Some(ist.index());
         } else if medium == media::Type::Audio && audio_ist_idx.is_none() {
             audio_ist_idx = Some(ist.index());
@@ -1615,25 +1653,73 @@ fn run_frame_accurate(
 
         let ist_idx = stream.index();
         if let Some(vp) = video_pipe.as_mut() {
-            if ist_idx == vp.ist_idx && !vp.done && vp.decoder.send_packet(&packet).is_ok() {
-                process_video_frames(
-                    vp,
-                    &mut octx,
-                    &mut first_kept_pts_us,
-                    &mut max_written_us,
-                    &mut video_packets,
-                )?;
+            if ist_idx == vp.ist_idx && !vp.done {
+                let mut sent = false;
+                for _ in 0..8 {
+                    match vp.decoder.send_packet(&packet) {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
+                            process_video_frames(
+                                vp,
+                                &mut octx,
+                                &mut first_kept_pts_us,
+                                &mut max_written_us,
+                                &mut video_packets,
+                            )?;
+                            if vp.done {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if sent && !vp.done {
+                    process_video_frames(
+                        vp,
+                        &mut octx,
+                        &mut first_kept_pts_us,
+                        &mut max_written_us,
+                        &mut video_packets,
+                    )?;
+                }
             }
         }
         if let Some(ap) = audio_pipe.as_mut() {
-            if ist_idx == ap.ist_idx && !ap.done && ap.decoder.send_packet(&packet).is_ok() {
-                process_audio_frames(
-                    ap,
-                    &mut octx,
-                    &mut first_kept_pts_us,
-                    &mut max_written_us,
-                    &mut audio_packets,
-                )?;
+            if ist_idx == ap.ist_idx && !ap.done {
+                let mut sent = false;
+                for _ in 0..8 {
+                    match ap.decoder.send_packet(&packet) {
+                        Ok(()) => {
+                            sent = true;
+                            break;
+                        }
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
+                            process_audio_frames(
+                                ap,
+                                &mut octx,
+                                &mut first_kept_pts_us,
+                                &mut max_written_us,
+                                &mut audio_packets,
+                            )?;
+                            if ap.done {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if sent && !ap.done {
+                    process_audio_frames(
+                        ap,
+                        &mut octx,
+                        &mut first_kept_pts_us,
+                        &mut max_written_us,
+                        &mut audio_packets,
+                    )?;
+                }
             }
         }
 
@@ -1678,6 +1764,85 @@ fn run_frame_accurate(
             &mut max_written_us,
             &mut audio_packets,
         )?;
+
+        // Flush residual delay samples buffered inside libswresample's FIR filter so the
+        // last ~20-50 ms of clip audio are not truncated at EOF.
+        if let Some((_, _, _, swr)) = ap.resampler.as_mut() {
+            let max_window_samples =
+                (((window_span_us.max(0) as i128) * ap.sample_rate as i128) / 1_000_000) as usize;
+            loop {
+                check_cancelled(options)?;
+                let mut delayed = ffmpeg::frame::Audio::empty();
+                let delay = match swr.flush(&mut delayed) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
+                let out_samples = delayed.samples();
+                if out_samples > 0 {
+                    let already_queued =
+                        ap.encoded_samples.max(0) as usize + ap.pending_interleaved.len() / 2;
+                    let keep_samples = max_window_samples
+                        .saturating_sub(already_queued)
+                        .min(out_samples);
+                    let raw_bytes = delayed.data(0);
+                    for s_idx in 0..keep_samples {
+                        let base = s_idx * 8;
+                        if base + 8 <= raw_bytes.len() {
+                            let l = f32::from_ne_bytes([
+                                raw_bytes[base],
+                                raw_bytes[base + 1],
+                                raw_bytes[base + 2],
+                                raw_bytes[base + 3],
+                            ]);
+                            let r = f32::from_ne_bytes([
+                                raw_bytes[base + 4],
+                                raw_bytes[base + 5],
+                                raw_bytes[base + 6],
+                                raw_bytes[base + 7],
+                            ]);
+                            ap.pending_interleaved.push_back(l);
+                            ap.pending_interleaved.push_back(r);
+                        }
+                    }
+                }
+
+                let needed_floats = ap.frame_size * 2;
+                let mut chunk_buf = Vec::with_capacity(needed_floats);
+                while ap.pending_interleaved.len() >= needed_floats {
+                    chunk_buf.clear();
+                    for _ in 0..needed_floats {
+                        if let Some(v) = ap.pending_interleaved.pop_front() {
+                            chunk_buf.push(v);
+                        }
+                    }
+                    let enc_frame = build_audio_encoder_frame(
+                        &chunk_buf,
+                        ap.frame_size,
+                        ap.sample_fmt,
+                        ap.sample_rate,
+                        ap.encoded_samples,
+                    )?;
+                    ap.encoded_samples = ap.encoded_samples.saturating_add(ap.frame_size as i64);
+                    ap.encoder.send_frame(&enc_frame).map_err(|e| {
+                        ClipExportError::Encode(format!("audio flush send_frame failed: {e}"))
+                    })?;
+                    drain_encoded_packets(
+                        |pkt| ap.encoder.receive_packet(pkt),
+                        &mut octx,
+                        ap.ost_idx,
+                        ap.enc_tb,
+                        ap.ost_tb,
+                        &mut ap.last_written_dts,
+                        &mut max_written_us,
+                        &mut audio_packets,
+                    )?;
+                }
+
+                if delay.is_none() || out_samples == 0 {
+                    break;
+                }
+            }
+        }
 
         // Pad any remaining partial audio frame with trailing silence so fixed-frame encoders accept it.
         if !ap.pending_interleaved.is_empty() {
@@ -1727,7 +1892,7 @@ fn run_frame_accurate(
 
     check_cancelled(options)?;
 
-    if video_packets == 0 && audio_packets == 0 {
+    if (video_pipe.is_some() && video_packets == 0) || (video_packets == 0 && audio_packets == 0) {
         return Err(ClipExportError::NoPacketsInRange { start_ms, end_ms });
     }
 

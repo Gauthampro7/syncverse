@@ -9,6 +9,10 @@ pub const DB_FLOOR: f32 = -120.0;
 /// Linear threshold corresponding to `DB_FLOOR` ($10^{-6}$).
 pub const LINEAR_FLOOR: f32 = 0.000001;
 
+/// Maximum number of interleaved audio channels processed inline with per-channel filter state
+/// (up to 7.1 surround) with zero heap allocations.
+pub const MAX_DSP_CHANNELS: usize = 8;
+
 /// Calculates the peak absolute amplitude across an audio sample slice.
 ///
 /// Ignores non-finite and `NaN` samples. Returns `0.0` if the slice is empty.
@@ -96,6 +100,8 @@ pub struct AudioDynamicsCompressor {
     threshold_db: f32,
     threshold_linear: f32,
     ratio: f32,
+    attack_ms: f32,
+    release_ms: f32,
     attack_coeff: f32,
     release_coeff: f32,
     makeup_gain_linear: f32,
@@ -111,7 +117,7 @@ impl AudioDynamicsCompressor {
     /// - `attack_ms`: Attack response time in milliseconds (e.g. `10.0` ms).
     /// - `release_ms`: Release recovery time in milliseconds (e.g. `100.0` ms).
     /// - `makeup_gain_db`: Post-compression amplification in decibels (e.g. `2.0` dB).
-    /// - `sample_rate`: Audio sampling rate in Hertz (e.g. `48000`).
+    /// - `sample_rate`: Audio sampling rate in Hertz (clamped to `8_000..=384_000`).
     pub fn new(
         threshold_db: f32,
         ratio: f32,
@@ -120,24 +126,49 @@ impl AudioDynamicsCompressor {
         makeup_gain_db: f32,
         sample_rate: u32,
     ) -> Self {
-        let sr = sample_rate.max(8000) as f32;
-        let attack_sec = (attack_ms.max(0.1)) / 1000.0;
-        let release_sec = (release_ms.max(1.0)) / 1000.0;
-
-        let attack_coeff = (-1.0 / (attack_sec * sr)).exp();
-        let release_coeff = (-1.0 / (release_sec * sr)).exp();
+        let clamped_sr = sample_rate.clamp(8_000, 384_000);
         let threshold_db = threshold_db.clamp(-60.0, 0.0);
 
-        Self {
+        let mut comp = Self {
             threshold_db,
             threshold_linear: db_to_linear(threshold_db),
             ratio: ratio.max(1.0),
-            attack_coeff,
-            release_coeff,
+            attack_ms: attack_ms.max(0.1),
+            release_ms: release_ms.max(1.0),
+            attack_coeff: 0.0,
+            release_coeff: 0.0,
             makeup_gain_linear: db_to_linear(makeup_gain_db),
-            sample_rate,
+            sample_rate: clamped_sr,
             envelope_linear: 0.0,
+        };
+        comp.recompute_time_coeffs();
+        comp
+    }
+
+    /// Recomputes attack and release exponential smoothing coefficients for the active sample rate.
+    fn recompute_time_coeffs(&mut self) {
+        let sr = self.sample_rate as f64;
+        let attack_sec = (self.attack_ms as f64) / 1000.0;
+        let release_sec = (self.release_ms as f64) / 1000.0;
+        self.attack_coeff = (-1.0_f64 / (attack_sec * sr)).exp() as f32;
+        self.release_coeff = (-1.0_f64 / (release_sec * sr)).exp() as f32;
+    }
+
+    /// Returns the currently configured sample rate in Hertz (`8_000..=384_000`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Updates the sample rate (`clamped to 8_000..=384_000`) and recomputes attack/release
+    /// coefficients in-place with zero heap allocations.
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.clamp(8_000, 384_000);
+        if sr == self.sample_rate {
+            return;
         }
+        self.sample_rate = sr;
+        self.recompute_time_coeffs();
     }
 
     /// Resets the internal envelope follower state to silence (`0.0`).
@@ -171,23 +202,7 @@ impl AudioDynamicsCompressor {
     /// gain reduction is applied to both channels (eliminating L/R cross-modulation and stereo image
     /// shifts). Any trailing odd sample is handled cleanly.
     pub fn process(&mut self, samples: &mut [f32]) {
-        let slope = 1.0 - (1.0 / self.ratio);
-        let (chunks, remainder) = samples.as_chunks_mut::<2>();
-
-        for [left, right] in chunks {
-            let l = if left.is_finite() { *left } else { 0.0 };
-            let r = if right.is_finite() { *right } else { 0.0 };
-            let linked_abs = l.abs().max(r.abs());
-            let gain_linear = self.step_envelope_gain(linked_abs, slope);
-            *left = true_peak_limit_sample(l * gain_linear);
-            *right = true_peak_limit_sample(r * gain_linear);
-        }
-
-        for s in remainder {
-            let val = if s.is_finite() { *s } else { 0.0 };
-            let gain_linear = self.step_envelope_gain(val.abs(), slope);
-            *s = true_peak_limit_sample(val * gain_linear);
-        }
+        self.process_interleaved(samples, 2);
     }
 
     /// Processes an in-place mono audio buffer with per-sample envelope detection.
@@ -197,6 +212,78 @@ impl AudioDynamicsCompressor {
             let val = if s.is_finite() { *s } else { 0.0 };
             let gain_linear = self.step_envelope_gain(val.abs(), slope);
             *s = true_peak_limit_sample(val * gain_linear);
+        }
+    }
+
+    /// Processes an in-place interleaved audio buffer for any `channels >= 1` (mono, stereo,
+    /// 5.1, 7.1 surround, etc.) with frame-linked peak detection and zero heap allocations.
+    ///
+    /// Computing a single maximum peak across all channels in each frame guarantees identical
+    /// gain reduction across the entire soundfield so stereo and surround imaging never shift.
+    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
+        if samples.is_empty() || channels == 0 {
+            return;
+        }
+        if channels == 1 {
+            self.process_mono(samples);
+            return;
+        }
+
+        let slope = 1.0 - (1.0 / self.ratio);
+        if channels == 2 {
+            let (chunks, remainder) = samples.as_chunks_mut::<2>();
+            for [left, right] in chunks {
+                let l = if left.is_finite() { *left } else { 0.0 };
+                let r = if right.is_finite() { *right } else { 0.0 };
+                let linked_abs = l.abs().max(r.abs());
+                let gain_linear = self.step_envelope_gain(linked_abs, slope);
+                *left = true_peak_limit_sample(l * gain_linear);
+                *right = true_peak_limit_sample(r * gain_linear);
+            }
+            for s in remainder {
+                let val = if s.is_finite() { *s } else { 0.0 };
+                let gain_linear = self.step_envelope_gain(val.abs(), slope);
+                *s = true_peak_limit_sample(val * gain_linear);
+            }
+            return;
+        }
+
+        let frames = samples.len() / channels;
+        for frame_idx in 0..frames {
+            let base = frame_idx * channels;
+            let frame = &mut samples[base..base + channels];
+            let mut linked_abs = 0.0_f32;
+            for s in frame.iter() {
+                if s.is_finite() {
+                    let abs = s.abs();
+                    if abs > linked_abs {
+                        linked_abs = abs;
+                    }
+                }
+            }
+            let gain_linear = self.step_envelope_gain(linked_abs, slope);
+            for s in frame.iter_mut() {
+                let val = if s.is_finite() { *s } else { 0.0 };
+                *s = true_peak_limit_sample(val * gain_linear);
+            }
+        }
+
+        let rem = &mut samples[(frames * channels)..];
+        if !rem.is_empty() {
+            let mut linked_abs = 0.0_f32;
+            for s in rem.iter() {
+                if s.is_finite() {
+                    let abs = s.abs();
+                    if abs > linked_abs {
+                        linked_abs = abs;
+                    }
+                }
+            }
+            let gain_linear = self.step_envelope_gain(linked_abs, slope);
+            for s in rem.iter_mut() {
+                let val = if s.is_finite() { *s } else { 0.0 };
+                *s = true_peak_limit_sample(val * gain_linear);
+            }
         }
     }
 }
@@ -246,7 +333,7 @@ impl AudioDynamicsCompressor {
 }
 
 /// Zero-allocation peaking biquad filter (Direct Form II Transposed) used by [`NightModeProcessor`]
-/// to emphasize the 300 Hz – 3 kHz speech presence band.
+/// to emphasize the 300 Hz – 3 kHz speech presence band across up to [`MAX_DSP_CHANNELS`] channels.
 #[derive(Debug, Clone, PartialEq)]
 struct SpeechPresenceBiquad {
     b0: f64,
@@ -254,16 +341,30 @@ struct SpeechPresenceBiquad {
     b2: f64,
     a1: f64,
     a2: f64,
-    z1_l: f64,
-    z2_l: f64,
-    z1_r: f64,
-    z2_r: f64,
+    z1: [f64; MAX_DSP_CHANNELS],
+    z2: [f64; MAX_DSP_CHANNELS],
 }
 
 impl SpeechPresenceBiquad {
     /// Computes Audio EQ Cookbook peaking EQ coefficients in `f64` precision.
     fn new(sample_rate: u32, center_hz: f32, q: f32, gain_db: f32) -> Self {
-        let sr = (sample_rate.max(8000)) as f64;
+        let mut filter = Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; MAX_DSP_CHANNELS],
+            z2: [0.0; MAX_DSP_CHANNELS],
+        };
+        filter.set_params(sample_rate, center_hz, q, gain_db);
+        filter
+    }
+
+    /// Updates peaking EQ coefficients in-place for `sample_rate` (`8_000..=384_000` Hz)
+    /// without clearing delay states (`z1`, `z2`).
+    fn set_params(&mut self, sample_rate: u32, center_hz: f32, q: f32, gain_db: f32) {
+        let sr = sample_rate.clamp(8_000, 384_000) as f64;
         // Clamp center frequency safely below Nyquist.
         let f0 = (center_hz as f64).clamp(20.0, sr * 0.45);
         let q = (q as f64).max(0.1);
@@ -279,42 +380,45 @@ impl SpeechPresenceBiquad {
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha / a;
 
-        Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
-            z1_l: 0.0,
-            z2_l: 0.0,
-            z1_r: 0.0,
-            z2_r: 0.0,
-        }
+        let inv_a0 = 1.0 / a0;
+        self.b0 = b0 * inv_a0;
+        self.b1 = b1 * inv_a0;
+        self.b2 = b2 * inv_a0;
+        self.a1 = a1 * inv_a0;
+        self.a2 = a2 * inv_a0;
     }
 
     fn reset(&mut self) {
-        self.z1_l = 0.0;
-        self.z2_l = 0.0;
-        self.z1_r = 0.0;
-        self.z2_r = 0.0;
+        self.z1 = [0.0; MAX_DSP_CHANNELS];
+        self.z2 = [0.0; MAX_DSP_CHANNELS];
+    }
+
+    #[inline(always)]
+    fn process_channel(&mut self, x: f32, ch: usize) -> f32 {
+        if ch >= MAX_DSP_CHANNELS {
+            return if x.is_finite() { x } else { 0.0 };
+        }
+        let x = if x.is_finite() { x as f64 } else { 0.0 };
+        let y = self.b0 * x + self.z1[ch];
+        if y.is_finite() {
+            self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
+            self.z2[ch] = self.b2 * x - self.a2 * y;
+            y as f32
+        } else {
+            self.z1[ch] = 0.0;
+            self.z2[ch] = 0.0;
+            0.0
+        }
     }
 
     #[inline(always)]
     fn process_left(&mut self, x: f32) -> f32 {
-        let x = if x.is_finite() { x as f64 } else { 0.0 };
-        let y = self.b0 * x + self.z1_l;
-        self.z1_l = self.b1 * x - self.a1 * y + self.z2_l;
-        self.z2_l = self.b2 * x - self.a2 * y;
-        y as f32
+        self.process_channel(x, 0)
     }
 
     #[inline(always)]
     fn process_right(&mut self, x: f32) -> f32 {
-        let x = if x.is_finite() { x as f64 } else { 0.0 };
-        let y = self.b0 * x + self.z1_r;
-        self.z1_r = self.b1 * x - self.a1 * y + self.z2_r;
-        self.z2_r = self.b2 * x - self.a2 * y;
-        y as f32
+        self.process_channel(x, 1)
     }
 }
 
@@ -343,35 +447,70 @@ fn night_mode_ceiling_limit(s: f32) -> f32 {
 ///
 /// Combines three zero-allocation stages for comfortable low-volume movie watching:
 /// 1. **Speech-Presence Boost**: A peaking EQ centered at ~950 Hz (`Q = 0.6`, `+3.5 dB`) covering
-///    the `300 Hz – 3 kHz` vocal intelligibility band without boosting sub-bass rumble.
+///    the `300 Hz – 3 kHz` vocal intelligibility band without boosting sub-bass rumble (skipped on
+///    the LFE channel index `3` for 5.1/7.1 surround layouts).
 /// 2. **Night Mode Dynamics Compressor**: `-18 dB` threshold, `4:1` ratio, `5 ms` attack, `120 ms`
-///    release, and `+6 dB` makeup gain (`AudioDynamicsCompressor::night_mode`).
+///    release, and `+6 dB` makeup gain (`AudioDynamicsCompressor::night_mode`) with frame-linked
+///    peak detection across all channels.
 /// 3. **True-Peak Ceiling Limiter**: Smooth $C^1$ saturation strictly bounding every output sample
 ///    within `[-0.98, 0.98]` so sudden explosion transients never clip or startle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NightModeProcessor {
     enabled: bool,
+    sample_rate: u32,
     speech_filter: SpeechPresenceBiquad,
     compressor: AudioDynamicsCompressor,
 }
 
 impl NightModeProcessor {
-    /// Creates a new enabled [`NightModeProcessor`] configured for `sample_rate` Hz.
+    /// Creates a new enabled [`NightModeProcessor`] configured for `sample_rate` Hz
+    /// (clamped to `8_000..=384_000`).
     pub fn new(sample_rate: u32) -> Self {
+        let clamped_sr = sample_rate.clamp(8_000, 384_000);
         Self {
             enabled: true,
+            sample_rate: clamped_sr,
             speech_filter: SpeechPresenceBiquad::new(
-                sample_rate,
+                clamped_sr,
                 NIGHT_MODE_SPEECH_CENTER_HZ,
                 NIGHT_MODE_SPEECH_Q,
                 NIGHT_MODE_SPEECH_BOOST_DB,
             ),
-            compressor: AudioDynamicsCompressor::night_mode(sample_rate),
+            compressor: AudioDynamicsCompressor::night_mode(clamped_sr),
         }
     }
 
-    /// Enables or disables Night Mode processing. When disabled, `process` / `process_mono`
-    /// act as a zero-cost pass-through.
+    /// Returns the currently configured sample rate in Hertz (`8_000..=384_000`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Updates the sample rate (`clamped to 8_000..=384_000`) for both the speech-presence
+    /// biquad and the dynamics compressor in-place with zero heap allocations.
+    ///
+    /// Clears speech-filter delay state only on drastic rate jumps (`> 2x`).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.clamp(8_000, 384_000);
+        if sr == self.sample_rate {
+            return;
+        }
+        let drastic_change = sr.max(self.sample_rate) > sr.min(self.sample_rate).saturating_mul(2);
+        self.sample_rate = sr;
+        if drastic_change {
+            self.speech_filter.reset();
+        }
+        self.speech_filter.set_params(
+            sr,
+            NIGHT_MODE_SPEECH_CENTER_HZ,
+            NIGHT_MODE_SPEECH_Q,
+            NIGHT_MODE_SPEECH_BOOST_DB,
+        );
+        self.compressor.set_sample_rate(sr);
+    }
+
+    /// Enables or disables Night Mode processing. When disabled, `process` / `process_mono` /
+    /// `process_interleaved` act as a zero-cost pass-through.
     pub fn set_enabled(&mut self, enabled: bool) {
         if self.enabled != enabled {
             self.enabled = enabled;
@@ -392,34 +531,81 @@ impl NightModeProcessor {
 
     /// Processes an in-place interleaved stereo buffer (`[L, R, L, R, ...]`) with zero allocations.
     pub fn process(&mut self, samples: &mut [f32]) {
-        if !self.enabled {
-            return;
-        }
-        let (chunks, remainder) = samples.as_chunks_mut::<2>();
-        for [left, right] in chunks {
-            *left = self.speech_filter.process_left(*left);
-            *right = self.speech_filter.process_right(*right);
-        }
-        for s in remainder {
-            *s = self.speech_filter.process_left(*s);
-        }
-
-        self.compressor.process(samples);
-
-        for s in samples.iter_mut() {
-            *s = night_mode_ceiling_limit(*s);
-        }
+        self.process_interleaved(samples, 2);
     }
 
     /// Processes an in-place mono audio buffer with zero allocations.
     pub fn process_mono(&mut self, samples: &mut [f32]) {
-        if !self.enabled {
+        self.process_interleaved(samples, 1);
+    }
+
+    /// Processes an in-place interleaved audio buffer supporting `1..=8` channels (mono through
+    /// 7.1 surround) with zero heap allocations.
+    ///
+    /// For 5.1/7.1 SMPTE surround layouts (`channels >= 6`: FL, FR, FC, LFE, SL, SR, ...), the
+    /// speech-presence boost is applied to all non-LFE channels (skipping LFE channel index `3`
+    /// so sub-bass rumble is never boosted), followed by frame-linked dynamic range compression
+    /// and the `[-0.98, 0.98]` true-peak ceiling limiter across the full frame.
+    pub fn process_interleaved(&mut self, samples: &mut [f32], channels: usize) {
+        if !self.enabled || samples.is_empty() || channels == 0 {
             return;
         }
-        for s in samples.iter_mut() {
-            *s = self.speech_filter.process_left(*s);
+
+        if channels == 1 {
+            for s in samples.iter_mut() {
+                *s = self.speech_filter.process_left(*s);
+            }
+            self.compressor.process_mono(samples);
+            for s in samples.iter_mut() {
+                *s = night_mode_ceiling_limit(*s);
+            }
+            return;
         }
-        self.compressor.process_mono(samples);
+
+        if channels == 2 {
+            let (chunks, remainder) = samples.as_chunks_mut::<2>();
+            for [left, right] in chunks {
+                *left = self.speech_filter.process_left(*left);
+                *right = self.speech_filter.process_right(*right);
+            }
+            for s in remainder {
+                *s = self.speech_filter.process_left(*s);
+            }
+            self.compressor.process(samples);
+            for s in samples.iter_mut() {
+                *s = night_mode_ceiling_limit(*s);
+            }
+            return;
+        }
+
+        let active_ch = channels.min(MAX_DSP_CHANNELS);
+        let skip_lfe = channels >= 6;
+        let frames = samples.len() / channels;
+        for frame_idx in 0..frames {
+            let base = frame_idx * channels;
+            for ch in 0..active_ch {
+                if skip_lfe && ch == 3 {
+                    if !samples[base + ch].is_finite() {
+                        samples[base + ch] = 0.0;
+                    }
+                    continue;
+                }
+                samples[base + ch] = self.speech_filter.process_channel(samples[base + ch], ch);
+            }
+            for s in &mut samples[(base + active_ch)..(base + channels)] {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
+            }
+        }
+        for s in &mut samples[(frames * channels)..] {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+
+        self.compressor.process_interleaved(samples, channels);
+
         for s in samples.iter_mut() {
             *s = night_mode_ceiling_limit(*s);
         }
