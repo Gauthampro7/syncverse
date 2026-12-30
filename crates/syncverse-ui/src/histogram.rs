@@ -14,7 +14,8 @@ use egui::{
     Stroke, StrokeKind, Vec2,
 };
 use syncverse_codecs::{
-    yuv_to_rgb_bt709, PlanarPixelFormat, VideoColorRange, VideoFramePlanar,
+    yuv_to_rgb_bt601, yuv_to_rgb_bt709, PlanarPixelFormat, VideoColorRange, VideoColorSpace,
+    VideoFramePlanar,
 };
 
 /// Number of uniformly spaced intensity bins per histogram channel.
@@ -153,6 +154,7 @@ impl VideoHistogram {
 
         let (step_x, step_y) = compute_sample_steps(width, height);
         let full_range = frame.colorimetry.color_range == VideoColorRange::Full;
+        let color_space = frame.colorimetry.effective_color_space(frame.height);
 
         let mut acc = HistogramAccumulator::new();
         let mut y = 0usize;
@@ -227,12 +229,13 @@ impl VideoHistogram {
                 };
 
                 if let Some((luma, u, v)) = sample {
-                    let (r, g, b) = if full_range {
-                        yuv_to_rgb_bt709_full(luma, u, v)
+                    let expanded_luma = if full_range {
+                        luma
                     } else {
-                        yuv_to_rgb_bt709(luma, u, v)
+                        (((luma as i32 - 16) * 255 + 109) / 219).clamp(0, 255) as u8
                     };
-                    acc.record(luma, r, g, b);
+                    let (r, g, b) = yuv_to_rgb_for_space(luma, u, v, color_space, full_range);
+                    acc.record(expanded_luma, r, g, b);
                 }
 
                 x += step_x;
@@ -392,6 +395,46 @@ fn compute_sample_steps(width: usize, height: usize) -> (usize, usize) {
     (step, step)
 }
 
+/// Dispatches YCbCr-to-RGB conversion across BT.601, BT.709, and BT.2020 color spaces
+/// for both limited (`16..=235`) and full (`0..=255`) quantization ranges with zero heap allocations.
+#[inline(always)]
+fn yuv_to_rgb_for_space(
+    y: u8,
+    u: u8,
+    v: u8,
+    space: VideoColorSpace,
+    full_range: bool,
+) -> (u8, u8, u8) {
+    match (space, full_range) {
+        (VideoColorSpace::Bt601, false) => yuv_to_rgb_bt601(y, u, v),
+        (VideoColorSpace::Bt601, true) => yuv_to_rgb_bt601_full(y, u, v),
+        (VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl, false) => {
+            yuv_to_rgb_bt2020_limited(y, u, v)
+        }
+        (VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl, true) => {
+            yuv_to_rgb_bt2020_full(y, u, v)
+        }
+        (VideoColorSpace::Bt709 | VideoColorSpace::Unspecified, false) => {
+            yuv_to_rgb_bt709(y, u, v)
+        }
+        (VideoColorSpace::Bt709 | VideoColorSpace::Unspecified, true) => {
+            yuv_to_rgb_bt709_full(y, u, v)
+        }
+    }
+}
+
+/// Fast full-range ITU-R BT.601 Q8 fixed-point YCbCr-to-RGB conversion.
+#[inline(always)]
+fn yuv_to_rgb_bt601_full(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let yi = y as i32;
+    let d = (u as i32) - 128;
+    let e = (v as i32) - 128;
+    let r = (yi + ((359 * e + 128) >> 8)).clamp(0, 255) as u8;
+    let g = (yi + ((-88 * d - 183 * e + 128) >> 8)).clamp(0, 255) as u8;
+    let b = (yi + ((454 * d + 128) >> 8)).clamp(0, 255) as u8;
+    (r, g, b)
+}
+
 /// Fast full-range ITU-R BT.709 Q8 fixed-point YCbCr-to-RGB conversion.
 #[inline(always)]
 fn yuv_to_rgb_bt709_full(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
@@ -401,6 +444,30 @@ fn yuv_to_rgb_bt709_full(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
     let r = (yi + ((403 * e + 128) >> 8)).clamp(0, 255) as u8;
     let g = (yi + ((-48 * d - 120 * e + 128) >> 8)).clamp(0, 255) as u8;
     let b = (yi + ((475 * d + 128) >> 8)).clamp(0, 255) as u8;
+    (r, g, b)
+}
+
+/// Fast limited-range ITU-R BT.2020 NCL Q8 fixed-point YCbCr-to-RGB conversion.
+#[inline(always)]
+fn yuv_to_rgb_bt2020_limited(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let c = (y as i32) - 16;
+    let d = (u as i32) - 128;
+    let e = (v as i32) - 128;
+    let r = ((298 * c + 430 * e + 128) >> 8).clamp(0, 255) as u8;
+    let g = ((298 * c - 48 * d - 167 * e + 128) >> 8).clamp(0, 255) as u8;
+    let b = ((298 * c + 548 * d + 128) >> 8).clamp(0, 255) as u8;
+    (r, g, b)
+}
+
+/// Fast full-range ITU-R BT.2020 NCL Q8 fixed-point YCbCr-to-RGB conversion.
+#[inline(always)]
+fn yuv_to_rgb_bt2020_full(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let yi = y as i32;
+    let d = (u as i32) - 128;
+    let e = (v as i32) - 128;
+    let r = (yi + ((377 * e + 128) >> 8)).clamp(0, 255) as u8;
+    let g = (yi + ((-42 * d - 146 * e + 128) >> 8)).clamp(0, 255) as u8;
+    let b = (yi + ((482 * d + 128) >> 8)).clamp(0, 255) as u8;
     (r, g, b)
 }
 

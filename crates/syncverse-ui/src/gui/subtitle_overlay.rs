@@ -361,12 +361,13 @@ pub enum ActiveSubtitleTrack {
 }
 
 /// Computes the effective subtitle presentation timestamp in milliseconds,
-/// applying the user-configured subtitle delay offset:
+/// applying the user-configured subtitle delay offset matching runtime semantics
+/// (positive delay makes subtitles appear later; negative delay makes them appear earlier):
 ///
-/// `effective_pts_ms = (media_position_pts / 1_000_000) as i64 + subtitle_delay_ms`
+/// `effective_pts_ms = ((media_position_pts / 1_000_000) as i64).saturating_sub(subtitle_delay_ms)`
 #[inline]
 pub fn compute_effective_pts(media_position_pts: u64, subtitle_delay_ms: i64) -> i64 {
-    (media_position_pts / 1_000_000) as i64 + subtitle_delay_ms
+    ((media_position_pts / 1_000_000) as i64).saturating_sub(subtitle_delay_ms)
 }
 
 /// Finds the active subtitle cue for a given presentation timestamp in milliseconds.
@@ -954,14 +955,39 @@ impl SubtitleOverlay {
         cue: &SubtitleCue,
         pts_ms: i64,
     ) -> Option<Rect> {
+        self.render_cue_at_offset(ui, video_rect, cue, pts_ms, 0.0)
+    }
+
+    /// Internal helper rendering a cue with an optional vertical stacking offset (in points)
+    /// for simultaneous unpositioned cues sharing the same alignment band.
+    fn render_cue_at_offset(
+        &self,
+        ui: &mut Ui,
+        video_rect: Rect,
+        cue: &SubtitleCue,
+        pts_ms: i64,
+        stack_offset_y: f32,
+    ) -> Option<Rect> {
         if self.config.render_outside_video {
-            self.render_cue_with_painter_at(ui.painter(), video_rect, cue, pts_ms)
+            self.render_cue_with_painter_at_offset(
+                ui.painter(),
+                video_rect,
+                cue,
+                pts_ms,
+                stack_offset_y,
+            )
         } else {
             if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
                 return None;
             }
             let clipped = ui.painter_at(video_rect);
-            self.render_cue_with_painter_at(&clipped, video_rect, cue, pts_ms)
+            self.render_cue_with_painter_at_offset(
+                &clipped,
+                video_rect,
+                cue,
+                pts_ms,
+                stack_offset_y,
+            )
         }
     }
 
@@ -988,7 +1014,20 @@ impl SubtitleOverlay {
         cue: &SubtitleCue,
         pts_ms: i64,
     ) -> Option<Rect> {
-        if !cue.is_styled() {
+        self.render_cue_with_painter_at_offset(painter, video_rect, cue, pts_ms, 0.0)
+    }
+
+    /// Internal painter implementation supporting vertical stacking (`stack_offset_y`) for
+    /// simultaneous unpositioned cues sharing an ASS alignment.
+    fn render_cue_with_painter_at_offset(
+        &self,
+        painter: &Painter,
+        video_rect: Rect,
+        cue: &SubtitleCue,
+        pts_ms: i64,
+        stack_offset_y: f32,
+    ) -> Option<Rect> {
+        if !cue.is_styled() && stack_offset_y == 0.0 {
             return self.render_with_painter(painter, video_rect, &cue.text);
         }
         if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
@@ -1134,15 +1173,42 @@ impl SubtitleOverlay {
                 (min_x, min_y)
             } else {
                 match alignment {
-                    1 => (video_rect.left() + pad_x, video_rect.bottom() - pad_y - pill_size.y),
-                    3 => (video_rect.right() - pad_x - pill_size.x, video_rect.bottom() - pad_y - pill_size.y),
-                    4 => (video_rect.left() + pad_x, video_rect.center().y - pill_size.y * 0.5),
-                    5 => (video_rect.center().x - pill_size.x * 0.5, video_rect.center().y - pill_size.y * 0.5),
-                    6 => (video_rect.right() - pad_x - pill_size.x, video_rect.center().y - pill_size.y * 0.5),
-                    7 => (video_rect.left() + pad_x, video_rect.top() + pad_y),
-                    8 => (video_rect.center().x - pill_size.x * 0.5, video_rect.top() + pad_y),
-                    9 => (video_rect.right() - pad_x - pill_size.x, video_rect.top() + pad_y),
-                    _ => (video_rect.center().x - pill_size.x * 0.5, video_rect.bottom() - pad_y - pill_size.y),
+                    1 => (
+                        video_rect.left() + pad_x,
+                        video_rect.bottom() - pad_y - pill_size.y - stack_offset_y,
+                    ),
+                    3 => (
+                        video_rect.right() - pad_x - pill_size.x,
+                        video_rect.bottom() - pad_y - pill_size.y - stack_offset_y,
+                    ),
+                    4 => (
+                        video_rect.left() + pad_x,
+                        video_rect.center().y - pill_size.y * 0.5 + stack_offset_y,
+                    ),
+                    5 => (
+                        video_rect.center().x - pill_size.x * 0.5,
+                        video_rect.center().y - pill_size.y * 0.5 + stack_offset_y,
+                    ),
+                    6 => (
+                        video_rect.right() - pad_x - pill_size.x,
+                        video_rect.center().y - pill_size.y * 0.5 + stack_offset_y,
+                    ),
+                    7 => (
+                        video_rect.left() + pad_x,
+                        video_rect.top() + pad_y + stack_offset_y,
+                    ),
+                    8 => (
+                        video_rect.center().x - pill_size.x * 0.5,
+                        video_rect.top() + pad_y + stack_offset_y,
+                    ),
+                    9 => (
+                        video_rect.right() - pad_x - pill_size.x,
+                        video_rect.top() + pad_y + stack_offset_y,
+                    ),
+                    _ => (
+                        video_rect.center().x - pill_size.x * 0.5,
+                        video_rect.bottom() - pad_y - pill_size.y - stack_offset_y,
+                    ),
                 }
             };
         let desired_max_x = desired_min_x + pill_size.x;
@@ -1258,6 +1324,19 @@ impl SubtitleOverlay {
         cues: &[&SubtitleCue],
         pts_ms: i64,
     ) -> Option<Rect> {
+        self.render_secondary_cues_avoiding(ui, video_rect, cues, pts_ms, None)
+    }
+
+    /// Internal helper rendering secondary cues in the top safe band while avoiding an
+    /// optional occupied primary top-band rect (`primary_top_rect`).
+    fn render_secondary_cues_avoiding(
+        &self,
+        ui: &mut Ui,
+        video_rect: Rect,
+        cues: &[&SubtitleCue],
+        pts_ms: i64,
+        primary_top_rect: Option<Rect>,
+    ) -> Option<Rect> {
         if cues.is_empty() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
             return None;
         }
@@ -1266,7 +1345,13 @@ impl SubtitleOverlay {
         } else {
             ui.painter_at(video_rect)
         };
-        self.render_secondary_with_painter(&clipped, video_rect, cues, pts_ms)
+        self.render_secondary_with_painter_avoiding(
+            &clipped,
+            video_rect,
+            cues,
+            pts_ms,
+            primary_top_rect,
+        )
     }
 
     /// Renders secondary (dual-subtitle) cues into the top safe band using an `egui::Painter`.
@@ -1276,6 +1361,20 @@ impl SubtitleOverlay {
         video_rect: Rect,
         cues: &[&SubtitleCue],
         pts_ms: i64,
+    ) -> Option<Rect> {
+        self.render_secondary_with_painter_avoiding(painter, video_rect, cues, pts_ms, None)
+    }
+
+    /// Renders secondary (dual-subtitle) cues into the top safe band while offsetting below
+    /// `primary_top_rect` (if any primary cue occupies the top third of `video_rect`) so primary
+    /// `\an7`/`\an8`/`\an9` cues and secondary subtitles never overlap.
+    pub fn render_secondary_with_painter_avoiding(
+        &self,
+        painter: &Painter,
+        video_rect: Rect,
+        cues: &[&SubtitleCue],
+        pts_ms: i64,
+        primary_top_rect: Option<Rect>,
     ) -> Option<Rect> {
         if cues.is_empty() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
             return None;
@@ -1334,7 +1433,15 @@ impl SubtitleOverlay {
         );
         let desired_min_x = video_rect.center().x - pill_size.x * 0.5;
         let desired_max_x = video_rect.center().x + pill_size.x * 0.5;
-        let desired_min_y = video_rect.top() + top_pad;
+        let mut desired_min_y = video_rect.top() + top_pad;
+        if let Some(occupied_top) = primary_top_rect {
+            if occupied_top.intersects(top_band) {
+                let shifted_y = (occupied_top.bottom() + 4.0).ceil();
+                if desired_min_y < shifted_y {
+                    desired_min_y = shifted_y;
+                }
+            }
+        }
         let desired_max_y = desired_min_y + pill_size.y;
 
         let r_min_x = desired_min_x.round().max(top_band.left());
@@ -1393,14 +1500,40 @@ impl SubtitleOverlay {
         pts_ms: i64,
     ) -> (Option<Rect>, Option<Rect>) {
         let mut primary_rect: Option<Rect> = None;
+        let mut primary_top_rect: Option<Rect> = None;
+        let top_third_y = video_rect.top() + video_rect.height() / 3.0;
+
         if !primary_cues.is_empty() {
             if primary_cues.iter().any(|c| c.is_styled()) {
+                // Track per-alignment vertical stacking offsets (ASS numpad 1..=9)
+                // so simultaneous unpositioned cues sharing an alignment stack with a 4 px gap.
+                let mut stack_offsets = [0.0f32; 10];
                 for cue in primary_cues {
-                    if let Some(r) = self.render_cue_at(ui, video_rect, cue, pts_ms) {
+                    let elapsed_ms = pts_ms.saturating_sub(cue.start_ms).max(0) as u64;
+                    let is_positioned = cue.effective_position_at(elapsed_ms).is_some();
+                    let align_idx = cue.alignment.unwrap_or(2).clamp(1, 9) as usize;
+                    let stack_offset = if is_positioned {
+                        0.0
+                    } else {
+                        stack_offsets[align_idx]
+                    };
+
+                    if let Some(r) =
+                        self.render_cue_at_offset(ui, video_rect, cue, pts_ms, stack_offset)
+                    {
                         primary_rect = Some(match primary_rect {
                             Some(acc) => acc.union(r),
                             None => r,
                         });
+                        if !is_positioned {
+                            stack_offsets[align_idx] += r.height() + 4.0;
+                        }
+                        if r.top() < top_third_y {
+                            primary_top_rect = Some(match primary_top_rect {
+                                Some(acc) => acc.union(r),
+                                None => r,
+                            });
+                        }
                     }
                 }
             } else {
@@ -1412,10 +1545,21 @@ impl SubtitleOverlay {
                     .join("\n");
                 if !text.is_empty() {
                     primary_rect = self.render(ui, video_rect, &text);
+                    if let Some(r) = primary_rect {
+                        if r.top() < top_third_y {
+                            primary_top_rect = Some(r);
+                        }
+                    }
                 }
             }
         }
-        let secondary_rect = self.render_secondary_cues(ui, video_rect, secondary_cues, pts_ms);
+        let secondary_rect = self.render_secondary_cues_avoiding(
+            ui,
+            video_rect,
+            secondary_cues,
+            pts_ms,
+            primary_top_rect,
+        );
         (primary_rect, secondary_rect)
     }
 }
@@ -1451,14 +1595,16 @@ mod tests {
         let delay_ms = 0i64;
         assert_eq!(compute_effective_pts(pts_ns, delay_ms), 2500);
 
-        // Positive delay offset (+250ms)
-        assert_eq!(compute_effective_pts(pts_ns, 250), 2750);
+        // Positive delay (+250ms): subtitle appears later -> query earlier PTS
+        assert_eq!(compute_effective_pts(pts_ns, 250), 2250);
 
-        // Negative delay offset (-500ms)
-        assert_eq!(compute_effective_pts(pts_ns, -500), 2000);
+        // Negative delay (-500ms): subtitle appears earlier -> query later PTS
+        assert_eq!(compute_effective_pts(pts_ns, -500), 3000);
 
-        // Zero timestamp with negative delay
-        assert_eq!(compute_effective_pts(0, -100), -100);
+        // Zero timestamp with positive delay yields negative effective PTS (no active cue)
+        assert_eq!(compute_effective_pts(0, 100), -100);
+        // Zero timestamp with negative delay advances into cue timeline
+        assert_eq!(compute_effective_pts(0, -100), 100);
     }
 
     #[test]
@@ -1638,13 +1784,13 @@ mod tests {
     fn test_delay_offset_calculation() {
         let base_pts = 10_000_000_000u64; // 10,000 ms
 
-        // Advance subtitles by 200ms (subtitle appears earlier)
-        let effective_advanced = compute_effective_pts(base_pts, 200);
-        assert_eq!(effective_advanced, 10200);
-
-        // Delay subtitles by 200ms (subtitle appears later)
-        let effective_delayed = compute_effective_pts(base_pts, -200);
+        // Delay subtitles by +200ms (subtitle appears later -> query earlier PTS)
+        let effective_delayed = compute_effective_pts(base_pts, 200);
         assert_eq!(effective_delayed, 9800);
+
+        // Advance subtitles by -200ms (subtitle appears earlier -> query later PTS)
+        let effective_advanced = compute_effective_pts(base_pts, -200);
+        assert_eq!(effective_advanced, 10200);
     }
 
     #[test]
