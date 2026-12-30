@@ -124,6 +124,12 @@ pub enum ConnectFailReason {
     /// The host speaks an incompatible protocol version.
     #[error("incompatible host protocol version")]
     VersionUnsupported,
+    /// The host has banned this peer's username or IP address from the room.
+    #[error("you are banned from this room")]
+    Banned,
+    /// The host has locked the room against new joiners.
+    #[error("room is locked by host")]
+    RoomLocked,
     /// The session was established but the host stayed unreachable until reconnecting gave up.
     #[error("host lost")]
     HostLost,
@@ -411,6 +417,8 @@ impl LinkMachine {
                         self.fail(match ack.status {
                             HelloStatus::AuthFailed => ConnectFailReason::AuthFailed,
                             HelloStatus::HostFull => ConnectFailReason::HostFull,
+                            HelloStatus::Banned => ConnectFailReason::Banned,
+                            HelloStatus::RoomLocked => ConnectFailReason::RoomLocked,
                             _ => ConnectFailReason::VersionUnsupported,
                         });
                     }
@@ -717,6 +725,33 @@ mod tests {
         assert_eq!(
             m.state(),
             ClientConnectionState::Failed(ConnectFailReason::AuthFailed)
+        );
+
+        // Banned and RoomLocked statuses map to dedicated ConnectFailReason variants.
+        let mut m_ban = LinkMachine::new(ResilienceConfig::default(), start);
+        let LinkAction::Hello { nonce: ban_nonce } = m_ban.begin_join(start)[0] else {
+            panic!("expected hello")
+        };
+        m_ban.on_host_packet(
+            start,
+            &WirePacket::hello_ack(ban_nonce, HelloStatus::Banned, 0, 0),
+        );
+        assert_eq!(
+            m_ban.state(),
+            ClientConnectionState::Failed(ConnectFailReason::Banned)
+        );
+
+        let mut m_lock = LinkMachine::new(ResilienceConfig::default(), start);
+        let LinkAction::Hello { nonce: lock_nonce } = m_lock.begin_join(start)[0] else {
+            panic!("expected hello")
+        };
+        m_lock.on_host_packet(
+            start,
+            &WirePacket::hello_ack(lock_nonce, HelloStatus::RoomLocked, 0, 0),
+        );
+        assert_eq!(
+            m_lock.state(),
+            ClientConnectionState::Failed(ConnectFailReason::RoomLocked)
         );
     }
 

@@ -57,6 +57,8 @@ pub const SNAPSHOT_FLAG_HAS_MISMATCH: u64 = 0x0800;
 pub const SNAPSHOT_FLAG_MUTED: u64 = 0x1000;
 /// Status bitflag indicating loop / repeat playback mode is enabled.
 pub const SNAPSHOT_FLAG_LOOP_ENABLED: u64 = 0x2000;
+/// Status bitflag indicating active media is an unbounded live network stream.
+pub const SNAPSHOT_FLAG_LIVE_STREAM: u64 = 0x4000;
 
 impl PlayerUiSnapshot {
     /// Returns true if the snapshot is internally consistent (used in concurrency audit).
@@ -105,6 +107,12 @@ impl PlayerUiSnapshot {
     #[inline]
     pub fn is_loop_enabled(&self) -> bool {
         (self.playback_state & SNAPSHOT_FLAG_LOOP_ENABLED) != 0
+    }
+
+    /// Returns true if the active media source is a live network stream.
+    #[inline]
+    pub fn is_live_stream(&self) -> bool {
+        (self.playback_state & SNAPSHOT_FLAG_LIVE_STREAM) != 0
     }
 }
 

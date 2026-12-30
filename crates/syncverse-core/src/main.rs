@@ -141,15 +141,9 @@ fn push_cli_file(files: &mut Vec<String>, raw: &str) {
 }
 
 /// Resolves a CLI path to an absolute path for playlist queue matching, leaving synthetic
-/// test targets untouched.
+/// test targets and URI schemes (`syncverse://`, `https://`, `http://`, `rtsp://`, etc.) untouched.
 fn resolve_cli_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.starts_with("synthetic-") || path.is_absolute() {
-        return path.to_path_buf();
-    }
-    env::current_dir()
-        .map(|dir| dir.join(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+    syncverse_core::resolve_cli_path(path)
 }
 
 /// Seeds the persistent UI playlist queue file when multiple files are supplied on the CLI

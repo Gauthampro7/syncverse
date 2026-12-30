@@ -275,21 +275,61 @@ pub fn validate_stream_url(input: &str) -> Result<&str, DemuxError> {
     Ok(input)
 }
 
-/// Owns the heap-allocated `Arc<AtomicBool>` passed as `AVIOInterruptCB::opaque`.
+/// Compound cancellation flags polled by [`avio_interrupt_callback`].
+///
+/// Triggers an immediate FFmpeg `AVERROR_EXIT` abort whenever:
+/// - `cancel` is set `true` (per-open/session cancellation),
+/// - `shared_cancel` is set `true` (UI-side immediate stop/open/shutdown trigger), or
+/// - `running` is set `false` (worker shutdown).
+struct InterruptFlags {
+    cancel: Arc<AtomicBool>,
+    shared_cancel: Option<Arc<AtomicBool>>,
+    running: Option<Arc<AtomicBool>>,
+}
+
+impl InterruptFlags {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+            || self
+                .shared_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| !r.load(Ordering::Acquire))
+    }
+}
+
+/// Owns the heap-allocated [`InterruptFlags`] passed as `AVIOInterruptCB::opaque`.
 ///
 /// MUST be dropped strictly AFTER the owning `AVFormatContext` (`ictx`) is closed so FFmpeg
 /// can never invoke [`avio_interrupt_callback`] with a dangling `opaque` pointer during
 /// `avformat_close_input` teardown.
-struct InterruptOpaque(*mut Arc<AtomicBool>);
+struct InterruptOpaque(*mut InterruptFlags);
 
-// SAFETY: `InterruptOpaque` exclusively owns a heap-allocated `Box<Arc<AtomicBool>>`.
-// `Arc<AtomicBool>` is `Send + Sync`, and the raw pointer is only read via shared
-// `&Arc<AtomicBool>` inside `avio_interrupt_callback` and reclaimed once in `Drop`.
+// SAFETY: `InterruptOpaque` exclusively owns a heap-allocated `Box<InterruptFlags>`.
+// All `Arc<AtomicBool>` fields are `Send + Sync`, and the raw pointer is only read via shared
+// `&InterruptFlags` inside `avio_interrupt_callback` and reclaimed once in `Drop`.
 unsafe impl Send for InterruptOpaque {}
 
 impl InterruptOpaque {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(Box::into_raw(Box::new(flag)))
+        Self::with_flags(flag, None, None)
+    }
+
+    fn with_flags(
+        cancel: Arc<AtomicBool>,
+        shared_cancel: Option<Arc<AtomicBool>>,
+        running: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self(Box::into_raw(Box::new(InterruptFlags {
+            cancel,
+            shared_cancel,
+            running,
+        })))
     }
 
     fn as_opaque(&self) -> *mut std::ffi::c_void {
@@ -300,9 +340,9 @@ impl InterruptOpaque {
 impl Drop for InterruptOpaque {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated via `Box::into_raw(Box::new(flag))` in
-            // `InterruptOpaque::new` and is reclaimed exactly once here. Callers guarantee
-            // `AVFormatContext` has already been closed/freed before `InterruptOpaque::drop`
+            // SAFETY: `self.0` was allocated via `Box::into_raw(Box::new(InterruptFlags { .. }))`
+            // in `InterruptOpaque::with_flags` and is reclaimed exactly once here. Callers
+            // guarantee `AVFormatContext` has already been closed/freed before `InterruptOpaque::drop`
             // runs, so FFmpeg holds no live reference to this pointer.
             unsafe {
                 drop(Box::from_raw(self.0));
@@ -312,22 +352,23 @@ impl Drop for InterruptOpaque {
     }
 }
 
-/// FFmpeg `AVIOInterruptCB` callback polling a heap-allocated `Arc<AtomicBool>`.
+/// FFmpeg `AVIOInterruptCB` callback polling heap-allocated [`InterruptFlags`].
 ///
 /// Returns `1` when cancellation has been requested so FFmpeg immediately aborts blocking
 /// network open/read/seek calls with `AVERROR_EXIT`, or `0` to continue normally.
 ///
 /// # Safety
-/// `opaque` must be either null or a valid pointer allocated via `InterruptOpaque::new`
-/// whose owning `InterruptOpaque` outlives the associated `AVFormatContext`.
+/// `opaque` must be either null or a valid pointer allocated via `InterruptOpaque::new` /
+/// `InterruptOpaque::with_flags` whose owning `InterruptOpaque` outlives the associated
+/// `AVFormatContext`.
 unsafe extern "C" fn avio_interrupt_callback(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
     if opaque.is_null() {
         return 0;
     }
-    // SAFETY: `open_url` installs `opaque` from `InterruptOpaque::as_opaque` and guarantees
-    // `InterruptOpaque` outlives `AVFormatContext` (freed strictly after `avformat_close_input`).
-    let flag = unsafe { &*opaque.cast::<Arc<AtomicBool>>() };
-    if flag.load(Ordering::Acquire) { 1 } else { 0 }
+    // SAFETY: `open_url_with_interrupts` installs `opaque` from `InterruptOpaque::as_opaque` and
+    // guarantees `InterruptOpaque` outlives `AVFormatContext` (freed strictly after `avformat_close_input`).
+    let flags = unsafe { &*opaque.cast::<InterruptFlags>() };
+    if flags.is_cancelled() { 1 } else { 0 }
 }
 
 /// Universal container demuxer delegating container demuxing and packet parsing
@@ -419,8 +460,27 @@ impl UniversalDemuxer {
     /// Setting `cancel.store(true, Ordering::Release)` from another thread immediately
     /// unblocks any stalled network open, packet read, or seek operation.
     pub fn open_url(url: &str, cancel: Arc<AtomicBool>) -> Result<Self, DemuxError> {
+        Self::open_url_with_interrupts(url, cancel, None, None)
+    }
+
+    /// Opens a network media stream (`http://`, `https://`, `rtsp://`, `rtmp://`, including
+    /// HLS `.m3u8` and DASH `.mpd`) with an `AVIOInterruptCB` tied to a per-open `cancel` flag,
+    /// an optional shared UI-side `shared_cancel` trigger, and an optional worker `running` flag.
+    pub fn open_url_with_interrupts(
+        url: &str,
+        cancel: Arc<AtomicBool>,
+        shared_cancel: Option<Arc<AtomicBool>>,
+        running: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, DemuxError> {
         let validated_url = validate_stream_url(url)?;
-        if cancel.load(Ordering::Acquire) {
+        let pre_cancelled = cancel.load(Ordering::Acquire)
+            || shared_cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || running
+                .as_ref()
+                .is_some_and(|r| !r.load(Ordering::Acquire));
+        if pre_cancelled {
             return Err(DemuxError::Io("network stream open cancelled".into()));
         }
 
@@ -442,7 +502,7 @@ impl UniversalDemuxer {
             concat!("Syncverse/", env!("CARGO_PKG_VERSION")),
         );
 
-        let interrupt_opaque = InterruptOpaque::new(cancel);
+        let interrupt_opaque = InterruptOpaque::with_flags(cancel, shared_cancel, running);
 
         // SAFETY:
         // 1. `avformat_alloc_context` allocates a fresh `AVFormatContext`; we verify it is non-null.

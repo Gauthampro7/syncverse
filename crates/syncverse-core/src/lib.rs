@@ -41,3 +41,16 @@ pub use playback_runtime::{
 pub use subtitle_runtime::{to_ui_subtitle_cue, to_ui_subtitle_tracks};
 pub use syncverse_common::normalize_target_path;
 
+/// Resolves a CLI target path to an absolute path for playlist queue matching and single-instance
+/// IPC forwarding, leaving synthetic test targets and URI schemes (`syncverse://`, `https://`,
+/// `http://`, `rtsp://`, etc.) untouched.
+pub fn resolve_cli_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("synthetic-") || raw.contains("://") || path.is_absolute() {
+        return std::path::PathBuf::from(raw.as_ref());
+    }
+    std::env::current_dir()
+        .map(|dir| dir.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+

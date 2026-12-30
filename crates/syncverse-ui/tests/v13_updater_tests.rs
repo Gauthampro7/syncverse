@@ -166,7 +166,7 @@ fn test_linux_packaging_artifacts_exist_and_are_valid() {
     let metainfo = std::fs::read_to_string(&metainfo_path).expect("read metainfo");
     assert!(metainfo.contains("<id>com.syncverse.Syncverse</id>"));
     assert!(metainfo.contains("<project_license>MIT</project_license>"));
-    assert!(metainfo.contains("<launchable type=\"desktop-id\">syncverse.desktop</launchable>"));
+    assert!(metainfo.contains("<launchable type=\"desktop-id\">com.syncverse.Syncverse.desktop</launchable>"));
     assert!(metainfo.contains("version=\"1.3.0\""));
 
     let flatpak = std::fs::read_to_string(&flatpak_path).expect("read flatpak manifest");

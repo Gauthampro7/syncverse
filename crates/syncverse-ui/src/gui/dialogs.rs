@@ -1750,6 +1750,10 @@ pub struct SubtitleSearchDialog {
     cache_initialized: bool,
     /// Cached ranked search hits (recomputed only when `(query, cues_len, cues_sig)` changes).
     cached_hits: Vec<syncverse_common::SubtitleSearchHit>,
+    /// `true` while a background pass is indexing embedded container subtitle cues.
+    pub is_indexing: bool,
+    /// `true` when the active subtitle track is a bitmap-only format (PGS/VobSub/DVB).
+    pub is_bitmap_track: bool,
 }
 
 impl SubtitleSearchDialog {
@@ -1915,16 +1919,30 @@ impl SubtitleSearchDialog {
                             .strong()
                             .color(Color32::from_rgb(186, 230, 253)),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "· {} match{} ({} cues)",
-                            self.cached_hits.len(),
-                            if self.cached_hits.len() == 1 { "" } else { "es" },
-                            cues.len()
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(148, 163, 184)),
-                    );
+                    if self.is_bitmap_track {
+                        ui.label(
+                            RichText::new("· Bitmap subtitles (PGS/VobSub) are not text-searchable")
+                                .small()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
+                    } else if self.is_indexing {
+                        ui.label(
+                            RichText::new("· Indexing embedded subtitles...")
+                                .small()
+                                .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "· {} match{} ({} cues)",
+                                self.cached_hits.len(),
+                                if self.cached_hits.len() == 1 { "" } else { "es" },
+                                cues.len()
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -1966,7 +1984,23 @@ impl SubtitleSearchDialog {
                     .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if cues.is_empty() {
+                        if self.is_bitmap_track {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "Bitmap subtitles (PGS/VobSub) are not text-searchable.",
+                                )
+                                .italics()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                        } else if self.is_indexing && cues.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("⏳ Indexing embedded subtitles...")
+                                    .italics()
+                                    .color(Color32::from_rgb(56, 189, 248)),
+                            );
+                        } else if cues.is_empty() {
                             ui.add_space(12.0);
                             ui.label(
                                 RichText::new(
@@ -2530,6 +2564,7 @@ pub const fn egui_key_to_logical_key(key: egui::Key) -> Option<LogicalKey> {
         egui::Key::PageUp => Some(LogicalKey::PageUp),
         egui::Key::PageDown => Some(LogicalKey::PageDown),
         egui::Key::Plus => Some(LogicalKey::Plus),
+        egui::Key::Equals => Some(LogicalKey::Equals),
         egui::Key::Minus => Some(LogicalKey::Minus),
         egui::Key::OpenBracket => Some(LogicalKey::BracketLeft),
         egui::Key::CloseBracket => Some(LogicalKey::BracketRight),

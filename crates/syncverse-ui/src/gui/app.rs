@@ -177,10 +177,20 @@ pub struct SyncverseApp {
     subtitle_track_data: Vec<SubtitleTrack>,
     bitmap_subtitle_cues: BTreeMap<usize, Vec<(u64, SubtitleBitmapCue)>>,
     bitmap_cue_seq: u64,
-    bg_subtitle_tx: Sender<(PathBuf, Result<SubtitleTrack, String>)>,
-    bg_subtitle_rx: Receiver<(PathBuf, Result<SubtitleTrack, String>)>,
-    bg_folder_scan_tx: Sender<(PathBuf, Vec<PathBuf>)>,
-    bg_folder_scan_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    bg_subtitle_tx: Sender<(u64, PathBuf, Result<SubtitleTrack, String>)>,
+    bg_subtitle_rx: Receiver<(u64, PathBuf, Result<SubtitleTrack, String>)>,
+    bg_folder_scan_tx: Sender<(u64, PathBuf, Vec<PathBuf>)>,
+    bg_folder_scan_rx: Receiver<(u64, PathBuf, Vec<PathBuf>)>,
+    folder_scan_gen: u64,
+    sub_loader_gen: u64,
+    embedded_sub_index_gen: u64,
+    embedded_sub_index_in_flight: Option<(u64, usize)>,
+    bg_embedded_sub_tx: Sender<(u64, usize, Result<Vec<SubtitleCue>, String>)>,
+    bg_embedded_sub_rx: Receiver<(u64, usize, Result<Vec<SubtitleCue>, String>)>,
+    stream_cancel: Arc<AtomicBool>,
+    is_live_stream: bool,
+    preferred_audio_langs: String,
+    preferred_sub_langs: String,
     cached_subtitle: RefCell<Option<CachedSubtitleLookup>>,
     aspect_ratio_index: usize,
     current_window_title: String,
@@ -276,8 +286,10 @@ impl Default for SyncverseApp {
         let (_event_tx, event_rx) = channel::<UiEvent>();
         let (local_event_tx, local_event_rx) = channel::<UiEvent>();
         let (bg_subtitle_tx, bg_subtitle_rx) =
-            channel::<(PathBuf, Result<SubtitleTrack, String>)>();
-        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(PathBuf, Vec<PathBuf>)>();
+            channel::<(u64, PathBuf, Result<SubtitleTrack, String>)>();
+        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(u64, PathBuf, Vec<PathBuf>)>();
+        let (bg_embedded_sub_tx, bg_embedded_sub_rx) =
+            channel::<(u64, usize, Result<Vec<SubtitleCue>, String>)>();
 
         let mut app = Self {
             viewport: VideoViewport::new(),
@@ -322,6 +334,18 @@ impl Default for SyncverseApp {
             bg_subtitle_rx,
             bg_folder_scan_tx,
             bg_folder_scan_rx,
+            folder_scan_gen: 0,
+            sub_loader_gen: 0,
+            embedded_sub_index_gen: 0,
+            embedded_sub_index_in_flight: None,
+            bg_embedded_sub_tx,
+            bg_embedded_sub_rx,
+            stream_cancel: Arc::new(AtomicBool::new(false)),
+            is_live_stream: false,
+            preferred_audio_langs: syncverse_common::userdata::DEFAULT_PREFERRED_AUDIO_LANGS
+                .to_string(),
+            preferred_sub_langs: syncverse_common::userdata::DEFAULT_PREFERRED_SUB_LANGS
+                .to_string(),
             cached_subtitle: RefCell::new(None),
             aspect_ratio_index: 0,
             current_window_title: "Syncverse — Desktop Media Player".to_string(),
@@ -475,6 +499,9 @@ impl SyncverseApp {
 
     fn set_volume_optimistic(&mut self, new_vol: f32, now: Instant, show_osd: bool) {
         self.controls_state.volume.set_volume(new_vol);
+        if self.sleep_timer.is_active() && self.sleep_timer_base_volume.is_some() {
+            self.sleep_timer_base_volume = Some(self.controls_state.volume.volume);
+        }
         let muted = self.controls_state.volume.is_muted;
         self.muted_toggle.set_optimistic_at(muted, now);
         let pct = (self.controls_state.volume.effective_volume() * 100.0).round() as u32;
@@ -564,8 +591,10 @@ impl SyncverseApp {
 
         let (local_event_tx, local_event_rx) = channel::<UiEvent>();
         let (bg_subtitle_tx, bg_subtitle_rx) =
-            channel::<(PathBuf, Result<SubtitleTrack, String>)>();
-        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(PathBuf, Vec<PathBuf>)>();
+            channel::<(u64, PathBuf, Result<SubtitleTrack, String>)>();
+        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(u64, PathBuf, Vec<PathBuf>)>();
+        let (bg_embedded_sub_tx, bg_embedded_sub_rx) =
+            channel::<(u64, usize, Result<Vec<SubtitleCue>, String>)>();
 
         // Trigger asynchronous background update check on startup
         crate::gui::updater::spawn_update_check(
@@ -617,6 +646,18 @@ impl SyncverseApp {
             bg_subtitle_rx,
             bg_folder_scan_tx,
             bg_folder_scan_rx,
+            folder_scan_gen: 0,
+            sub_loader_gen: 0,
+            embedded_sub_index_gen: 0,
+            embedded_sub_index_in_flight: None,
+            bg_embedded_sub_tx,
+            bg_embedded_sub_rx,
+            stream_cancel: Arc::new(AtomicBool::new(false)),
+            is_live_stream: false,
+            preferred_audio_langs: syncverse_common::userdata::DEFAULT_PREFERRED_AUDIO_LANGS
+                .to_string(),
+            preferred_sub_langs: syncverse_common::userdata::DEFAULT_PREFERRED_SUB_LANGS
+                .to_string(),
             cached_subtitle: RefCell::new(None),
             aspect_ratio_index: 0,
             current_window_title: "Syncverse — Desktop Media Player".to_string(),
@@ -768,8 +809,10 @@ impl SyncverseApp {
     ) -> Self {
         let (local_event_tx, local_event_rx) = channel::<UiEvent>();
         let (bg_subtitle_tx, bg_subtitle_rx) =
-            channel::<(PathBuf, Result<SubtitleTrack, String>)>();
-        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(PathBuf, Vec<PathBuf>)>();
+            channel::<(u64, PathBuf, Result<SubtitleTrack, String>)>();
+        let (bg_folder_scan_tx, bg_folder_scan_rx) = channel::<(u64, PathBuf, Vec<PathBuf>)>();
+        let (bg_embedded_sub_tx, bg_embedded_sub_rx) =
+            channel::<(u64, usize, Result<Vec<SubtitleCue>, String>)>();
 
         let mut app = Self {
             viewport: VideoViewport::new(),
@@ -814,6 +857,18 @@ impl SyncverseApp {
             bg_subtitle_rx,
             bg_folder_scan_tx,
             bg_folder_scan_rx,
+            folder_scan_gen: 0,
+            sub_loader_gen: 0,
+            embedded_sub_index_gen: 0,
+            embedded_sub_index_in_flight: None,
+            bg_embedded_sub_tx,
+            bg_embedded_sub_rx,
+            stream_cancel: Arc::new(AtomicBool::new(false)),
+            is_live_stream: false,
+            preferred_audio_langs: syncverse_common::userdata::DEFAULT_PREFERRED_AUDIO_LANGS
+                .to_string(),
+            preferred_sub_langs: syncverse_common::userdata::DEFAULT_PREFERRED_SUB_LANGS
+                .to_string(),
             cached_subtitle: RefCell::new(None),
             aspect_ratio_index: 0,
             current_window_title: "Syncverse — Desktop Media Player".to_string(),
@@ -1392,6 +1447,13 @@ impl SyncverseApp {
     /// Prompts for a save location via [`FileDialogManager::pick_save_contact_sheet_png`] and
     /// spawns a background contact sheet export for the currently loaded media file.
     fn trigger_export_contact_sheet(&mut self, now: Instant) {
+        if self.is_live_stream {
+            self.osd_overlay.show_notification(
+                "❌ Contact sheet export is not available on live streams".to_string(),
+                now,
+            );
+            return;
+        }
         if self.active_contact_sheet_export.is_some() {
             self.osd_overlay.show_notification(
                 "🖼 Contact sheet export already in progress".to_string(),
@@ -1406,6 +1468,13 @@ impl SyncverseApp {
             );
             return;
         };
+        if syncverse_demux::is_network_stream_url(&media_path.to_string_lossy()) {
+            self.osd_overlay.show_notification(
+                "❌ Contact sheet export requires a local media file".to_string(),
+                now,
+            );
+            return;
+        }
         let stem = media_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1456,6 +1525,7 @@ impl SyncverseApp {
                 self.osd_overlay.show_notification(label.to_string(), now);
             }
             PaletteAction::Stop => {
+                self.stream_cancel.store(true, Ordering::Release);
                 self.is_loading_file = None;
                 self.clear_thumbnail_preview();
                 self.viewport.set_audio_spectrum(SpectrumSnapshot::default());
@@ -1615,8 +1685,13 @@ impl SyncverseApp {
                         );
                     }
                 } else {
+                    let ab_hint = self
+                        .keybindings
+                        .binding_for(KeyAction::AbLoopToggle)
+                        .map(|c| format!(" ({c})"))
+                        .unwrap_or_default();
                     self.osd_overlay.show_notification(
-                        "✂ Set A-B loop points first (Shift+L) to export a clip".to_string(),
+                        format!("✂ Set A-B loop points first{ab_hint} to export a clip"),
                         now,
                     );
                 }
@@ -2317,17 +2392,34 @@ impl SyncverseApp {
         }
     }
 
-    /// Opens and/or enqueues media file paths forwarded from a secondary Syncverse invocation
-    /// via [`crate::gui::SingleInstanceServer`].
-    fn handle_ipc_incoming_paths(&mut self, paths: Vec<PathBuf>, now: Instant) {
-        if let Some((first, rest)) = paths.split_first() {
-            for p in &paths {
-                self.playlist_manager.add_file(p.clone());
+    /// Opens and/or enqueues media file paths, network streams, playlists, or `syncverse://`
+    /// watch-party invite links forwarded from a secondary Syncverse invocation via
+    /// [`crate::gui::SingleInstanceServer`].
+    pub fn handle_ipc_incoming_paths(&mut self, paths: Vec<PathBuf>, now: Instant) {
+        let mut media_paths = Vec::new();
+        for p in paths {
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.starts_with("syncverse://") {
+                self.open_connect_with_invite(trimmed, now);
+            } else if !syncverse_demux::is_network_stream_url(trimmed)
+                && crate::gui::drag_drop::is_supported_playlist(&p)
+            {
+                self.load_playlist_file(&p, now);
+            } else if !trimmed.is_empty() {
+                media_paths.push(p);
+            }
+        }
+        if let Some((first, rest)) = media_paths.split_first() {
+            for p in &media_paths {
+                if !syncverse_demux::is_network_stream_url(&p.to_string_lossy()) {
+                    self.playlist_manager.add_file(p.clone());
+                }
             }
             self.load_file(first.clone());
             if !rest.is_empty() {
                 self.osd_overlay.show_notification(
-                    format!("Queued {} file(s) from external launch", paths.len()),
+                    format!("Queued {} file(s) from external launch", media_paths.len()),
                     now,
                 );
             }
@@ -2648,6 +2740,84 @@ impl SyncverseApp {
                 self.controls_state.audio_dialog.replay_gain_mode =
                     settings.replay_gain_mode().to_string();
             }
+            if settings.get(keys::SCALING_FILTER).is_some() {
+                self.effects_dialog.video_adjustments.scaling_filter =
+                    match settings.scaling_filter() {
+                        "bicubic" => crate::gui::video_effects::VideoScalingFilter::BicubicCatmullRom,
+                        _ => crate::gui::video_effects::VideoScalingFilter::Bilinear,
+                    };
+            }
+            if settings.get(keys::DEINTERLACE_MODE).is_some() {
+                self.effects_dialog.video_adjustments.deinterlace =
+                    match settings.deinterlace_mode() {
+                        "bob" => crate::gui::video_effects::VideoDeinterlaceMode::BobSpatial,
+                        _ => crate::gui::video_effects::VideoDeinterlaceMode::Off,
+                    };
+            }
+            if settings.get(keys::CUBE_LUT_PRESET).is_some() {
+                self.effects_dialog.cube_lut_preset = match settings.cube_lut_preset() {
+                    "warm_cinema" => crate::gui::cube_lut::CubeLutPreset::WarmCinema2383,
+                    "teal_orange" => crate::gui::cube_lut::CubeLutPreset::TealAndOrange,
+                    "anime_vivid" => crate::gui::cube_lut::CubeLutPreset::AnimeVivid,
+                    "noir" => crate::gui::cube_lut::CubeLutPreset::MonochromeNoir,
+                    _ => crate::gui::cube_lut::CubeLutPreset::None,
+                };
+            }
+            if settings.get(keys::CUBE_LUT_INTENSITY).is_some() {
+                self.effects_dialog.cube_lut_intensity = settings.cube_lut_intensity();
+            }
+            if settings.get(keys::AUDIO_OUTPUT_MODE).is_some() {
+                self.effects_dialog.audio_output_mode = match settings.audio_output_mode() {
+                    "dialogue_boost" => syncverse_codecs::AudioOutputMode::StereoDialogueBoost,
+                    "surround" => syncverse_codecs::AudioOutputMode::SurroundPassthrough,
+                    "mono" => syncverse_codecs::AudioOutputMode::Mono,
+                    _ => syncverse_codecs::AudioOutputMode::Stereo,
+                };
+            }
+            if settings.get(keys::PRESERVE_NATIVE_SAMPLE_RATE).is_some() {
+                self.effects_dialog.preserve_native_sample_rate =
+                    settings.preserve_native_sample_rate();
+            }
+            if settings.get(keys::LOUDNESS_TARGET).is_some() {
+                self.effects_dialog.loudness_target = match settings.loudness_target() {
+                    "web" => syncverse_codecs::LoudnessTarget::Web,
+                    "cinema" => syncverse_codecs::LoudnessTarget::Cinema,
+                    "broadcast" => syncverse_codecs::LoudnessTarget::Broadcast,
+                    _ => syncverse_codecs::LoudnessTarget::Off,
+                };
+            }
+            if settings.get(keys::STEREO_WIDTH).is_some() {
+                self.effects_dialog.stereo_width = settings.stereo_width();
+            }
+            if settings.get(keys::THEME_MODE).is_some() {
+                self.preferences_dialog.theme_mode = match settings.theme_mode() {
+                    "oled" => crate::gui::theme::ThemeMode::OledBlack,
+                    "light" => crate::gui::theme::ThemeMode::Light,
+                    _ => crate::gui::theme::ThemeMode::Dark,
+                };
+            }
+            if settings.get(keys::ACCENT_COLOR).is_some() {
+                self.preferences_dialog.accent_color =
+                    match settings.accent_color().trim().to_ascii_lowercase().as_str() {
+                        "emerald" => crate::gui::theme::AccentColor::Emerald,
+                        "violet" => crate::gui::theme::AccentColor::Violet,
+                        "amber" => crate::gui::theme::AccentColor::Amber,
+                        "rose" => crate::gui::theme::AccentColor::Rose,
+                        _ => crate::gui::theme::AccentColor::Sky,
+                    };
+            }
+            if settings.get(keys::UI_ZOOM).is_some() {
+                self.preferences_dialog.set_ui_zoom(settings.ui_zoom());
+            }
+            if settings.get(keys::MUTE_ON_MINIMIZE).is_some() {
+                self.preferences_dialog.mute_on_minimize = settings.mute_on_minimize();
+            }
+            if settings.get(keys::PREFERRED_AUDIO_LANGS).is_some() {
+                self.preferred_audio_langs = settings.preferred_audio_langs().join(",");
+            }
+            if settings.get(keys::PREFERRED_SUB_LANGS).is_some() {
+                self.preferred_sub_langs = settings.preferred_sub_langs().join(",");
+            }
             self.keybindings = settings.load_keybindings();
             if let Some(preset) = self.keybindings.preset() {
                 self.shortcuts_dialog.active_preset = preset;
@@ -2691,6 +2861,59 @@ impl SyncverseApp {
             }
             settings.set(keys::LAST_HOST_PORT, self.host_dialog.port.to_string());
             settings.set(keys::HWDEC_MODE, &self.controls_state.video_dialog.hwdec_mode);
+            settings.set_replay_gain_mode(&self.controls_state.audio_dialog.replay_gain_mode);
+            settings.set_scaling_filter(
+                match self.effects_dialog.video_adjustments.scaling_filter {
+                    crate::gui::video_effects::VideoScalingFilter::BicubicCatmullRom => "bicubic",
+                    crate::gui::video_effects::VideoScalingFilter::Bilinear => "bilinear",
+                },
+            );
+            settings.set_deinterlace_mode(
+                match self.effects_dialog.video_adjustments.deinterlace {
+                    crate::gui::video_effects::VideoDeinterlaceMode::BobSpatial => "bob",
+                    crate::gui::video_effects::VideoDeinterlaceMode::Off => "off",
+                },
+            );
+            settings.set_cube_lut_preset(match self.effects_dialog.cube_lut_preset {
+                crate::gui::cube_lut::CubeLutPreset::None => "none",
+                crate::gui::cube_lut::CubeLutPreset::WarmCinema2383 => "warm_cinema",
+                crate::gui::cube_lut::CubeLutPreset::TealAndOrange => "teal_orange",
+                crate::gui::cube_lut::CubeLutPreset::AnimeVivid => "anime_vivid",
+                crate::gui::cube_lut::CubeLutPreset::MonochromeNoir => "noir",
+            });
+            settings.set_cube_lut_intensity(self.effects_dialog.cube_lut_intensity);
+            settings.set_audio_output_mode(match self.effects_dialog.audio_output_mode {
+                syncverse_codecs::AudioOutputMode::Stereo => "stereo",
+                syncverse_codecs::AudioOutputMode::StereoDialogueBoost => "dialogue_boost",
+                syncverse_codecs::AudioOutputMode::SurroundPassthrough => "surround",
+                syncverse_codecs::AudioOutputMode::Mono => "mono",
+            });
+            settings.set_preserve_native_sample_rate(
+                self.effects_dialog.preserve_native_sample_rate,
+            );
+            settings.set_loudness_target(match self.effects_dialog.loudness_target {
+                syncverse_codecs::LoudnessTarget::Off => "off",
+                syncverse_codecs::LoudnessTarget::Web => "web",
+                syncverse_codecs::LoudnessTarget::Cinema => "cinema",
+                syncverse_codecs::LoudnessTarget::Broadcast => "broadcast",
+            });
+            settings.set_stereo_width(self.effects_dialog.stereo_width);
+            settings.set_theme_mode(match self.preferences_dialog.theme_mode {
+                crate::gui::theme::ThemeMode::Dark => "dark",
+                crate::gui::theme::ThemeMode::OledBlack => "oled",
+                crate::gui::theme::ThemeMode::Light => "light",
+            });
+            settings.set_accent_color(match self.preferences_dialog.accent_color {
+                crate::gui::theme::AccentColor::Sky => "sky",
+                crate::gui::theme::AccentColor::Emerald => "emerald",
+                crate::gui::theme::AccentColor::Violet => "violet",
+                crate::gui::theme::AccentColor::Amber => "amber",
+                crate::gui::theme::AccentColor::Rose => "rose",
+            });
+            settings.set_ui_zoom(self.preferences_dialog.ui_zoom);
+            settings.set_mute_on_minimize(self.preferences_dialog.mute_on_minimize);
+            settings.set_preferred_audio_langs(&self.preferred_audio_langs);
+            settings.set_preferred_sub_langs(&self.preferred_sub_langs);
             settings.save_keybindings(&self.keybindings);
             let skip_str = match self.chapter_skip_policy {
                 syncverse_common::ChapterSkipPolicy::ManualPrompt => "manual",
@@ -2773,12 +2996,22 @@ impl SyncverseApp {
         &mut self.sleep_timer
     }
 
+    /// Restores the pre-fade base volume without accidentally unmuting if audio is currently muted.
+    fn restore_sleep_timer_base_volume(&mut self) {
+        if let Some(base) = self.sleep_timer_base_volume.take() {
+            if self.controls_state.volume.is_muted {
+                self.controls_state.volume.volume =
+                    base.clamp(0.0, crate::gui::controls::VolumeControlState::MAX_VOLUME);
+            } else {
+                let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
+            }
+        }
+        self.sleep_timer_last_sent_volume = None;
+    }
+
     /// Arms a countdown sleep timer for `duration` starting at `now`.
     pub fn arm_sleep_timer_countdown(&mut self, duration: Duration, now: Instant) {
-        if let Some(base) = self.sleep_timer_base_volume.take() {
-            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
-            self.sleep_timer_last_sent_volume = None;
-        }
+        self.restore_sleep_timer_base_volume();
         self.sleep_timer.set_countdown(duration, now);
         self.refresh_sleep_timer_badge(now);
         if let Some(rem) = self.sleep_timer.format_remaining(now) {
@@ -2789,10 +3022,7 @@ impl SyncverseApp {
 
     /// Arms the sleep timer to pause playback automatically at end-of-file.
     pub fn arm_sleep_timer_eof(&mut self, now: Instant) {
-        if let Some(base) = self.sleep_timer_base_volume.take() {
-            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
-            self.sleep_timer_last_sent_volume = None;
-        }
+        self.restore_sleep_timer_base_volume();
         self.sleep_timer.set_end_of_file();
         self.refresh_sleep_timer_badge(now);
         self.osd_overlay
@@ -2803,10 +3033,7 @@ impl SyncverseApp {
     pub fn cancel_sleep_timer(&mut self, now: Instant) {
         let was_active = self.sleep_timer.is_active();
         self.sleep_timer.cancel();
-        if let Some(base) = self.sleep_timer_base_volume.take() {
-            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
-        }
-        self.sleep_timer_last_sent_volume = None;
+        self.restore_sleep_timer_base_volume();
         self.controls_state.sleep_timer_badge = None;
         if was_active {
             self.osd_overlay
@@ -2854,10 +3081,7 @@ impl SyncverseApp {
                 let _ = self.command_tx.send(PlayerCommand::TogglePause);
                 self.trigger_transport_glyph(TransportGlyphKind::Pause, now);
             }
-            if let Some(base) = self.sleep_timer_base_volume.take() {
-                let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
-            }
-            self.sleep_timer_last_sent_volume = None;
+            self.restore_sleep_timer_base_volume();
             self.controls_state.sleep_timer_badge = None;
             self.osd_overlay
                 .show_notification("🌙 Sleep Timer: Playback Paused".to_string(), now);
@@ -2981,6 +3205,13 @@ impl SyncverseApp {
 
     /// Dispatches a seek command with smooth presentation tracking and viewport queue invalidation.
     pub fn seek_to(&mut self, target_ms: u64, now: Instant, osd_label: Option<String>) {
+        if self.is_live_stream {
+            self.osd_overlay.show_notification(
+                "Seeking is not available on live streams".to_string(),
+                now,
+            );
+            return;
+        }
         self.viewport.clear_pending();
         self.controls_state.pending_seek_ms = Some((target_ms, now));
         let _ = self.command_tx.send(PlayerCommand::Seek(target_ms));
@@ -3075,6 +3306,12 @@ impl SyncverseApp {
     /// Selects the active subtitle track by index (`None` for Off/Disabled).
     pub fn select_subtitle_track(&mut self, track_idx: Option<usize>) {
         self.subtitle_track_index = track_idx;
+        if track_idx.is_some() && self.secondary_subtitle_track_index == track_idx {
+            self.secondary_subtitle_track_index = None;
+            self.active_secondary_subtitle_cues.clear();
+        }
+        self.embedded_sub_index_gen = self.embedded_sub_index_gen.wrapping_add(1);
+        self.embedded_sub_index_in_flight = None;
         self.controls_state.subtitle_dialog.select_track(track_idx);
         self.active_subtitle_cues.clear();
         self.invalidate_subtitle_cache();
@@ -3082,12 +3319,18 @@ impl SyncverseApp {
     }
 
     /// Selects the optional secondary (dual-subtitle) track by index (`None` for Off/Disabled).
+    /// Prevents selecting the same track as the active primary subtitle track.
     pub fn select_secondary_subtitle_track(&mut self, track_idx: Option<usize>) {
-        self.secondary_subtitle_track_index = track_idx;
+        let effective = if track_idx.is_some() && track_idx == self.subtitle_track_index {
+            None
+        } else {
+            track_idx
+        };
+        self.secondary_subtitle_track_index = effective;
         self.active_secondary_subtitle_cues.clear();
         let _ = self
             .command_tx
-            .send(PlayerCommand::SetSecondarySubtitleTrack(track_idx));
+            .send(PlayerCommand::SetSecondarySubtitleTrack(effective));
     }
 
     /// Returns the currently selected secondary (dual-subtitle) track index, if enabled.
@@ -3377,6 +3620,13 @@ impl SyncverseApp {
     pub fn load_file(&mut self, path: PathBuf) {
         let path_str = path.to_string_lossy();
         let is_stream = syncverse_demux::is_network_stream_url(&path_str);
+        // Immediately interrupt any stalled FFmpeg network read before dispatching OpenFile.
+        self.stream_cancel.store(true, Ordering::Release);
+        self.folder_scan_gen = self.folder_scan_gen.wrapping_add(1);
+        self.sub_loader_gen = self.sub_loader_gen.wrapping_add(1);
+        self.embedded_sub_index_gen = self.embedded_sub_index_gen.wrapping_add(1);
+        self.embedded_sub_index_in_flight = None;
+        self.is_live_stream = false;
         self.viewport.reset();
         self.hw_transfer_avg_us = 0;
         self.clear_thumbnail_preview();
@@ -3400,7 +3650,7 @@ impl SyncverseApp {
         }
         let worker_connected = self.command_tx.send(PlayerCommand::OpenFile(path.clone())).is_ok();
         self.active_media_bookmark_key = Some(Self::compute_media_bookmark_key(&path));
-        self.current_file = Some(path.clone());
+        self.current_file = if is_stream { None } else { Some(path.clone()) };
         let filename = if is_stream {
             path_str
                 .split(['?', '#'])
@@ -3430,9 +3680,11 @@ impl SyncverseApp {
         self.current_window_title = format!("{} — Syncverse", filename);
         self.sidebar_state.local_ready = true;
         self.subtitle_track_index = None;
+        self.secondary_subtitle_track_index = None;
         self.subtitle_tracks.clear();
         self.subtitle_track_data.clear();
         self.active_subtitle_cues.clear();
+        self.active_secondary_subtitle_cues.clear();
         self.bitmap_subtitle_cues.clear();
         self.controls_state.subtitle_dialog.tracks.clear();
         self.controls_state.subtitle_dialog.is_loading_external = false;
@@ -3461,6 +3713,7 @@ impl SyncverseApp {
             if !self.playlist_manager.set_current_file(&path) {
                 let scan_tx = self.bg_folder_scan_tx.clone();
                 let scan_path = path;
+                let scan_gen = self.folder_scan_gen;
                 let _ = std::thread::Builder::new()
                     .name("syncverse-folder-scan".to_string())
                     .spawn(move || {
@@ -3486,7 +3739,7 @@ impl SyncverseApp {
                             }
                         }
                         discovered.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-                        let _ = scan_tx.send((scan_path, discovered));
+                        let _ = scan_tx.send((scan_gen, scan_path, discovered));
                     });
             }
         } else {
@@ -3552,8 +3805,15 @@ impl SyncverseApp {
         }
     }
 
-    /// Cycles the A-B repeat loop state (disabled when acting as a watch-party client).
+    /// Cycles the A-B repeat loop state (disabled when acting as a watch-party client or on live streams).
     pub fn cycle_ab_repeat(&mut self, current_pts_ms: u64, now: Instant) {
+        if self.is_live_stream {
+            self.osd_overlay.show_notification(
+                "A-B Loop is not available on live streams".to_string(),
+                now,
+            );
+            return;
+        }
         let role = self.loop_room_role();
         if crate::gui::ab_loop::ab_loop_policy(role) == crate::gui::ab_loop::AbLoopPolicy::Disabled
         {
@@ -3598,6 +3858,8 @@ impl SyncverseApp {
             .frame_rate
             .filter(|&r| r > 1.0)
             .unwrap_or(23.976);
+        self.sub_loader_gen = self.sub_loader_gen.wrapping_add(1);
+        let load_gen = self.sub_loader_gen;
         let path_clone = path.clone();
         let tx = self.bg_subtitle_tx.clone();
 
@@ -3628,13 +3890,136 @@ impl SyncverseApp {
                         true,
                     ))
                 })();
-                let _ = tx.send((path_clone, res));
+                let _ = tx.send((load_gen, path_clone, res));
             });
 
         self.osd_overlay.show_notification(
             "Loading subtitles...".to_string(),
             now,
         );
+    }
+
+    /// Attaches a shared stream cancellation trigger that is raised immediately before
+    /// dispatching `Stop` or `OpenFile` so FFmpeg's `AVIOInterruptCB` unblocks stalled network I/O.
+    pub fn set_stream_cancel_trigger(&mut self, cancel: Arc<AtomicBool>) {
+        self.stream_cancel = cancel;
+    }
+
+    /// Returns `true` when `format` names a bitmap-only subtitle codec (PGS, VobSub, DVB, XSUB).
+    fn is_bitmap_subtitle_format(format: &str) -> bool {
+        matches!(
+            format.trim().to_ascii_lowercase().as_str(),
+            "pgs"
+                | "pgssub"
+                | "hdmv_pgs_subtitle"
+                | "vobsub"
+                | "dvdsub"
+                | "dvd_subtitle"
+                | "dvb"
+                | "dvbsub"
+                | "dvb_subtitle"
+                | "xsub"
+                | "bitmap"
+        )
+    }
+
+    /// Starts a generation-fenced background pass indexing all text cues of the selected embedded
+    /// subtitle track from the active local container file when cues have not been populated yet.
+    fn maybe_start_embedded_subtitle_index(&mut self) {
+        let target_idx = self
+            .subtitle_track_index
+            .or_else(|| (!self.subtitle_track_data.is_empty()).then_some(0));
+        let Some(track_idx) = target_idx else {
+            self.subtitle_search_dialog.is_bitmap_track = false;
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        };
+        let Some(track) = self.subtitle_track_data.get(track_idx) else {
+            self.subtitle_search_dialog.is_bitmap_track = false;
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        };
+
+        if Self::is_bitmap_subtitle_format(&track.format) {
+            self.subtitle_search_dialog.is_bitmap_track = true;
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        }
+        self.subtitle_search_dialog.is_bitmap_track = false;
+
+        if track.is_external || !track.cues.is_empty() {
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        }
+
+        let Some(media_path) = self.current_file.clone() else {
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        };
+        if syncverse_demux::is_network_stream_url(&media_path.to_string_lossy())
+            || !media_path.exists()
+        {
+            self.subtitle_search_dialog.is_indexing = false;
+            return;
+        }
+
+        let gen = self.embedded_sub_index_gen;
+        if self.embedded_sub_index_in_flight == Some((gen, track_idx)) {
+            self.subtitle_search_dialog.is_indexing = true;
+            return;
+        }
+
+        self.embedded_sub_index_in_flight = Some((gen, track_idx));
+        self.subtitle_search_dialog.is_indexing = true;
+        let stream_track_id = track.id as u64;
+        let codec_name = track.format.clone();
+        let tx = self.bg_embedded_sub_tx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("syncverse-sub-indexer".to_string())
+            .spawn(move || {
+                use syncverse_demux::Demuxer;
+                let res = (|| -> Result<Vec<SubtitleCue>, String> {
+                    let mut demuxer = syncverse_demux::UniversalDemuxer::open_file(&media_path)
+                        .map_err(|e| e.to_string())?;
+                    demuxer.set_active_streams(None, None, false);
+                    demuxer.set_active_subtitle_track(Some(stream_track_id));
+                    let mut decoder =
+                        syncverse_codecs::subtitle_decoder::UniversalSubtitleDecoder::new_packet_parser(
+                            &codec_name,
+                        );
+                    let mut cues: Vec<SubtitleCue> = Vec::new();
+                    while let Ok(Some(pkt)) = demuxer.read_packet() {
+                        if pkt.track_id != stream_track_id {
+                            continue;
+                        }
+                        if let Ok(events) =
+                            decoder.decode_packet(&pkt.data, pkt.pts_ms, pkt.duration_ms)
+                        {
+                            for ev in events {
+                                match ev {
+                                    syncverse_codecs::subtitle_decoder::DecodedSubtitleEvent::Cue(c) => {
+                                        if !c.text.trim().is_empty() {
+                                            cues.push(SubtitleCue::from(&c));
+                                        }
+                                    }
+                                    syncverse_codecs::subtitle_decoder::DecodedSubtitleEvent::ClearActive { at_ms } => {
+                                        let at_i64 = at_ms as i64;
+                                        for prev in cues.iter_mut().rev().take(4) {
+                                            if prev.end_ms > at_i64 && prev.start_ms < at_i64 {
+                                                prev.end_ms = at_i64;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cues.sort_by_key(|c| (c.start_ms, c.end_ms));
+                    Ok(cues)
+                })();
+                let _ = tx.send((gen, track_idx, res));
+            });
     }
 
     /// Appends a new chat record to the local in-memory view.
@@ -3666,7 +4051,14 @@ impl SyncverseApp {
     pub fn render_ui_at(&mut self, ui: &mut egui::Ui, now: Instant) {
         let ctx: Context = ui.ctx().clone();
         if !self.theme_applied {
-            apply_syncverse_theme(&ctx);
+            crate::gui::theme::apply_syncverse_theme_with(
+                &ctx,
+                self.preferences_dialog.theme_mode,
+                self.preferences_dialog.accent_color,
+            );
+            if (self.preferences_dialog.ui_zoom - 1.0).abs() > 0.001 {
+                ctx.set_zoom_factor(self.preferences_dialog.ui_zoom);
+            }
             self.theme_applied = true;
         }
 
@@ -4013,10 +4405,7 @@ impl SyncverseApp {
                 }
                 UiEvent::PlaybackEofReached => {
                     if self.sleep_timer.on_eof() == syncverse_common::SleepTimerEvent::PauseNow {
-                        if let Some(base) = self.sleep_timer_base_volume.take() {
-                            let _ = self.command_tx.send(PlayerCommand::SetVolume(base));
-                        }
-                        self.sleep_timer_last_sent_volume = None;
+                        self.restore_sleep_timer_base_volume();
                         self.controls_state.sleep_timer_badge = None;
                         self.osd_overlay.show_notification(
                             "🌙 Sleep Timer: Paused at End of File".to_string(),
@@ -4247,8 +4636,11 @@ impl SyncverseApp {
             }
         }
 
-        // Drain background subtitle parser notifications
-        while let Ok((path, res)) = self.bg_subtitle_rx.try_recv() {
+        // Drain background subtitle parser notifications (generation-fenced against rapid file switches)
+        while let Ok((load_gen, path, res)) = self.bg_subtitle_rx.try_recv() {
+            if load_gen != self.sub_loader_gen {
+                continue;
+            }
             match res {
                 Ok(track) => {
                     let new_track_id = self.subtitle_track_data.len();
@@ -4297,8 +4689,31 @@ impl SyncverseApp {
             }
         }
 
-        // Drain background folder playlist scanner results
-        while let Ok((scanned_file, discovered)) = self.bg_folder_scan_rx.try_recv() {
+        // Drain generation-fenced background embedded subtitle indexing results
+        while let Ok((idx_gen, track_idx, res)) = self.bg_embedded_sub_rx.try_recv() {
+            if idx_gen != self.embedded_sub_index_gen {
+                continue;
+            }
+            if self.embedded_sub_index_in_flight == Some((idx_gen, track_idx)) {
+                self.embedded_sub_index_in_flight = None;
+            }
+            self.subtitle_search_dialog.is_indexing = false;
+            if let Ok(cues) = res {
+                if let Some(track) = self.subtitle_track_data.get_mut(track_idx) {
+                    if !cues.is_empty() {
+                        track.cues = cues;
+                        self.invalidate_subtitle_cache();
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // Drain background folder playlist scanner results (generation-fenced against rapid switches)
+        while let Ok((scan_gen, scanned_file, discovered)) = self.bg_folder_scan_rx.try_recv() {
+            if scan_gen != self.folder_scan_gen {
+                continue;
+            }
             if self.current_file.as_ref() == Some(&scanned_file) {
                 self.playlist_manager.clear();
                 let last = discovered.len().saturating_sub(1);
@@ -4329,6 +4744,7 @@ impl SyncverseApp {
 
         // 1. Check window close request
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.stream_cancel.store(true, Ordering::Release);
             self.clear_thumbnail_preview();
             let _ = self.command_tx.send(PlayerCommand::Stop);
         }
@@ -4336,6 +4752,7 @@ impl SyncverseApp {
         // 2. Always poll latest atomic UI snapshot and update idle inhibitor + MPRIS v2 D-Bus
         // BEFORE the minimized / tiny-surface guard so desktop media controls never freeze while minimized.
         let snapshot = self.exchange.poll_latest_snapshot();
+        self.is_live_stream = snapshot.is_live_stream();
         let effective_muted = self.muted_toggle.reconcile_at(snapshot.is_muted(), now);
         self.controls_state.volume.is_muted = effective_muted;
         let effective_loop = self.loop_toggle.reconcile_at(snapshot.is_loop_enabled(), now);
@@ -4385,6 +4802,9 @@ impl SyncverseApp {
             dur_ms,
             self.controls_state.volume.effective_volume(),
         );
+        let has_media =
+            self.current_file.is_some() || dur_ms > 0 || is_playing || self.is_live_stream;
+        self.windows_media.set_active(has_media);
         let last_win = self.windows_media.last_metadata();
         if last_win.is_playing != is_playing
             || last_win.duration_ms != dur_ms
@@ -4593,8 +5013,8 @@ impl SyncverseApp {
             }
         }
 
-        // Escape hierarchy: closes top-most open modal/dialog first, then exits fullscreen
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Escape hierarchy: consumes Escape so ONLY the top-most open modal/dialog closes per press
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.command_palette.is_open() {
                 self.command_palette.close();
             } else if self.subtitle_search_dialog.is_open {
@@ -4667,8 +5087,9 @@ impl SyncverseApp {
             ctx.request_repaint();
         }
 
-        // Ctrl+Shift+F opens/toggles the Subtitle Dialogue Search & Export dialog
+        // Ctrl+Shift+F opens/toggles the Subtitle Dialogue Search & Export dialog (never stacks over other modals)
         if !self.shortcuts_dialog.is_capturing()
+            && (self.subtitle_search_dialog.is_open || !self.is_any_modal_open())
             && ctx.input(|i| {
                 i.events.iter().any(|ev| {
                     if let egui::Event::Key {
@@ -4692,8 +5113,9 @@ impl SyncverseApp {
             ctx.request_repaint();
         }
 
-        // Ctrl+Shift+B opens/toggles the unified Chapters & Persistent Media Bookmarks drawer
+        // Ctrl+Shift+B opens/toggles the unified Chapters & Persistent Media Bookmarks drawer (never stacks over other modals)
         if !self.shortcuts_dialog.is_capturing()
+            && (self.bookmarks_chapters_dialog.is_open || !self.is_any_modal_open())
             && ctx.input(|i| {
                 i.events.iter().any(|ev| {
                     if let egui::Event::Key {
@@ -4717,8 +5139,11 @@ impl SyncverseApp {
             ctx.request_repaint();
         }
 
-        // Ctrl+Q cleanly stops playback and closes application
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+        // Ctrl+Q cleanly stops playback and closes application (guarded during shortcut capture)
+        if !self.shortcuts_dialog.is_capturing()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q))
+        {
+            self.stream_cancel.store(true, Ordering::Release);
             self.is_loading_file = None;
             self.clear_thumbnail_preview();
             let _ = self.command_tx.send(PlayerCommand::Stop);
@@ -4774,6 +5199,7 @@ impl SyncverseApp {
                             self.trigger_transport_glyph(glyph_kind, now);
                         }
                         KeyAction::Stop => {
+                            self.stream_cancel.store(true, Ordering::Release);
                             self.is_loading_file = None;
                             self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
@@ -5078,26 +5504,36 @@ impl SyncverseApp {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.controls_state.is_fullscreen));
             }
             if ctx.input(|i| {
+                let shift = i.modifiers.shift;
                 i.modifiers.ctrl
                     && !i.modifiers.alt
-                    && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals))
+                    && ((i.key_pressed(egui::Key::Plus)
+                        && !is_consumed(true, false, shift, egui::Key::Plus))
+                        || (i.key_pressed(egui::Key::Equals)
+                            && !is_consumed(true, false, shift, egui::Key::Equals)))
             }) {
                 let z = self.preferences_dialog.set_ui_zoom(self.preferences_dialog.ui_zoom + 0.10);
                 ctx.set_zoom_factor(z);
                 self.osd_overlay
                     .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus))
-                && !is_consumed(true, false, false, egui::Key::Minus)
-            {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Minus)
+                    && !is_consumed(true, false, i.modifiers.shift, egui::Key::Minus)
+            }) {
                 let z = self.preferences_dialog.set_ui_zoom(self.preferences_dialog.ui_zoom - 0.10);
                 ctx.set_zoom_factor(z);
                 self.osd_overlay
                     .show_notification(format!("UI Zoom: {:.0}%", z * 100.0), now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Num0))
-                && !is_consumed(true, false, false, egui::Key::Num0)
-            {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Num0)
+                    && !is_consumed(true, false, i.modifiers.shift, egui::Key::Num0)
+            }) {
                 let z = self.preferences_dialog.set_ui_zoom(1.0);
                 ctx.set_zoom_factor(z);
                 self.osd_overlay
@@ -5158,15 +5594,21 @@ impl SyncverseApp {
                     );
                 }
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Home))
-                && !is_consumed(false, false, false, egui::Key::Home)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Home)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::Home)
+            }) {
                 self.trigger_transport_glyph(TransportGlyphKind::SeekBack, now);
                 self.seek_to(0, now, Some("Seek: 00:00:00 (Start)".to_string()));
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::End))
-                && !is_consumed(false, false, false, egui::Key::End)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::End)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::End)
+            }) {
                 let dur_ms = snapshot.media_duration_pts / 1_000_000;
                 let target = dur_ms.saturating_sub(1000);
                 self.trigger_transport_glyph(TransportGlyphKind::SeekForward, now);
@@ -5181,9 +5623,12 @@ impl SyncverseApp {
             {
                 self.toggle_loop_optimistic(now);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::V))
-                && !is_consumed(true, false, false, egui::Key::V)
-            {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::V)
+                    && !is_consumed(true, false, i.modifiers.shift, egui::Key::V)
+            }) {
                 let clipboard_text = ctx.input(|i| {
                     for ev in &i.raw.events {
                         if let egui::Event::Paste(text) = ev {
@@ -5197,6 +5642,10 @@ impl SyncverseApp {
                     if trimmed.starts_with("syncverse://") {
                         self.open_connect_with_invite(trimmed, now);
                     } else if let Ok(stream_url) = validate_stream_url(trimmed) {
+                        self.stream_cancel.store(true, Ordering::Release);
+                        self.current_file = None;
+                        self.ab_repeat.clear();
+                        self.controls_state.ab_repeat.clear();
                         self.record_stream_url_played(&stream_url);
                         let _ = self
                             .command_tx
@@ -5238,16 +5687,22 @@ impl SyncverseApp {
                 }
             }
             // Fine volume tuning (Ctrl+ArrowUp / Ctrl+ArrowDown, unless claimed by KeyBindings)
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp))
-                && !is_consumed(true, false, false, egui::Key::ArrowUp)
-            {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowUp)
+                    && !is_consumed(true, false, i.modifiers.shift, egui::Key::ArrowUp)
+            }) {
                 let new_vol = (self.controls_state.volume.volume + 0.01)
                     .min(crate::gui::controls::VolumeControlState::MAX_VOLUME);
                 self.set_volume_optimistic(new_vol, now, true);
             }
-            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::ArrowDown))
-                && !is_consumed(true, false, false, egui::Key::ArrowDown)
-            {
+            if ctx.input(|i| {
+                i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::ArrowDown)
+                    && !is_consumed(true, false, i.modifiers.shift, egui::Key::ArrowDown)
+            }) {
                 let new_vol = (self.controls_state.volume.volume - 0.01).max(0.0);
                 self.set_volume_optimistic(new_vol, now, true);
             }
@@ -5269,9 +5724,12 @@ impl SyncverseApp {
                 self.jump_time_dialog.open(current_ms);
             }
             // Secondary playback speed aliases (-, +, =) when unclaimed by KeyBindings
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Minus))
-                && !is_consumed(false, false, false, egui::Key::Minus)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Minus)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::Minus)
+            }) {
                 let spd = ((self.controls_state.speed - 0.1).max(0.25) * 10.0).round() / 10.0;
                 self.controls_state.speed = spd;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
@@ -5282,9 +5740,12 @@ impl SyncverseApp {
                 );
                 self.osd_overlay.show_notification(format!("Speed: {:.2}x", spd), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Plus))
-                && !is_consumed(false, false, false, egui::Key::Plus)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Plus)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::Plus)
+            }) {
                 let spd = ((self.controls_state.speed + 0.1).min(4.0) * 10.0).round() / 10.0;
                 self.controls_state.speed = spd;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(spd));
@@ -5295,7 +5756,13 @@ impl SyncverseApp {
                 );
                 self.osd_overlay.show_notification(format!("Speed: {:.2}x", spd), now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift && i.key_pressed(egui::Key::Equals)) {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && !i.modifiers.shift
+                    && i.key_pressed(egui::Key::Equals)
+            }) && !is_consumed(false, false, false, egui::Key::Equals)
+            {
                 self.controls_state.speed = 1.0;
                 let _ = self.command_tx.send(PlayerCommand::SetSpeed(1.0));
                 self.trigger_transport_glyph_with_caption(
@@ -5560,15 +6027,21 @@ impl SyncverseApp {
             }
 
             // Chapter Navigation (PageUp: Previous, PageDown: Next)
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageUp))
-                && !is_consumed(false, false, false, egui::Key::PageUp)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::PageUp)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::PageUp)
+            }) {
                 let current_ms = snapshot.media_position_pts / 1_000_000;
                 self.jump_prev_chapter(current_ms, now);
             }
-            if ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::PageDown))
-                && !is_consumed(false, false, false, egui::Key::PageDown)
-            {
+            if ctx.input(|i| {
+                !i.modifiers.ctrl
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::PageDown)
+                    && !is_consumed(false, false, i.modifiers.shift, egui::Key::PageDown)
+            }) {
                 let current_ms = snapshot.media_position_pts / 1_000_000;
                 self.jump_next_chapter(current_ms, now);
             }
@@ -6157,6 +6630,7 @@ impl SyncverseApp {
                             self.controls_state.pending_seek_ms = None;
                             self.controls_state.drag_pts_ms = None;
                             self.clear_thumbnail_preview();
+                            self.stream_cancel.store(true, Ordering::Release);
                             let _ = self.command_tx.send(PlayerCommand::Stop);
                         }
 
@@ -6180,6 +6654,7 @@ impl SyncverseApp {
                         }
                         if ui.button("Stop (S)").clicked() {
                             ui.close();
+                            self.stream_cancel.store(true, Ordering::Release);
                             self.is_loading_file = None;
                             self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
@@ -7066,6 +7541,7 @@ impl SyncverseApp {
                             self.trigger_transport_glyph(glyph_kind, now);
                         }
                         ControlsBarAction::Stop => {
+                            self.stream_cancel.store(true, Ordering::Release);
                             self.is_loading_file = None;
                             self.clear_thumbnail_preview();
                             let _ = self.command_tx.send(PlayerCommand::Stop);
@@ -7415,13 +7891,22 @@ impl SyncverseApp {
                                 request_select_secondary_subtitle_track = Some(None);
                             }
                             for (idx, track) in self.subtitle_tracks.iter().enumerate() {
+                                let is_primary = self.subtitle_track_index == Some(idx);
                                 let is_selected = self.secondary_subtitle_track_index == Some(idx);
                                 let lbl = if is_selected {
                                     format!("✓ {track}")
+                                } else if is_primary {
+                                    format!("{track} (Primary)")
                                 } else {
                                     track.clone()
                                 };
-                                if ui.selectable_label(is_selected, lbl).clicked() {
+                                if ui
+                                    .add_enabled(
+                                        !is_primary,
+                                        egui::Button::selectable(is_selected, lbl),
+                                    )
+                                    .clicked()
+                                {
                                     ui.close();
                                     request_select_secondary_subtitle_track = Some(Some(idx));
                                 }
@@ -7527,6 +8012,7 @@ impl SyncverseApp {
                     self.osd_overlay.show_notification(toast.to_string(), now);
                 }
                 if request_ctx_stop {
+                    self.stream_cancel.store(true, Ordering::Release);
                     self.is_loading_file = None;
                     self.clear_thumbnail_preview();
                     let _ = self.command_tx.send(PlayerCommand::Stop);
@@ -8077,6 +8563,10 @@ impl SyncverseApp {
             self.persist_stream_bookmarks();
         }
         if let Some(url) = opened_url {
+            self.stream_cancel.store(true, Ordering::Release);
+            self.current_file = None;
+            self.ab_repeat.clear();
+            self.controls_state.ab_repeat.clear();
             self.record_stream_url_played(&url);
             self.active_media_bookmark_key = Some(url.clone());
             self.osd_overlay
@@ -8171,6 +8661,7 @@ impl SyncverseApp {
         }
 
         if self.subtitle_search_dialog.is_open {
+            self.maybe_start_embedded_subtitle_index();
             let (track_label, cues_slice): (Option<&str>, &[SubtitleCue]) =
                 if let Some(track) = self
                     .subtitle_track_index
@@ -8201,8 +8692,11 @@ impl SyncverseApp {
                         text,
                     } => {
                         let snippet: String = text.chars().take(48).collect();
+                        let adjusted_target_ms = (start_ms as i64)
+                            .saturating_add(self.subtitle_delay_ms)
+                            .max(0) as u64;
                         self.seek_to(
-                            start_ms,
+                            adjusted_target_ms,
                             now,
                             Some(format!("🔍 [{timecode}] {snippet}")),
                         );
@@ -8564,7 +9058,18 @@ impl SyncverseApp {
                     crate::gui::PreferencesAction::SetUiZoom(zoom) => {
                         ctx.set_zoom_factor(zoom);
                     }
-                    crate::gui::PreferencesAction::SetMuteOnMinimize(_on) => {}
+                    crate::gui::PreferencesAction::SetMuteOnMinimize(on) => {
+                        self.preferences_dialog.mute_on_minimize = on;
+                        if !on {
+                            if let Some(prev_muted) = self.muted_before_minimize.take() {
+                                if self.controls_state.volume.is_muted != prev_muted {
+                                    self.muted_toggle.set_optimistic_at(prev_muted, now);
+                                    self.controls_state.volume.is_muted = prev_muted;
+                                    let _ = self.command_tx.send(PlayerCommand::ToggleMute);
+                                }
+                            }
+                        }
+                    }
                     crate::gui::PreferencesAction::SetThemeMode(mode) => {
                         crate::gui::theme::apply_syncverse_theme_with(
                             &ctx,
@@ -8588,7 +9093,9 @@ impl SyncverseApp {
             }
         }
 
-        if let Some(palette_action) = self.command_palette.show(&ctx) {
+        if let Some(palette_action) =
+            self.command_palette.show_with_keybindings(&ctx, &self.keybindings)
+        {
             self.execute_palette_action(palette_action, &ctx, &snapshot, now);
         }
 
@@ -8703,13 +9210,22 @@ impl SyncverseApp {
                 selected_sec = Some(None);
             }
             for (idx, track_name) in self.subtitle_tracks.iter().enumerate() {
+                let is_primary = self.subtitle_track_index == Some(idx);
                 let is_selected = self.secondary_subtitle_track_index == Some(idx);
                 let display_label = if is_selected {
                     format!("✓ Track {} - {}", idx + 1, track_name)
+                } else if is_primary {
+                    format!("Track {} - {} (Primary)", idx + 1, track_name)
                 } else {
                     format!("Track {} - {}", idx + 1, track_name)
                 };
-                if ui.selectable_label(is_selected, display_label).clicked() {
+                if ui
+                    .add_enabled(
+                        !is_primary,
+                        egui::Button::selectable(is_selected, display_label),
+                    )
+                    .clicked()
+                {
                     ui.close();
                     selected_sec = Some(Some(idx));
                 }
@@ -9315,13 +9831,35 @@ pub fn run_desktop_player_planar<const N: usize>(
     command_tx: Sender<PlayerCommand>,
     event_rx: Receiver<UiEvent>,
 ) -> Result<(), eframe::Error> {
+    run_desktop_player_planar_with_cancel(
+        initial_file,
+        exchange,
+        video_ring,
+        clock,
+        command_tx,
+        event_rx,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Runs the native desktop graphical player with a GPU-native planar video ring and a shared
+/// stream cancellation trigger wired to FFmpeg's `AVIOInterruptCB` for instant abort on Stop/Open/exit.
+pub fn run_desktop_player_planar_with_cancel<const N: usize>(
+    initial_file: Option<PathBuf>,
+    exchange: Arc<TripleBufferSnapshotExchange>,
+    video_ring: Arc<SpscRingBuffer<VideoFramePlanar, N>>,
+    clock: Arc<MasterClock>,
+    command_tx: Sender<PlayerCommand>,
+    event_rx: Receiver<UiEvent>,
+    stream_cancel: Arc<AtomicBool>,
+) -> Result<(), eframe::Error> {
     let native_options = create_native_options();
 
     eframe::run_native(
         "Syncverse — Desktop Media Player",
         native_options,
         Box::new(move |cc| {
-            Ok(Box::new(SyncverseApp::with_planar_subsystems(
+            let mut app = SyncverseApp::with_planar_subsystems(
                 cc,
                 exchange,
                 video_ring,
@@ -9329,7 +9867,9 @@ pub fn run_desktop_player_planar<const N: usize>(
                 command_tx,
                 event_rx,
                 initial_file,
-            )))
+            );
+            app.set_stream_cancel_trigger(stream_cancel);
+            Ok(Box::new(app))
         }),
     )
 }

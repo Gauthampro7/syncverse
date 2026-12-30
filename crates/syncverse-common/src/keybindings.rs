@@ -228,6 +228,8 @@ pub enum LogicalKey {
     PageDown,
     /// Plus (`+`).
     Plus,
+    /// Equals (`=`).
+    Equals,
     /// Minus (`-`).
     Minus,
     /// Left square bracket (`[`).
@@ -395,6 +397,7 @@ impl LogicalKey {
                 b'8' => Some(Self::Digit8),
                 b'9' => Some(Self::Digit9),
                 b'+' => Some(Self::Plus),
+                b'=' => Some(Self::Equals),
                 b'-' => Some(Self::Minus),
                 b'[' => Some(Self::BracketLeft),
                 b']' => Some(Self::BracketRight),
@@ -437,6 +440,8 @@ impl LogicalKey {
             Some(Self::PageDown)
         } else if trimmed.eq_ignore_ascii_case("plus") {
             Some(Self::Plus)
+        } else if trimmed.eq_ignore_ascii_case("equals") || trimmed.eq_ignore_ascii_case("equal") {
+            Some(Self::Equals)
         } else if trimmed.eq_ignore_ascii_case("minus") {
             Some(Self::Minus)
         } else if trimmed.eq_ignore_ascii_case("bracketleft")
@@ -525,6 +530,7 @@ impl LogicalKey {
             Self::PageUp => "PageUp",
             Self::PageDown => "PageDown",
             Self::Plus => "Plus",
+            Self::Equals => "Equals",
             Self::Minus => "Minus",
             Self::BracketLeft => "BracketLeft",
             Self::BracketRight => "BracketRight",

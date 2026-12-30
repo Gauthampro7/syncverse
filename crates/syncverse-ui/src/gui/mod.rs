@@ -34,7 +34,7 @@ pub mod win_media;
 pub use ab_loop::AbRepeatState;
 pub use app::{
     create_native_options, run_desktop_gui, run_desktop_player, run_desktop_player_planar,
-    SyncplayApp, SyncverseApp,
+    run_desktop_player_planar_with_cancel, SyncplayApp, SyncverseApp,
 };
 pub use aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 pub use contact_sheet::{

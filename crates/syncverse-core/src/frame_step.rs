@@ -144,7 +144,7 @@ pub fn plan_step_for_role(
     }
     let plan = plan_step(pts_history, fps, forward);
     Ok(match (plan, duration_ms) {
-        (StepPlan::PresentNextDecoded { fallback_target_ms }, Some(d)) => {
+        (StepPlan::PresentNextDecoded { fallback_target_ms }, Some(d)) if d > 0 => {
             if pts_history.last().copied().unwrap_or(0) >= d {
                 StepPlan::NoOp
             } else {

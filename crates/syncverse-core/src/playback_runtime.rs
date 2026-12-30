@@ -72,8 +72,8 @@ use syncverse_ui::{
     evaluate_file_match, FileMatchStatus, PlayerCommand, PlayerUiSnapshot, RoomMember,
     TripleBufferSnapshotExchange, UiEvent, PLAYBACK_STATE_BUFFERING, PLAYBACK_STATE_PAUSED,
     PLAYBACK_STATE_PLAYING, PLAYBACK_STATE_SEEKING, SNAPSHOT_FLAG_FORCE_PLAY,
-    SNAPSHOT_FLAG_GATE_BLOCKED, SNAPSHOT_FLAG_HAS_MISMATCH, SNAPSHOT_FLAG_LOCAL_READY,
-    SNAPSHOT_FLAG_LOOP_ENABLED, SNAPSHOT_FLAG_MUTED,
+    SNAPSHOT_FLAG_GATE_BLOCKED, SNAPSHOT_FLAG_HAS_MISMATCH, SNAPSHOT_FLAG_LIVE_STREAM,
+    SNAPSHOT_FLAG_LOCAL_READY, SNAPSHOT_FLAG_LOOP_ENABLED, SNAPSHOT_FLAG_MUTED,
 };
 
 use crate::audio_sink::{create_default_audio_sink, list_output_device_names, AudioSink};
@@ -1093,13 +1093,15 @@ fn spawn_smart_clip_export(
 /// Formats a millisecond timestamp into a filesystem-safe clip segment label (e.g. `01m30s`).
 fn format_clip_filename_ts(ms: u64) -> String {
     let total_secs = ms / 1000;
+    let rem_ms = ms % 1000;
     let hours = total_secs / 3600;
     let mins = (total_secs % 3600) / 60;
     let secs = total_secs % 60;
-    if hours > 0 {
-        format!("{hours:02}h{mins:02}m{secs:02}s")
-    } else {
-        format!("{mins:02}m{secs:02}s")
+    match (hours > 0, rem_ms > 0) {
+        (true, true) => format!("{hours:02}h{mins:02}m{secs:02}s{rem_ms:03}ms"),
+        (true, false) => format!("{hours:02}h{mins:02}m{secs:02}s"),
+        (false, true) => format!("{mins:02}m{secs:02}s{rem_ms:03}ms"),
+        (false, false) => format!("{mins:02}m{secs:02}s"),
     }
 }
 
@@ -1209,7 +1211,10 @@ fn handle_audio_worker_command(
         AudioWorkerCommand::SetEqualizer(cfg) => {
             equalizer.set_config(cfg);
         }
-        AudioWorkerCommand::SetCompressor(comp) => {
+        AudioWorkerCommand::SetCompressor(mut comp) => {
+            if let Some(ref mut c) = comp {
+                c.set_sample_rate(*active_sample_rate);
+            }
             *compressor = comp;
         }
         AudioWorkerCommand::SetNightMode(enabled) => {
@@ -1243,35 +1248,60 @@ fn handle_audio_worker_command(
             let sr = sample_rate.clamp(8_000, 384_000);
             let ch = channels.clamp(1, 8);
             if sr != *active_sample_rate || ch != *active_channels {
-                *active_sample_rate = sr;
-                *active_channels = ch;
-                let _ = sink.reconfigure_format(sr, ch);
+                // Purge pending old-format audio chunks and flush the hardware ring BEFORE
+                // switching sample rate / channel count so mismatched PCM never bleeds through.
+                pending_queue.clear();
+                let _ = sink.flush();
+                match sink.reconfigure_format(sr, ch) {
+                    Ok(_) => {
+                        *active_sample_rate = sink.sample_rate().clamp(8_000, 384_000);
+                        *active_channels = sink.channels().clamp(1, 8);
+                    }
+                    Err(e) => {
+                        *active_sample_rate = sink.sample_rate().clamp(8_000, 384_000);
+                        *active_channels = sink.channels().clamp(1, 8);
+                        if let Some(tx) = event_tx {
+                            let _ = tx.send(UiEvent::HudNotification {
+                                text: format!(
+                                    "Audio format switch ({sr} Hz, {ch}ch) failed: {e}"
+                                ),
+                                timestamp: Instant::now(),
+                            });
+                        }
+                    }
+                }
+                let applied_sr = *active_sample_rate;
+                let applied_ch = *active_channels;
                 let effective = if *muted { 0.0 } else { *volume };
                 sink.set_volume(effective);
                 sink.set_muted(*muted);
                 if !clock.is_playing() {
                     let _ = sink.pause();
                 }
-                if let Ok(new_resampler) = LinearResampler::new(sr, sr, ch) {
+                if let Ok(new_resampler) =
+                    LinearResampler::new(applied_sr, applied_sr, applied_ch)
+                {
                     let _ = new_resampler.set_speed_ratio(*speed);
                     *resampler = new_resampler;
                 }
-                let mut new_wsola = WsolaTimeStretcher::new(sr, ch);
+                let mut new_wsola = WsolaTimeStretcher::new(applied_sr, applied_ch);
                 new_wsola.set_speed(*speed);
                 *wsola = new_wsola;
-                let was_night_enabled = night_mode.is_enabled();
-                *night_mode = NightModeProcessor::new(sr);
-                night_mode.set_enabled(was_night_enabled);
-                *lufs_meter = MomentaryLoudnessMeter::new(sr);
-                loudness_leveler.set_sample_rate(sr);
-                spectrum_analyzer.set_sample_rate(sr);
+                equalizer.set_sample_rate(applied_sr);
+                if let Some(ref mut c) = compressor {
+                    c.set_sample_rate(applied_sr);
+                }
+                night_mode.set_sample_rate(applied_sr);
+                *lufs_meter = MomentaryLoudnessMeter::new(applied_sr);
+                loudness_leveler.set_sample_rate(applied_sr);
+                spectrum_analyzer.set_sample_rate(applied_sr);
                 *needs_fade_in = true;
                 if let Some(tx) = event_tx {
                     let _ = tx.send(UiEvent::AudioTelemetryUpdated {
                         momentary_lufs: lufs_meter.momentary_lufs(),
                         sample_peak_dbfs: lufs_meter.sample_peak_dbfs(),
-                        sample_rate: sr,
-                        channels: ch,
+                        sample_rate: applied_sr,
+                        channels: applied_ch,
                         agc_gain_db: loudness_leveler.current_gain_db(),
                     });
                 }
@@ -1714,9 +1744,18 @@ pub fn run_audio_sink_worker_with_sink_and_events(
             let mut samples = chunk.samples;
             if !chunk.processed {
                 if needs_fade_in && !samples.is_empty() {
-                    let fade_len = samples.len().min(256);
-                    for (i, s) in samples[..fade_len].iter_mut().enumerate() {
-                        *s *= i as f32 / fade_len as f32;
+                    let ch_usize = (active_channels as usize).max(1);
+                    let total_frames = samples.len() / ch_usize;
+                    let fade_frames = total_frames.min(128);
+                    if fade_frames > 0 {
+                        for (frame_idx, frame) in
+                            samples.chunks_exact_mut(ch_usize).take(fade_frames).enumerate()
+                        {
+                            let gain = frame_idx as f32 / fade_frames as f32;
+                            for s in frame.iter_mut() {
+                                *s *= gain;
+                            }
+                        }
                     }
                     needs_fade_in = false;
                 }
@@ -1728,7 +1767,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                     }
                 }
 
-                // Zero-allocation audio DSP chain: spatializer, stereo pan, compressor, EQ, Night Mode, and BS.1770 LUFS metering.
+                // Zero-allocation audio DSP chain: stereo spatializer/pan (2ch) plus full 1..=8ch
+                // dynamics compressor, 10-band EQ, Night Mode, BS.1770 AGC, and LUFS metering.
+                let ch_usize = (active_channels as usize).max(1);
                 if active_channels == 2 {
                     spatializer.process(&mut samples);
                     if stereo_pan.abs() > 0.01 {
@@ -1737,22 +1778,15 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                             stereo_pan,
                         );
                     }
-                    if let Some(ref mut c) = compressor {
-                        c.process(&mut samples);
-                    }
-                    if equalizer.is_active() {
-                        equalizer.process_interleaved(&mut samples);
-                    }
-                    if night_mode.is_enabled() {
-                        night_mode.process(&mut samples);
-                    }
-                } else if active_channels == 1 {
-                    if let Some(ref mut c) = compressor {
-                        c.process_mono(&mut samples);
-                    }
-                    if night_mode.is_enabled() {
-                        night_mode.process_mono(&mut samples);
-                    }
+                }
+                if let Some(ref mut c) = compressor {
+                    c.process_interleaved(&mut samples, ch_usize);
+                }
+                if equalizer.is_active() {
+                    equalizer.process_interleaved_channels(&mut samples, ch_usize);
+                }
+                if night_mode.is_enabled() {
+                    night_mode.process_interleaved(&mut samples, ch_usize);
                 }
 
                 // Zero-allocation ITU-R BS.1770 dynamic loudness leveler (AGC, 1..=8ch inline; instant bypass when Off)
@@ -1821,22 +1855,26 @@ pub fn run_audio_sink_worker_with_sink_and_events(
             match sink.write_samples(&samples) {
                 Ok(written) => {
                     if written < samples.len() {
-                        // Requeue the unwritten tail losslessly at the front without re-running DSP.
-                        let ch = sink.channels().max(1) as u64;
+                        // Requeue the unwritten tail losslessly at the front without re-running DSP,
+                        // dropping sub-frame remainders `< ch` to prevent unwriteable-tail livelock.
+                        let ch_usize = sink.channels().max(1) as usize;
+                        let ch = ch_usize as u64;
                         let sr = sink.sample_rate().max(1) as u64;
                         let written_frames = (written as u64) / ch;
                         let advanced_ms =
                             ((written_frames as f64 * 1000.0 * speed) / (sr as f64)) as u64;
                         samples.drain(..written);
-                        while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
-                            pending_queue.pop_back();
+                        if samples.len() >= ch_usize {
+                            while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                                pending_queue.pop_back();
+                            }
+                            pending_queue.push_front(PendingAudioChunk {
+                                pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
+                                samples,
+                                generation: chunk.generation,
+                                processed: true,
+                            });
                         }
-                        pending_queue.push_front(PendingAudioChunk {
-                            pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
-                            samples,
-                            generation: chunk.generation,
-                            processed: true,
-                        });
                         // On zero-write backpressure (e.g. 44.1 kHz resampler tail busy), yield
                         // briefly via recv_timeout so hardware can drain without spinning CPU.
                         if written == 0 {
@@ -1890,23 +1928,33 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         // throttled `try_reopen_device()` recovery instead of downgrading to NullAudioSink.
                         continue;
                     }
-                    // Non-CPAL backend failure (e.g., PipeAudioSink broken pipe): rebuild default sink.
+                    // Non-CPAL backend failure (e.g., PipeAudioSink broken pipe): rebuild default sink
+                    // and restore active sample rate / channel count before writing.
                     sink = create_default_audio_sink(false);
+                    let _ = sink.reconfigure_format(active_sample_rate, active_channels);
                     let effective_vol = if muted { 0.0 } else { volume };
                     sink.set_volume(effective_vol);
                     sink.set_muted(muted);
                     if let Ok(written) = sink.write_samples(&samples) {
                         if written < samples.len() {
+                            let ch_usize = sink.channels().max(1) as usize;
+                            let ch = ch_usize as u64;
+                            let sr = sink.sample_rate().max(1) as u64;
+                            let written_frames = (written as u64) / ch;
+                            let advanced_ms =
+                                ((written_frames as f64 * 1000.0 * speed) / (sr as f64)) as u64;
                             samples.drain(..written);
-                            while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
-                                pending_queue.pop_back();
+                            if samples.len() >= ch_usize {
+                                while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
+                                    pending_queue.pop_back();
+                                }
+                                pending_queue.push_front(PendingAudioChunk {
+                                    pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
+                                    samples,
+                                    generation: chunk.generation,
+                                    processed: true,
+                                });
                             }
-                            pending_queue.push_front(PendingAudioChunk {
-                                pts_ms: chunk.pts_ms,
-                                samples,
-                                generation: chunk.generation,
-                                processed: true,
-                            });
                         }
                     }
                 }
@@ -2163,6 +2211,7 @@ struct PlaybackSession {
     fallback_notice: Option<String>,
     is_network_stream: bool,
     is_live_stream: bool,
+    stream_url: Option<String>,
 }
 
 /// Derives a deterministic, human-readable display title for a network stream URL so
@@ -2496,12 +2545,17 @@ impl PlaybackSession {
             fallback_notice,
             is_network_stream,
             is_live_stream,
+            stream_url: is_network_stream.then(|| path.to_string_lossy().into_owned()),
         })
     }
 
     /// Computes the ReplayGain linear multiplier under `mode` (unity `1.0` when `Off` or when
-    /// no loudness tags exist) for the currently selected audio track.
+    /// no loudness tags exist) for the currently active audio track (external sidecar if loaded,
+    /// otherwise embedded container audio).
     fn active_audio_replay_gain(&self, mode: ReplayGainMode) -> f32 {
+        if let Some(ref ext) = self.external_audio {
+            return compute_session_replay_gain_linear(ext.replay_gain_tags(), None, mode);
+        }
         let track_rg = self
             .audio_track_id
             .and_then(|id| self.available_audio_tracks.iter().find(|t| t.track_id == id))
@@ -2520,6 +2574,10 @@ impl PlaybackSession {
         let result = match track_idx {
             Some(idx) if idx < self.available_subtitle_tracks.len() => {
                 self.selected_subtitle_track_index = Some(idx);
+                if self.selected_secondary_subtitle_track_index == Some(idx) {
+                    self.selected_secondary_subtitle_track_index = None;
+                    self.secondary_subtitle_track_id = None;
+                }
                 let track = &self.available_subtitle_tracks[idx];
                 self.subtitle_track_id = if track.source == SubtitleSource::Embedded {
                     Some(track.id as u64)
@@ -2542,12 +2600,16 @@ impl PlaybackSession {
     }
 
     /// Switches the optional secondary (dual-subtitle) track to `track_idx` (`None` = Off).
+    /// Never allows secondary track to duplicate the active primary subtitle track.
     fn select_secondary_subtitle_track(
         &mut self,
         track_idx: Option<usize>,
     ) -> (Option<usize>, String) {
         let result = match track_idx {
-            Some(idx) if idx < self.available_subtitle_tracks.len() => {
+            Some(idx)
+                if idx < self.available_subtitle_tracks.len()
+                    && self.selected_subtitle_track_index != Some(idx) =>
+            {
                 self.selected_secondary_subtitle_track_index = Some(idx);
                 let track = &self.available_subtitle_tracks[idx];
                 self.secondary_subtitle_track_id = if track.source == SubtitleSource::Embedded {
@@ -2588,12 +2650,14 @@ impl PlaybackSession {
         }
     }
 
-    /// Loads an external audio sidecar file synchronized to `current_pts_ms`, replacing embedded
-    /// container audio output until cleared or switched back to an embedded track.
+    /// Loads an external audio sidecar file synchronized to `current_pts_ms` (compensated for
+    /// `audio_delay_ms`), replacing embedded container audio output until cleared or switched
+    /// back to an embedded track.
     fn load_external_audio(
         &mut self,
         path: &Path,
         current_pts_ms: u64,
+        audio_delay_ms: i64,
     ) -> Result<String, CoreError> {
         let target_rate = if self.preserve_native_sample_rate {
             None
@@ -2607,8 +2671,9 @@ impl PlaybackSession {
         )
         .map_err(|e| CoreError::Runtime(e.to_string()))?;
 
-        if current_pts_ms > 0 {
-            let _ = ext.seek_ms(current_pts_ms);
+        let ext_seek_ms = (current_pts_ms as i64 - audio_delay_ms).max(0) as u64;
+        if ext_seek_ms > 0 {
+            let _ = ext.seek_ms(ext_seek_ms);
         }
 
         let label = self
@@ -2625,7 +2690,7 @@ impl PlaybackSession {
 
         self.external_audio = Some(ext);
         self.external_audio_label = Some(label.clone());
-        self.last_demuxed_audio_pts_ms = Some(current_pts_ms);
+        self.last_demuxed_audio_pts_ms = Some(ext_seek_ms);
 
         // When a video stream drives primary demuxing, discard embedded audio packets to save CPU.
         if self.video_track_id.is_some() {
@@ -2837,9 +2902,15 @@ impl PlaybackSession {
             }
         }
 
-        // Restore active streams and re-align demuxer position cleanly without disrupting video.
+        // Restore active streams and re-align demuxer position cleanly without disrupting video
+        // or re-enabling embedded audio while an external audio sidecar is active.
+        let restore_audio = if self.external_audio.is_some() && self.video_track_id.is_some() {
+            None
+        } else {
+            self.audio_track_id
+        };
         self.demuxer
-            .set_active_streams(self.video_track_id, self.audio_track_id, false);
+            .set_active_streams(self.video_track_id, restore_audio, false);
         self.demuxer.set_active_subtitle_tracks(
             self.subtitle_track_id,
             self.secondary_subtitle_track_id,
@@ -3280,9 +3351,16 @@ impl PlaybackSession {
                     }
                 }
 
-                // Always restore normal active stream masks before main seek or interrupt return.
+                // Always restore normal active stream masks before main seek or interrupt return,
+                // keeping embedded audio discarded when an external audio sidecar is active.
+                let restore_audio = if self.external_audio.is_some() && self.video_track_id.is_some()
+                {
+                    None
+                } else {
+                    self.audio_track_id
+                };
                 self.demuxer
-                    .set_active_streams(self.video_track_id, self.audio_track_id, false);
+                    .set_active_streams(self.video_track_id, restore_audio, false);
                 self.demuxer.set_active_subtitle_tracks(
                     self.subtitle_track_id,
                     self.secondary_subtitle_track_id,
@@ -3304,7 +3382,9 @@ impl PlaybackSession {
             adec.flush_buffers();
         }
         if let Some(ref mut ext) = self.external_audio {
-            let _ = ext.seek_ms(target_ms);
+            let ext_target = (target_ms as i64 - audio_delay_ms).max(0) as u64;
+            let _ = ext.seek_ms(ext_target);
+            self.last_demuxed_audio_pts_ms = Some(ext_target);
         }
         self.eof_reached = false;
 
@@ -3538,7 +3618,9 @@ impl PlaybackSession {
         if self.external_audio.is_some() {
             if actual_landed_pts != target_ms {
                 if let Some(ref mut ext) = self.external_audio {
-                    let _ = ext.seek_ms(actual_landed_pts);
+                    let ext_target = (actual_landed_pts as i64 - audio_delay_ms).max(0) as u64;
+                    let _ = ext.seek_ms(ext_target);
+                    self.last_demuxed_audio_pts_ms = Some(ext_target);
                 }
             }
             self.preroll_external_audio(
@@ -4087,6 +4169,7 @@ pub fn run_playback_worker_with_hw_and_dirs(
         },
         clock,
         running,
+        Arc::new(AtomicBool::new(false)),
         user_dirs,
         hwdec_override,
     );
@@ -4106,6 +4189,35 @@ pub fn run_playback_worker_planar_with_hw_and_dirs(
     user_dirs: Option<UserDirs>,
     hwdec_override: Option<HwdecConfig>,
 ) {
+    run_playback_worker_planar_with_hw_dirs_and_cancel(
+        command_rx,
+        audio_tx,
+        event_tx,
+        exchange,
+        video_ring,
+        clock,
+        running,
+        Arc::new(AtomicBool::new(false)),
+        user_dirs,
+        hwdec_override,
+    );
+}
+
+/// Runs the background planar playback worker loop with an explicit UI-shared stream cancellation
+/// trigger wired directly into FFmpeg's `AVIOInterruptCB` alongside `running`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_playback_worker_planar_with_hw_dirs_and_cancel(
+    command_rx: Receiver<PlayerCommand>,
+    audio_tx: Sender<AudioWorkerCommand>,
+    event_tx: Sender<UiEvent>,
+    exchange: Arc<TripleBufferSnapshotExchange>,
+    video_ring: Arc<SpscRingBuffer<VideoFramePlanar, VIDEO_RING_CAPACITY>>,
+    clock: Arc<MasterClock>,
+    running: Arc<AtomicBool>,
+    ui_stream_cancel: Arc<AtomicBool>,
+    user_dirs: Option<UserDirs>,
+    hwdec_override: Option<HwdecConfig>,
+) {
     run_playback_worker_core(
         command_rx,
         audio_tx,
@@ -4118,6 +4230,7 @@ pub fn run_playback_worker_planar_with_hw_and_dirs(
         },
         clock,
         running,
+        ui_stream_cancel,
         user_dirs,
         hwdec_override,
     );
@@ -4132,6 +4245,7 @@ fn run_playback_worker_core(
     mut video_sink: WorkerVideoSink,
     clock: Arc<MasterClock>,
     running: Arc<AtomicBool>,
+    ui_stream_cancel: Arc<AtomicBool>,
     user_dirs: Option<UserDirs>,
     hwdec_override: Option<HwdecConfig>,
 ) {
@@ -4204,6 +4318,8 @@ fn run_playback_worker_core(
     }
 
     let mut last_announced_poll_state: Option<PollStatePayload> = None;
+    let mut cached_shared_playlist: Option<PlaylistStatePayload> = None;
+    let cached_local_nat_mapping = Arc::new(AtomicU8::new(0));
 
     let mut session: Option<PlaybackSession> = None;
     let mut current_file_path: Option<PathBuf> = None;
@@ -4257,6 +4373,7 @@ fn run_playback_worker_core(
     let mut current_audio_generation: u64 = 0;
     let mut stream_cancel_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let mut pending_relay_addr: Option<String> = None;
+    let mut active_relay_addr: Option<String> = None;
     let mut active_relay_room: Option<String> = None;
     let mut last_relay_register_sent = Instant::now();
     let relay_fallback_requested = Arc::new(AtomicBool::new(false));
@@ -4292,6 +4409,10 @@ fn run_playback_worker_core(
                     // Cancel any prior in-flight or active network stream before opening the next target.
                     stream_cancel_flag.store(true, Ordering::Release);
                     stream_cancel_flag = Arc::new(AtomicBool::new(false));
+                    // Clear the UI-shared cancel trigger for this newly dequeued open (unless shutting down).
+                    if running.load(Ordering::Acquire) {
+                        ui_stream_cancel.store(false, Ordering::Release);
+                    }
 
                     current_audio_generation = current_audio_generation.wrapping_add(1);
                     let _ = audio_tx.send(AudioWorkerCommand::Reset);
@@ -4307,13 +4428,20 @@ fn run_playback_worker_core(
                             Some(Err(CoreError::from(err)))
                         } else {
                             let cancel = Arc::clone(&stream_cancel_flag);
+                            let shared_cancel = Arc::clone(&ui_stream_cancel);
+                            let run_flag = Arc::clone(&running);
                             let open_url_str = path_str.clone();
                             let (open_tx, open_rx) = channel();
                             match thread::Builder::new()
                                 .name("syncverse-stream-open".to_string())
                                 .spawn(move || {
-                                    let res = UniversalDemuxer::open_url(&open_url_str, cancel)
-                                        .map_err(CoreError::from);
+                                    let res = UniversalDemuxer::open_url_with_interrupts(
+                                        &open_url_str,
+                                        cancel,
+                                        Some(shared_cancel),
+                                        Some(run_flag),
+                                    )
+                                    .map_err(CoreError::from);
                                     let _ = open_tx.send(res);
                                 }) {
                                 Ok(_) => {
@@ -4762,6 +4890,9 @@ fn run_playback_worker_core(
                             if is_muted {
                                 initial_flags |= SNAPSHOT_FLAG_MUTED;
                             }
+                            if is_live {
+                                initial_flags |= SNAPSHOT_FLAG_LIVE_STREAM;
+                            }
                             let snap = PlayerUiSnapshot {
                                 monotonic_timestamp: worker_start.elapsed().as_nanos() as u64,
                                 media_position_pts: initial_pos_ms.saturating_mul(1_000_000),
@@ -4803,6 +4934,14 @@ fn run_playback_worker_core(
                             auto_paused_for_buffering = false;
                             video_ring_starved_since = None;
                             is_video_buffering = false;
+                            media_is_audio_only = false;
+                            let _ = audio_tx.send(AudioWorkerCommand::SetVisualizerEnabled(
+                                user_visualizer_enabled,
+                            ));
+                            let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                                active_label: None,
+                                discovered: Vec::new(),
+                            });
                             clock.set_state(Instant::now(), PlaybackState::Paused);
                             clock.seek_to(0.0, Instant::now());
                             let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
@@ -5148,11 +5287,19 @@ fn run_playback_worker_core(
                     // Drop active session, decoder contexts, file handles, and pooled RGBA frames
                     // immediately so stopping a high-resolution video frees memory right away.
                     session = None;
+                    media_is_audio_only = false;
+                    let _ = audio_tx.send(AudioWorkerCommand::SetVisualizerEnabled(
+                        user_visualizer_enabled,
+                    ));
                     video_sink.clear_overflow();
                     video_sink.clear_bitmap_subtitle(&event_tx);
                     last_emitted_secondary_cues.clear();
                     let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
                     let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
+                    let _ = event_tx.send(UiEvent::ExternalAudioChanged {
+                        active_label: None,
+                        discovered: Vec::new(),
+                    });
                     current_file_path = None;
                     current_file_name = None;
                     current_file_size = 0;
@@ -5185,7 +5332,8 @@ fn run_playback_worker_core(
                         & !(0xFF
                             | SNAPSHOT_FLAG_LOCAL_READY
                             | SNAPSHOT_FLAG_LOOP_ENABLED
-                            | SNAPSHOT_FLAG_GATE_BLOCKED))
+                            | SNAPSHOT_FLAG_GATE_BLOCKED
+                            | SNAPSHOT_FLAG_LIVE_STREAM))
                         | PLAYBACK_STATE_PAUSED;
                     last_published_snapshot = snap;
                     exchange.publish(snap);
@@ -5215,6 +5363,13 @@ fn run_playback_worker_core(
                     );
                 }
                 PlayerCommand::Seek(target_ms) => {
+                    if session.as_ref().is_some_and(|s| s.is_live_stream) {
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: "Seeking is not available on live streams".to_string(),
+                            timestamp: Instant::now(),
+                        });
+                        continue;
+                    }
                     auto_paused_for_buffering = false;
                     let was_playing = clock.is_playing();
                     video_ring_starved_since = None;
@@ -5435,13 +5590,15 @@ fn run_playback_worker_core(
                     if let Some(ref mut sess) = session {
                         let now = Instant::now();
                         let current_pts = clock.current_pts(now).max(0.0) as u64;
-                        match sess.load_external_audio(&ext_path, current_pts) {
+                        match sess.load_external_audio(&ext_path, current_pts, audio_delay_ms) {
                             Ok(label) => {
                                 current_audio_generation = current_audio_generation.wrapping_add(1);
                                 last_audio_format = (0, 0);
                                 let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                 let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
-                                let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(1.0));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                    sess.active_audio_replay_gain(replay_gain_mode),
+                                ));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
                                 let _ = audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
@@ -5535,7 +5692,14 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::SelectSubtitleTrack(track_index) => {
                     if let Some(ref mut sess) = session {
+                        let had_sec = sess.selected_secondary_subtitle_track_index;
                         let (idx, name) = sess.select_subtitle_track(track_index);
+                        if had_sec.is_some() && sess.selected_secondary_subtitle_track_index.is_none()
+                        {
+                            last_emitted_secondary_cues.clear();
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
+                        }
                         let cur_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
                         sess.backfill_selected_subtitle_non_disruptive(cur_pts, None);
                         let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
@@ -5598,7 +5762,14 @@ fn run_playback_worker_core(
                 }
                 PlayerCommand::CycleSubtitleTrack => {
                     if let Some(ref mut sess) = session {
+                        let had_sec = sess.selected_secondary_subtitle_track_index;
                         let (next_idx, name) = sess.cycle_subtitle_track();
+                        if had_sec.is_some() && sess.selected_secondary_subtitle_track_index.is_none()
+                        {
+                            last_emitted_secondary_cues.clear();
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleTrackChanged(None));
+                            let _ = event_tx.send(UiEvent::SecondarySubtitleCues(Vec::new()));
+                        }
                         let cur_pts = clock.current_pts(Instant::now()).max(0.0) as u64;
                         sess.backfill_selected_subtitle_non_disruptive(cur_pts, None);
                         let ui_tracks = to_ui_subtitle_tracks(&sess.available_subtitle_tracks);
@@ -6542,9 +6713,18 @@ fn run_playback_worker_core(
 
                     match SlashCommandParser::parse(&text, Some(media_ms)) {
                         Ok(ParsedSlashCommand::Seek { target_pts_ms }) => {
+                            if session.as_ref().is_some_and(|s| s.is_live_stream) {
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: "Seeking is not available on live streams".to_string(),
+                                    timestamp: now,
+                                });
+                                continue;
+                            }
                             auto_paused_for_buffering = false;
-                            let duration = session.as_ref().map(|s| s.duration_ms).unwrap_or(u64::MAX);
-                            let bounded_target = target_pts_ms.min(duration);
+                            let bounded_target = match session.as_ref().map(|s| s.duration_ms) {
+                                Some(dur) if dur > 0 => target_pts_ms.min(dur),
+                                _ => target_pts_ms,
+                            };
                             let was_playing = clock.is_playing();
                             video_ring_starved_since = None;
                             is_video_buffering = false;
@@ -6861,6 +7041,14 @@ fn run_playback_worker_core(
                             }
                         }
                         Ok(parsed @ ParsedSlashCommand::Clip { .. }) => {
+                            if session.as_ref().is_some_and(|s| s.is_live_stream) {
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: "❌ Clip export is not available on live streams"
+                                        .to_string(),
+                                    timestamp: now,
+                                });
+                                continue;
+                            }
                             let _ = chat_store
                                 .dispatcher_mut()
                                 .dispatch_parsed(&parsed, Some(media_ms));
@@ -7084,6 +7272,7 @@ fn run_playback_worker_core(
                                 lan_announcer: LanRoomAnnouncer::new().ok(),
                             };
                             active_relay_room = Some(room_for_relay.clone());
+                            active_relay_addr = relay_for_room.clone();
                             relay_fallback_requested.store(false, Ordering::Release);
                             schedule_relay_configuration(
                                 relay_for_room.as_deref(),
@@ -7194,6 +7383,7 @@ fn run_playback_worker_core(
                                     last_pll_update: now,
                                 };
                                 active_relay_room = Some(room_for_relay.clone());
+                                active_relay_addr = relay_for_room.clone();
                                 relay_fallback_requested.store(false, Ordering::Release);
                                 schedule_relay_configuration(
                                     relay_for_room.as_deref(),
@@ -7299,7 +7489,10 @@ fn run_playback_worker_core(
                     relay_dns_gen = relay_dns_gen.wrapping_add(1);
                     relay_dns_in_flight = false;
                     pending_relay_addr = None;
+                    active_relay_addr = None;
                     active_relay_room = None;
+                    cached_shared_playlist = None;
+                    last_announced_poll_state = None;
                     relay_fallback_requested.store(false, Ordering::Release);
                     match &mut party_role {
                         WatchPartyRole::Client { client, .. } => {
@@ -7366,6 +7559,21 @@ fn run_playback_worker_core(
                     auto_paused_for_buffering = false;
                     let now = Instant::now();
                     if let Some(ref mut sess) = session {
+                        if sess.is_live_stream {
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: "Frame stepping is not available on live streams".to_string(),
+                                timestamp: now,
+                            });
+                            continue;
+                        }
+                        if sess.video_track_id.is_none() {
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: "Frame stepping is not available for audio-only media"
+                                    .to_string(),
+                                timestamp: now,
+                            });
+                            continue;
+                        }
                         let role = match &party_role {
                             WatchPartyRole::Host { .. } => StepRole::Host,
                             WatchPartyRole::Client { .. } => StepRole::Client,
@@ -7450,6 +7658,12 @@ fn run_playback_worker_core(
                                         current_audio_generation.wrapping_add(1);
                                     let _ = audio_tx.send(AudioWorkerCommand::Reset);
                                     let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                    if let Some(ref mut ext) = sess.external_audio {
+                                        let ext_target =
+                                            (landed_pts as i64 - audio_delay_ms).max(0) as u64;
+                                        let _ = ext.seek_ms(ext_target);
+                                        sess.last_demuxed_audio_pts_ms = Some(ext_target);
+                                    }
                                     let active_sub = sess
                                         .selected_subtitle_track_index
                                         .and_then(|idx| sess.available_subtitle_tracks.get(idx));
@@ -7568,6 +7782,11 @@ fn run_playback_worker_core(
                     ratio,
                     makeup_gain_db,
                 } => {
+                    let sr = if last_audio_format.0 > 0 {
+                        last_audio_format.0.clamp(8_000, 384_000)
+                    } else {
+                        48_000
+                    };
                     let comp = if enabled {
                         Some(syncverse_codecs::audio::AudioDynamicsCompressor::new(
                             threshold_db,
@@ -7575,7 +7794,7 @@ fn run_playback_worker_core(
                             10.0,
                             100.0,
                             makeup_gain_db,
-                            48000,
+                            sr,
                         ))
                     } else {
                         None
@@ -7689,6 +7908,18 @@ fn run_playback_worker_core(
                     end_ms,
                     frame_accurate,
                 } => {
+                    if session.as_ref().is_some_and(|s| s.is_live_stream) {
+                        let _ = event_tx.send(UiEvent::ClipExportFinished {
+                            output_path: None,
+                            error: Some("clip export is not available on live streams".to_string()),
+                            cancelled: false,
+                        });
+                        let _ = event_tx.send(UiEvent::HudNotification {
+                            text: "❌ Clip export is not available on live streams".to_string(),
+                            timestamp: Instant::now(),
+                        });
+                        continue;
+                    }
                     let already_running = active_clip_export
                         .as_ref()
                         .is_some_and(|e| e.in_flight.load(Ordering::Acquire));
@@ -7782,6 +8013,7 @@ fn run_playback_worker_core(
                 PlayerCommand::DetectPublicAddress => {
                     let tx = event_tx.clone();
                     let existing_mux = nat_mux.clone();
+                    let nat_cache = Arc::clone(&cached_local_nat_mapping);
                     thread::spawn(move || {
                         // When probing before hosting/joining, bind a temporary socket (trying
                         // the default host port first, falling back to ephemeral 0.0.0.0:0) AND
@@ -7802,6 +8034,13 @@ fn run_playback_worker_core(
                             },
                         };
                         let r = mux.detect_named(&DEFAULT_STUN_SERVERS, &StunConfig::default());
+                        let mapping_code: u8 = match r.mapping {
+                            NatMapping::Unknown => 0,
+                            NatMapping::Open => 1,
+                            NatMapping::EndpointIndependent => 2,
+                            NatMapping::Symmetric => 3,
+                        };
+                        nat_cache.store(mapping_code, Ordering::Release);
                         let kind = match r.mapping {
                             NatMapping::Open => NatKind::Open,
                             NatMapping::EndpointIndependent => NatKind::EndpointIndependent,
@@ -7874,6 +8113,7 @@ fn run_playback_worker_core(
                     pending_relay_addr = normalized.clone();
                     if let Some(room) = active_relay_room.clone() {
                         if party_role.is_active() {
+                            active_relay_addr = normalized.clone();
                             schedule_relay_configuration(
                                 normalized.as_deref(),
                                 &room,
@@ -7924,6 +8164,7 @@ fn run_playback_worker_core(
                             active_index: active_index.min(u32::MAX as usize) as u32,
                             items: shared_items,
                         };
+                        cached_shared_playlist = Some(payload.clone());
                         server.set_shared_playlist(Some(payload));
                         let _ = server.broadcast_playlist_state();
                     }
@@ -7998,6 +8239,7 @@ fn run_playback_worker_core(
                                 last_pll_update: now,
                             };
                             active_relay_room = Some(room_for_relay.clone());
+                            active_relay_addr = dns_res.relay_addr.clone();
                             relay_fallback_requested.store(false, Ordering::Release);
                             schedule_relay_configuration(
                                 dns_res.relay_addr.as_deref(),
@@ -8177,8 +8419,19 @@ fn run_playback_worker_core(
                     }
                 }
 
-                // Demux new packets from primary container (video + all subtitles, plus audio if single demuxer)
+                // Demux new packets from primary container (video + all subtitles, plus audio if single demuxer).
+                // For audio-only containers without external audio, gate entry whenever audio is already
+                // > 500ms ahead of MasterClock so `did_work` stays `false` and the worker sleeps cleanly
+                // instead of racing through an entire MP3/FLAC/Opus/WAV in milliseconds.
+                let audio_only_ahead = sess.video_track_id.is_none()
+                    && sess.external_audio.is_none()
+                    && sess.last_demuxed_audio_pts_ms.is_some_and(|last_pts| {
+                        let effective_last = (last_pts as i64 + audio_delay_ms).max(0) as f64;
+                        effective_last > clock.current_pts(Instant::now()) + 500.0
+                    });
+                let mut stream_dropped_reason: Option<String> = None;
                 if !sess.eof_reached
+                    && !audio_only_ahead
                     && sess.pending_video_packets.len() < 64
                     && sess.unsent_video_packet.is_none()
                     && video_decoded_this_iter < MAX_VIDEO_DECODE_PER_ITER
@@ -8269,7 +8522,9 @@ fn run_playback_worker_core(
 
                                 if sess.video_track_id.is_none() {
                                     let now_pts = clock.current_pts(Instant::now());
-                                    if (pkt_pts_ms as f64) > now_pts + 500.0 {
+                                    let effective_pkt =
+                                        (pkt_pts_ms as i64 + audio_delay_ms).max(0) as f64;
+                                    if effective_pkt > now_pts + 500.0 {
                                         break;
                                     }
                                 }
@@ -8281,7 +8536,49 @@ fn run_playback_worker_core(
                                 }
                             }
                             Ok(None) => {
+                                if sess.is_live_stream
+                                    && !stream_cancel_flag.load(Ordering::Acquire)
+                                    && !ui_stream_cancel.load(Ordering::Acquire)
+                                    && running.load(Ordering::Acquire)
+                                {
+                                    stream_dropped_reason =
+                                        Some("live stream ended unexpectedly".to_string());
+                                    break;
+                                }
                                 sess.eof_reached = true;
+                                if sess.external_audio.is_none() {
+                                    if let Some(ref mut adec) = sess.audio_decoder {
+                                        if let Ok(flushed_frames) = adec.flush() {
+                                            for pcm in flushed_frames {
+                                                if !pcm.samples.is_empty() {
+                                                    sess.last_demuxed_audio_pts_ms =
+                                                        Some(pcm.pts_ms);
+                                                    if pcm.sample_rate > 0
+                                                        && pcm.channels > 0
+                                                        && (pcm.sample_rate, pcm.channels)
+                                                            != last_audio_format
+                                                    {
+                                                        last_audio_format =
+                                                            (pcm.sample_rate, pcm.channels);
+                                                        let _ = audio_tx.send(
+                                                            AudioWorkerCommand::ConfigureFormat {
+                                                                sample_rate: pcm.sample_rate,
+                                                                channels: pcm.channels,
+                                                            },
+                                                        );
+                                                    }
+                                                    let _ = audio_tx.send(
+                                                        AudioWorkerCommand::TimestampedSamples {
+                                                            pts_ms: pcm.pts_ms,
+                                                            samples: pcm.samples,
+                                                            generation: current_audio_generation,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(ref mut vdec) = sess.video_decoder {
                                     if !sess.video_eof_sent {
                                         let _ = vdec.send_eof();
@@ -8346,12 +8643,21 @@ fn run_playback_worker_core(
                                 }
                                 break;
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                if sess.is_network_stream
+                                    && !stream_cancel_flag.load(Ordering::Acquire)
+                                    && !ui_stream_cancel.load(Ordering::Acquire)
+                                    && running.load(Ordering::Acquire)
+                                {
+                                    stream_dropped_reason = Some(err.to_string());
+                                }
+                                break;
+                            }
                         }
                     }
                 }
                 // Stream frames from active external audio sidecar track synchronized to MasterClock
-                if sess.external_audio.is_some() {
+                if sess.external_audio.is_some() && stream_dropped_reason.is_none() {
                     let clock_pts_ms = clock.current_pts(Instant::now());
                     if sess.pump_external_audio(
                         clock_pts_ms,
@@ -8361,6 +8667,194 @@ fn run_playback_worker_core(
                         &mut last_audio_format,
                     ) {
                         did_work = true;
+                    }
+                }
+
+                // Mid-stream drop recovery for network/live streams: pause MasterClock, emit HUD
+                // reconnect toast, run bounded backoff reconnect (max 3 attempts), and never emit
+                // PlaybackEofReached on a dropped live stream.
+                if let Some(_drop_reason) = stream_dropped_reason {
+                    if let Some(reconnect_url) = sess.stream_url.clone() {
+                        let was_playing = clock.is_playing();
+                        let was_live = sess.is_live_stream;
+                        let resume_pts_ms = clock.current_pts(Instant::now()).max(0.0) as u64;
+                        clock.set_state(Instant::now(), PlaybackState::Paused);
+                        let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                        video_ring_starved_since = None;
+                        is_video_buffering = false;
+
+                        const MAX_RECONNECT_ATTEMPTS: usize = 3;
+                        let backoff_ms: [u64; MAX_RECONNECT_ATTEMPTS] = [500, 1000, 2000];
+                        let mut reconnected: Option<PlaybackSession> = None;
+                        let mut aborted = false;
+
+                        for (idx, delay_ms) in backoff_ms.iter().enumerate() {
+                            let attempt = idx + 1;
+                            let _ = event_tx.send(UiEvent::HudNotification {
+                                text: format!(
+                                    "🔄 Stream interrupted — reconnecting ({attempt}/{MAX_RECONNECT_ATTEMPTS})..."
+                                ),
+                                timestamp: Instant::now(),
+                            });
+
+                            // Interruptible backoff wait so Stop / OpenFile / shutdown abort immediately.
+                            let deadline = Instant::now() + Duration::from_millis(*delay_ms);
+                            while Instant::now() < deadline {
+                                if !running.load(Ordering::Acquire)
+                                    || stream_cancel_flag.load(Ordering::Acquire)
+                                    || ui_stream_cancel.load(Ordering::Acquire)
+                                {
+                                    aborted = true;
+                                    break;
+                                }
+                                while let Ok(next_cmd) = command_rx.try_recv() {
+                                    let interrupts = matches!(
+                                        next_cmd,
+                                        PlayerCommand::Stop | PlayerCommand::OpenFile(_)
+                                    );
+                                    deferred_commands.push_back(next_cmd);
+                                    if interrupts {
+                                        stream_cancel_flag.store(true, Ordering::Release);
+                                        aborted = true;
+                                    }
+                                }
+                                if aborted {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                            if aborted {
+                                break;
+                            }
+
+                            let attempt_cancel = Arc::clone(&stream_cancel_flag);
+                            let attempt_shared = Arc::clone(&ui_stream_cancel);
+                            let attempt_running = Arc::clone(&running);
+                            let url_owned = reconnect_url.clone();
+                            let (rc_tx, rc_rx) = channel();
+                            if thread::Builder::new()
+                                .name("syncverse-stream-reconnect".to_string())
+                                .spawn(move || {
+                                    let res = UniversalDemuxer::open_url_with_interrupts(
+                                        &url_owned,
+                                        attempt_cancel,
+                                        Some(attempt_shared),
+                                        Some(attempt_running),
+                                    )
+                                    .map_err(CoreError::from);
+                                    let _ = rc_tx.send(res);
+                                })
+                                .is_ok()
+                            {
+                                let mut demux_res: Option<Result<UniversalDemuxer, CoreError>> =
+                                    None;
+                                loop {
+                                    if !running.load(Ordering::Acquire)
+                                        || stream_cancel_flag.load(Ordering::Acquire)
+                                        || ui_stream_cancel.load(Ordering::Acquire)
+                                    {
+                                        stream_cancel_flag.store(true, Ordering::Release);
+                                        aborted = true;
+                                        break;
+                                    }
+                                    while let Ok(next_cmd) = command_rx.try_recv() {
+                                        let interrupts = matches!(
+                                            next_cmd,
+                                            PlayerCommand::Stop | PlayerCommand::OpenFile(_)
+                                        );
+                                        deferred_commands.push_back(next_cmd);
+                                        if interrupts {
+                                            stream_cancel_flag.store(true, Ordering::Release);
+                                            aborted = true;
+                                        }
+                                    }
+                                    if aborted {
+                                        break;
+                                    }
+                                    match rc_rx.recv_timeout(Duration::from_millis(20)) {
+                                        Ok(res) => {
+                                            demux_res = Some(res);
+                                            break;
+                                        }
+                                        Err(RecvTimeoutError::Timeout) => {}
+                                        Err(RecvTimeoutError::Disconnected) => break,
+                                    }
+                                }
+                                if aborted {
+                                    break;
+                                }
+                                if let Some(Ok(demuxer)) = demux_res {
+                                    let path_buf = PathBuf::from(&reconnect_url);
+                                    if let Ok(mut new_sess) = PlaybackSession::from_demuxer(
+                                        demuxer,
+                                        &path_buf,
+                                        true,
+                                        &hwdec_config,
+                                        &preferred_audio_langs,
+                                        &preferred_sub_langs,
+                                    ) {
+                                        new_sess.audio_output_mode = audio_output_mode;
+                                        new_sess.preserve_native_sample_rate =
+                                            preserve_native_sample_rate;
+                                        new_sess.apply_audio_decoder_settings();
+                                        reconnected = Some(new_sess);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !aborted {
+                            if let Some(mut new_sess) = reconnected {
+                                current_audio_generation = current_audio_generation.wrapping_add(1);
+                                let _ = audio_tx.send(AudioWorkerCommand::Reset);
+                                let _ = audio_tx.send(AudioWorkerCommand::SetVolume(volume));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetMuted(is_muted));
+                                let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
+                                let _ =
+                                    audio_tx.send(AudioWorkerCommand::SetAudioDelay(audio_delay_ms));
+                                video_sink.clear_overflow();
+                                if !was_live && !new_sess.is_live_stream && resume_pts_ms > 0 {
+                                    let _ = perform_session_seek(
+                                        &mut new_sess,
+                                        resume_pts_ms,
+                                        was_playing,
+                                        &clock,
+                                        &mut video_sink,
+                                        &audio_tx,
+                                        &mut current_audio_generation,
+                                        audio_delay_ms,
+                                        subtitle_delay_ms,
+                                        &event_tx,
+                                        &exchange,
+                                        &mut last_published_snapshot,
+                                        Some(&command_rx),
+                                        Some(&mut deferred_commands),
+                                        Some(&running),
+                                    );
+                                } else if was_playing {
+                                    let rc_now = Instant::now();
+                                    clock.set_state(rc_now, PlaybackState::Playing);
+                                    let _ = audio_tx.send(AudioWorkerCommand::Resume);
+                                }
+                                *sess = new_sess;
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: "✅ Stream reconnected".to_string(),
+                                    timestamp: Instant::now(),
+                                });
+                            } else {
+                                // Exhausted bounded reconnect budget: stay paused cleanly without
+                                // setting `eof_reached = true` on a live stream (no false playlist advance).
+                                if !was_live {
+                                    sess.eof_reached = true;
+                                }
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: "❌ Stream connection lost after 3 reconnect attempts"
+                                        .to_string(),
+                                    timestamp: Instant::now(),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -8394,9 +8888,32 @@ fn run_playback_worker_core(
                 // Poll incoming UDP datagrams
                 while let Ok(Some((pkt, sender_addr))) = server.poll_and_process() {
                     did_work = true;
-                    client_names
-                        .entry(sender_addr)
-                        .or_insert_with(|| format!("Peer-{}", sender_addr.port()));
+                    if server.clients().contains_key(&sender_addr) {
+                        match &pkt.payload {
+                            PacketPayload::PeerStatus(status) if !status.username.is_empty() => {
+                                client_names.insert(sender_addr, status.username.clone());
+                            }
+                            PacketPayload::Hello(hello) if !hello.username.is_empty() => {
+                                client_names.insert(sender_addr, hello.username.clone());
+                            }
+                            PacketPayload::ChatMessage(msg) => {
+                                let rec = ChatRecord::from_chat_message(msg);
+                                if !rec.sender_name.is_empty()
+                                    && (!client_names.contains_key(&sender_addr)
+                                        || client_names
+                                            .get(&sender_addr)
+                                            .is_some_and(|s| s.starts_with("Peer-")))
+                                {
+                                    client_names.insert(sender_addr, rec.sender_name);
+                                }
+                            }
+                            _ => {
+                                client_names
+                                    .entry(sender_addr)
+                                    .or_insert_with(|| format!("Peer-{}", sender_addr.port()));
+                            }
+                        }
+                    }
                     if matches!(
                         pkt.payload,
                         PacketPayload::PeerStatus(ref status) if status.has_media && status.is_ready
@@ -8423,6 +8940,9 @@ fn run_playback_worker_core(
                     match ctrl.action {
                         PeerControlAction::Seek => {
                             auto_paused_for_buffering = false;
+                            server.reset_barrier();
+                            *pending_commit_unpause_ms = None;
+                            *barrier_committed = false;
                             let was_playing = clock.is_playing();
                             video_ring_starved_since = None;
                             is_video_buffering = false;
@@ -8589,13 +9109,6 @@ fn run_playback_worker_core(
                     } else {
                         None
                     };
-                    for addr in server.clients().keys() {
-                        if !client_names.contains_key(addr)
-                            || client_names.get(addr).map(|s| s.starts_with("Peer-")).unwrap_or(false)
-                        {
-                            client_names.insert(*addr, rec.sender_name.clone());
-                        }
-                    }
                     let tally_wall = rec.wall_timestamp_utc_ms;
                     let tally_media = rec.media_timestamp_ms;
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
@@ -8643,6 +9156,7 @@ fn run_playback_worker_core(
                     );
                     let _ = event_tx.send(UiEvent::NewChatRecord(rec));
                 }
+                client_names.retain(|addr, _| server.clients().contains_key(addr));
 
                 // Auto-pause on peer buffering and barrier auto-resume once buffering clears
                 if clock.is_playing() {
@@ -8946,6 +9460,9 @@ fn run_playback_worker_core(
                     timeline: MigrationTimelineSnapshot,
                     now_conn: Instant,
                     current_pts: u64,
+                    relay_route: Option<(SocketAddr, [u8; 16])>,
+                    relay_active: bool,
+                    relay_addr_raw: Option<String>,
                 }
                 let mut pending_host_promotion: Option<PendingHostPromotion> = None;
                 for ev in client.poll_connection_events() {
@@ -9069,13 +9586,20 @@ fn run_playback_worker_core(
                                         .map(|rs| rs.seq)
                                         .unwrap_or(0),
                                 };
+                                let local_nat_mapping =
+                                    match cached_local_nat_mapping.load(Ordering::Acquire) {
+                                        1 => NatMapping::Open,
+                                        2 => NatMapping::EndpointIndependent,
+                                        3 => NatMapping::Symmetric,
+                                        _ => NatMapping::Unknown,
+                                    };
                                 match evaluate_host_lost_migration_with_metrics(
                                     client.client_id(),
                                     local_username,
                                     client.local_addr().ok(),
                                     session.is_some(),
                                     client.median_rtt_ms(),
-                                    NatMapping::Unknown,
+                                    local_nat_mapping,
                                     client.peer_statuses(),
                                     client.host_epoch(),
                                     timeline,
@@ -9097,6 +9621,9 @@ fn run_playback_worker_core(
                                             timeline,
                                             now_conn,
                                             current_pts,
+                                            relay_route: nat_mux.as_ref().and_then(|m| m.relay()),
+                                            relay_active: client.is_relay_active(),
+                                            relay_addr_raw: active_relay_addr.clone(),
                                         });
                                         break;
                                     }
@@ -9194,22 +9721,24 @@ fn run_playback_worker_core(
                                     state: PartyConnectionState::Connecting,
                                 });
                             } else {
-                                let reason = match client.last_hello_reject_status() {
-                                    Some(HelloStatus::Banned) => PartyFailReason::Banned,
-                                    Some(HelloStatus::RoomLocked) => PartyFailReason::RoomLocked,
-                                    _ => match r {
-                                        ConnectFailReason::Timeout => {
-                                            PartyFailReason::HandshakeTimeout
-                                        }
-                                        ConnectFailReason::AuthFailed => {
-                                            PartyFailReason::AuthFailed
-                                        }
-                                        ConnectFailReason::HostFull => PartyFailReason::HostFull,
-                                        ConnectFailReason::VersionUnsupported => {
-                                            PartyFailReason::VersionUnsupported
-                                        }
-                                        ConnectFailReason::HostLost => PartyFailReason::HostLost,
+                                let reason = match r {
+                                    ConnectFailReason::Banned => PartyFailReason::Banned,
+                                    ConnectFailReason::RoomLocked => PartyFailReason::RoomLocked,
+                                    ConnectFailReason::Timeout => match client.last_hello_reject_status() {
+                                        Some(HelloStatus::Banned) => PartyFailReason::Banned,
+                                        Some(HelloStatus::RoomLocked) => PartyFailReason::RoomLocked,
+                                        _ => PartyFailReason::HandshakeTimeout,
                                     },
+                                    ConnectFailReason::AuthFailed => PartyFailReason::AuthFailed,
+                                    ConnectFailReason::HostFull => PartyFailReason::HostFull,
+                                    ConnectFailReason::VersionUnsupported => {
+                                        match client.last_hello_reject_status() {
+                                            Some(HelloStatus::Banned) => PartyFailReason::Banned,
+                                            Some(HelloStatus::RoomLocked) => PartyFailReason::RoomLocked,
+                                            _ => PartyFailReason::VersionUnsupported,
+                                        }
+                                    }
+                                    ConnectFailReason::HostLost => PartyFailReason::HostLost,
                                 };
                                 let fail_msg = format!("Watch party failed: {reason}");
                                 let _ = event_tx.send(UiEvent::HudNotification {
@@ -9283,63 +9812,75 @@ fn run_playback_worker_core(
                 // Check for voluntary HostHandoff (`0x0C`) broadcast by outgoing host
                 if pending_host_promotion.is_none() && !reset_party_to_none {
                     if let Some(handoff) = client.poll_host_handoff() {
-                        did_work = true;
-                        let handoff_speed = (handoff.target_speed_q16 as f64 / 65536.0).clamp(0.2, 4.0);
-                        let timeline = MigrationTimelineSnapshot {
-                            ref_media_pts_ms: handoff.ref_media_pts_ms,
-                            target_speed: handoff_speed,
-                            is_paused: handoff.is_paused,
-                            last_room_sequence: handoff.room_sequence,
-                        };
-                        if handoff.target_client_id == client.client_id() {
-                            pending_host_promotion = Some(PendingHostPromotion {
-                                client_local_port: client.local_addr().ok().map(|a| a.port()),
-                                fallback_host_port: handoff.target_addr.port(),
-                                room_name: room_name.clone(),
-                                local_username: local_username.clone(),
-                                crypto: crypto.clone(),
-                                timeline,
-                                now_conn,
-                                current_pts: handoff.ref_media_pts_ms,
-                            });
-                        } else {
-                            let new_host_name = client
-                                .peer_statuses()
-                                .get(&handoff.target_client_id)
-                                .map(|s| s.username.clone())
-                                .filter(|n| !n.is_empty())
-                                .unwrap_or_else(|| format!("Peer #{}", handoff.target_client_id));
-                            client.migrate_host(handoff.target_addr);
-                            *host_username = new_host_name.clone();
-                            client_connect_addr = handoff.target_addr.to_string();
-                            client_initial_connected_announced = false;
-                            *initial_sync_locked = false;
-                            nat_keepalive = nat_mux.as_ref().map(|mux| {
-                                mux.start_keepalive(handoff.target_addr, KEEPALIVE_INTERVAL)
-                            });
-                            let msg = format!(
-                                "👑 Host transferred to {new_host_name} ({}) — reconnecting...",
-                                handoff.target_addr
-                            );
-                            let _ = event_tx.send(UiEvent::HudNotification {
-                                text: msg.clone(),
-                                timestamp: now_conn,
-                            });
-                            let wall_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0);
-                            let rec = ChatRecord::new_text(
-                                wall_ms,
-                                handoff.ref_media_pts_ms,
-                                [0u8; 16],
-                                "System".to_string(),
-                                &msg,
-                            );
-                            let _ = event_tx.send(UiEvent::NewChatRecord(rec));
-                            let _ = event_tx.send(UiEvent::PartyConnectionState {
-                                state: PartyConnectionState::Connecting,
-                            });
+                        // Validate outgoing host_epoch to prevent stale or spoofed handoffs.
+                        if client
+                            .host_epoch()
+                            .is_some_and(|expected| handoff.host_epoch == expected)
+                        {
+                            did_work = true;
+                            let handoff_speed =
+                                (handoff.target_speed_q16 as f64 / 65536.0).clamp(0.2, 4.0);
+                            let timeline = MigrationTimelineSnapshot {
+                                ref_media_pts_ms: handoff.ref_media_pts_ms,
+                                target_speed: handoff_speed,
+                                is_paused: handoff.is_paused,
+                                last_room_sequence: handoff.room_sequence,
+                            };
+                            if handoff.target_client_id == client.client_id() {
+                                pending_host_promotion = Some(PendingHostPromotion {
+                                    client_local_port: client.local_addr().ok().map(|a| a.port()),
+                                    fallback_host_port: handoff.target_addr.port(),
+                                    room_name: room_name.clone(),
+                                    local_username: local_username.clone(),
+                                    crypto: crypto.clone(),
+                                    timeline,
+                                    now_conn,
+                                    current_pts: handoff.ref_media_pts_ms,
+                                    relay_route: nat_mux.as_ref().and_then(|m| m.relay()),
+                                    relay_active: client.is_relay_active(),
+                                    relay_addr_raw: active_relay_addr.clone(),
+                                });
+                            } else {
+                                let new_host_name = client
+                                    .peer_statuses()
+                                    .get(&handoff.target_client_id)
+                                    .map(|s| s.username.clone())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or_else(|| {
+                                        format!("Peer #{}", handoff.target_client_id)
+                                    });
+                                client.migrate_host(handoff.target_addr);
+                                *host_username = new_host_name.clone();
+                                client_connect_addr = handoff.target_addr.to_string();
+                                client_initial_connected_announced = false;
+                                *initial_sync_locked = false;
+                                nat_keepalive = nat_mux.as_ref().map(|mux| {
+                                    mux.start_keepalive(handoff.target_addr, KEEPALIVE_INTERVAL)
+                                });
+                                let msg = format!(
+                                    "👑 Host transferred to {new_host_name} ({}) — reconnecting...",
+                                    handoff.target_addr
+                                );
+                                let _ = event_tx.send(UiEvent::HudNotification {
+                                    text: msg.clone(),
+                                    timestamp: now_conn,
+                                });
+                                let wall_ms = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let rec = ChatRecord::new_text(
+                                    wall_ms,
+                                    handoff.ref_media_pts_ms,
+                                    [0u8; 16],
+                                    "System".to_string(),
+                                    &msg,
+                                );
+                                let _ = event_tx.send(UiEvent::NewChatRecord(rec));
+                                let _ = event_tx.send(UiEvent::PartyConnectionState {
+                                    state: PartyConnectionState::Connecting,
+                                });
+                            }
                         }
                     }
                 }
@@ -9364,6 +9905,12 @@ fn run_playback_worker_core(
                                 });
                             server.set_crypto(promo.crypto.clone());
                             server.seed_from_migration(&promo.timeline);
+                            if let Some(ref playlist) = cached_shared_playlist {
+                                server.set_shared_playlist(Some(playlist.clone()));
+                            }
+                            if let Some(ref poll) = last_announced_poll_state {
+                                server.set_active_poll(Some(poll.clone()));
+                            }
                             if let Ok(mux) = NatMux::from_socket(server.socket()) {
                                 server.set_datagram_interceptor(Some(Box::new(mux.interceptor())));
                                 nat_mux = Some(mux);
@@ -9401,6 +9948,10 @@ fn run_playback_worker_core(
                                     local_ready,
                                 ),
                             ]));
+                            last_emitted_host_locked = false;
+                            let _ = event_tx.send(UiEvent::HostLockChanged(false));
+                            last_emitted_room_locked = false;
+                            let _ = event_tx.send(UiEvent::RoomLockChanged(false));
                             let _ = event_tx.send(UiEvent::PartyConnectionState {
                                 state: PartyConnectionState::Connected,
                             });
@@ -9422,6 +9973,7 @@ fn run_playback_worker_core(
                             );
                             let _ = event_tx.send(UiEvent::NewChatRecord(rec));
 
+                            let room_for_relay = promo.room_name.clone();
                             party_role = WatchPartyRole::Host {
                                 server,
                                 _room: promo.room_name,
@@ -9443,6 +9995,34 @@ fn run_playback_worker_core(
                                     .max(promo.timeline.last_room_sequence.saturating_add(1)),
                                 lan_announcer: LanRoomAnnouncer::new().ok(),
                             };
+                            active_relay_room = Some(room_for_relay.clone());
+                            active_relay_addr = promo.relay_addr_raw.clone();
+                            if let Some((relay_sock, room_token)) = promo.relay_route {
+                                apply_resolved_relay(
+                                    relay_sock,
+                                    room_token,
+                                    &nat_mux,
+                                    &party_role,
+                                    &mut last_relay_register_sent,
+                                );
+                                if promo.relay_active {
+                                    if let WatchPartyRole::Host { ref mut server, .. } = party_role
+                                    {
+                                        server.set_relay_active(true);
+                                    }
+                                }
+                            } else if promo.relay_addr_raw.is_some() {
+                                schedule_relay_configuration(
+                                    promo.relay_addr_raw.as_deref(),
+                                    &room_for_relay,
+                                    &nat_mux,
+                                    &party_role,
+                                    &mut relay_dns_gen,
+                                    &mut relay_dns_in_flight,
+                                    &relay_dns_tx,
+                                    &mut last_relay_register_sent,
+                                );
+                            }
                             gate_blocked = false;
                             auto_paused_for_buffering = false;
                             if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
@@ -9532,7 +10112,11 @@ fn run_playback_worker_core(
                     host_peers_awaiting_new_file_ready.clear();
                     nat_keepalive = None;
                     nat_mux = None;
+                    pending_relay_addr = None;
+                    active_relay_addr = None;
                     active_relay_room = None;
+                    cached_shared_playlist = None;
+                    last_announced_poll_state = None;
                     relay_dns_gen = relay_dns_gen.wrapping_add(1);
                     relay_dns_in_flight = false;
                     relay_fallback_requested.store(false, Ordering::Release);
@@ -9697,6 +10281,7 @@ fn run_playback_worker_core(
                 // Process synchronized shared playlist queue (`0x0F`) updates from Host.
                 for playlist in client.poll_playlist_states() {
                     did_work = true;
+                    cached_shared_playlist = Some(playlist.clone());
                     let entries: Vec<(String, u64, bool)> = playlist
                         .items
                         .iter()
@@ -9799,11 +10384,17 @@ fn run_playback_worker_core(
                         let allow_play =
                             (session.is_some() || force_play) && !past_shorter_cut_eof;
 
-                        // Sync pause/play state without echoing back
+                        // Sync pause/play state without echoing back.
+                        // Wait for at least one accepted NTP sample before unpausing on late join
+                        // so initial playback does not flash ahead before clock calibration.
                         if (room_state.is_paused || !allow_play) && clock.is_playing() {
                             clock.set_state(now, PlaybackState::Paused);
                             let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                        } else if !room_state.is_paused && allow_play && !clock.is_playing() {
+                        } else if !room_state.is_paused
+                            && allow_play
+                            && client.ntp_accepted_count() >= 1
+                            && !clock.is_playing()
+                        {
                             clock.set_state(now, PlaybackState::Playing);
                             let _ = audio_tx.send(AudioWorkerCommand::Resume);
                         }
@@ -10007,20 +10598,35 @@ fn run_playback_worker_core(
             let dur_ms = session.as_ref().map(|s| s.duration_ms).unwrap_or(0);
             let mut is_playing = clock.is_playing();
 
-            // EOF handling: wait for buffered video frames to drain (and support duration_ms == 0
-            // streams via demuxer EOF + empty ring), while preventing WatchPartyRole::Client from
-            // independently looping or advancing the playlist.
-            let (demux_eof, has_video_track, video_drained) = match session.as_ref() {
-                Some(s) => (
-                    s.eof_reached,
-                    s.video_track_id.is_some(),
-                    video_sink.is_empty()
-                        && s.pending_video_packets.is_empty()
-                        && s.unsent_video_packet.is_none(),
-                ),
-                None => (false, false, true),
-            };
+            // EOF handling: wait for buffered video frames to drain (and for duration_ms == 0
+            // audio-only files, wait for queued audio_sink frames up to last_demuxed_audio_pts_ms
+            // to drain), never trigger PlaybackEofReached on live streams, and prevent
+            // WatchPartyRole::Client from independently looping or advancing the playlist.
+            let (demux_eof, has_video_track, video_drained, audio_only_drained, is_live_session) =
+                match session.as_ref() {
+                    Some(s) => {
+                        let audio_drained = s.video_track_id.is_some()
+                            || s.duration_ms > 0
+                            || s.last_demuxed_audio_pts_ms.is_none_or(|last_pts| {
+                                let effective_last =
+                                    (last_pts as i64 + audio_delay_ms).max(0) as f64;
+                                current_pts_ms >= effective_last + 50.0
+                            });
+                        (
+                            s.eof_reached,
+                            s.video_track_id.is_some(),
+                            video_sink.is_empty()
+                                && s.pending_video_packets.is_empty()
+                                && s.unsent_video_packet.is_none(),
+                            audio_drained,
+                            s.is_live_stream,
+                        )
+                    }
+                    None => (false, false, true, true, false),
+                };
             if session.is_some()
+                && !is_live_session
+                && audio_only_drained
                 && is_playback_eof_reached(
                     dur_ms,
                     current_pts_ms,
@@ -10297,6 +10903,9 @@ fn run_playback_worker_core(
             if is_loop_enabled {
                 playback_state_flags |= SNAPSHOT_FLAG_LOOP_ENABLED;
             }
+            if is_live_session {
+                playback_state_flags |= SNAPSHOT_FLAG_LIVE_STREAM;
+            }
 
             let snap = PlayerUiSnapshot {
                 monotonic_timestamp: worker_start.elapsed().as_nanos() as u64,
@@ -10456,6 +11065,7 @@ pub fn launch_desktop_player_app_with_hwdec(
     let (event_tx, event_rx) = channel::<UiEvent>();
     let audio_event_tx = event_tx.clone();
     let running = Arc::new(AtomicBool::new(true));
+    let stream_cancel = Arc::new(AtomicBool::new(false));
 
     // Spawn dedicated audio sink worker thread
     let audio_running = Arc::clone(&running);
@@ -10472,11 +11082,12 @@ pub fn launch_desktop_player_app_with_hwdec(
     let thread_video_ring = Arc::clone(&video_ring);
     let thread_clock = Arc::clone(&clock);
     let thread_running = Arc::clone(&running);
+    let thread_stream_cancel = Arc::clone(&stream_cancel);
 
     let worker_handle = thread::Builder::new()
         .name("syncverse-playback-worker".to_string())
         .spawn(move || {
-            run_playback_worker_planar_with_hw_and_dirs(
+            run_playback_worker_planar_with_hw_dirs_and_cancel(
                 command_rx,
                 audio_tx,
                 event_tx,
@@ -10484,6 +11095,7 @@ pub fn launch_desktop_player_app_with_hwdec(
                 thread_video_ring,
                 thread_clock,
                 thread_running,
+                thread_stream_cancel,
                 UserDirs::from_env().ok(),
                 hwdec,
             );
@@ -10491,17 +11103,20 @@ pub fn launch_desktop_player_app_with_hwdec(
         .map_err(|e| CoreError::Runtime(format!("Failed to spawn playback worker thread: {e}")))?;
 
     // Run native graphical player on main thread (blocks until window is closed)
-    let gui_res = syncverse_ui::run_desktop_player_planar(
+    let gui_res = syncverse_ui::run_desktop_player_planar_with_cancel(
         initial_file,
         exchange,
         video_ring,
         clock,
         command_tx,
         event_rx,
+        Arc::clone(&stream_cancel),
     );
 
-    // Stop background workers cleanly on exit
-    running.store(false, Ordering::Relaxed);
+    // Stop background workers cleanly on exit — raise stream cancel BEFORE joining worker_handle
+    // so any stalled FFmpeg HTTP/HLS/RTSP read aborts immediately via AVIOInterruptCB.
+    running.store(false, Ordering::Release);
+    stream_cancel.store(true, Ordering::Release);
     let _ = audio_shutdown_tx.send(AudioWorkerCommand::Shutdown);
     let _ = worker_handle.join();
     let _ = audio_handle.join();
