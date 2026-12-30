@@ -1,6 +1,6 @@
 //! Zero-allocation 10-band graphic equalizer with classic VLC presets, biquad peaking filters, and pre-amp gain.
 
-use crate::audio::dsp::db_to_linear;
+use crate::audio::dsp::{db_to_linear, MAX_DSP_CHANNELS};
 use crate::audio::true_peak_limit_sample;
 
 /// Standard ISO/VLC 10-band center frequencies in Hertz.
@@ -8,11 +8,12 @@ pub const BAND_FREQUENCIES: [f32; 10] = [
     60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0,
 ];
 
-/// Second-order IIR biquad filter in Direct Form II Transposed (`f64` precision) for a stereo pair.
+/// Second-order IIR biquad filter in Direct Form II Transposed (`f64` precision) for up to
+/// [`MAX_DSP_CHANNELS`] interleaved channels (mono through 7.1 surround).
 ///
 /// Using double-precision Direct Form II Transposed eliminates low-frequency coefficient quantization
-/// noise (e.g. 60 Hz at 48 kHz) and supports click-free in-place coefficient updates while preserving
-/// continuous delay state (`s1`, `s2`).
+/// noise (e.g. 60 Hz at 48–384 kHz) and supports click-free in-place coefficient updates while
+/// preserving continuous inline delay state (`s1`, `s2`) with zero heap allocations.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiquadFilter {
     b0: f64,
@@ -20,12 +21,9 @@ pub struct BiquadFilter {
     b2: f64,
     a1: f64,
     a2: f64,
-    // Left channel Direct Form II Transposed state
-    s1_l: f64,
-    s2_l: f64,
-    // Right channel Direct Form II Transposed state
-    s1_r: f64,
-    s2_r: f64,
+    // Per-channel Direct Form II Transposed delay states (inline, zero heap allocations).
+    s1: [f64; MAX_DSP_CHANNELS],
+    s2: [f64; MAX_DSP_CHANNELS],
 }
 
 impl Default for BiquadFilter {
@@ -43,16 +41,14 @@ impl BiquadFilter {
             b2: 0.0,
             a1: 0.0,
             a2: 0.0,
-            s1_l: 0.0,
-            s2_l: 0.0,
-            s1_r: 0.0,
-            s2_r: 0.0,
+            s1: [0.0; MAX_DSP_CHANNELS],
+            s2: [0.0; MAX_DSP_CHANNELS],
         }
     }
 
     /// Computes peaking equalizer filter coefficients conforming to Robert Bristow-Johnson Audio EQ Cookbook.
     ///
-    /// - `sample_rate`: Sampling rate in Hz (e.g. 48000.0).
+    /// - `sample_rate`: Sampling rate in Hz (clamped to `8_000..=384_000`).
     /// - `freq`: Center frequency in Hz.
     /// - `q`: Filter quality factor (typically ~1.414 for ~1 octave bandwidth).
     /// - `gain_db`: Boost or cut in decibels [-20.0, 20.0].
@@ -79,7 +75,7 @@ impl BiquadFilter {
             return;
         }
 
-        let sr = (sample_rate as f64).max(8000.0);
+        let sr = (sample_rate as f64).clamp(8_000.0, 384_000.0);
         let nyquist = sr * 0.495;
         let f0 = (freq as f64).clamp(20.0, nyquist);
         let q = (q as f64).max(0.1);
@@ -105,40 +101,40 @@ impl BiquadFilter {
         self.a2 = a2 * inv_a0;
     }
 
-    /// Resets the internal delay state variables to silence (0.0).
+    /// Resets the internal delay state variables for all channels to silence (`0.0`).
     pub fn reset(&mut self) {
-        self.s1_l = 0.0;
-        self.s2_l = 0.0;
-        self.s1_r = 0.0;
-        self.s2_r = 0.0;
+        self.s1 = [0.0; MAX_DSP_CHANNELS];
+        self.s2 = [0.0; MAX_DSP_CHANNELS];
+    }
+
+    /// Processes a single sample on channel `ch` (`0..MAX_DSP_CHANNELS`) in Direct Form II
+    /// Transposed (`f64`). Non-finite inputs or outputs safely clear that channel's delay state.
+    #[inline(always)]
+    pub fn process_channel(&mut self, sample: &mut f32, ch: usize) {
+        if ch >= MAX_DSP_CHANNELS {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+            return;
+        }
+        let x = if sample.is_finite() { *sample as f64 } else { 0.0 };
+        let y = self.b0 * x + self.s1[ch];
+        if y.is_finite() {
+            self.s1[ch] = self.b1 * x - self.a1 * y + self.s2[ch];
+            self.s2[ch] = self.b2 * x - self.a2 * y;
+            *sample = y as f32;
+        } else {
+            self.s1[ch] = 0.0;
+            self.s2[ch] = 0.0;
+            *sample = 0.0;
+        }
     }
 
     /// Processes a single stereo sample pair in Direct Form II Transposed (`f64`).
     #[inline(always)]
     pub fn process_stereo(&mut self, left: &mut f32, right: &mut f32) {
-        let xl = if left.is_finite() { *left as f64 } else { 0.0 };
-        let yl = self.b0 * xl + self.s1_l;
-        if yl.is_finite() {
-            self.s1_l = self.b1 * xl - self.a1 * yl + self.s2_l;
-            self.s2_l = self.b2 * xl - self.a2 * yl;
-            *left = yl as f32;
-        } else {
-            self.s1_l = 0.0;
-            self.s2_l = 0.0;
-            *left = 0.0;
-        }
-
-        let xr = if right.is_finite() { *right as f64 } else { 0.0 };
-        let yr = self.b0 * xr + self.s1_r;
-        if yr.is_finite() {
-            self.s1_r = self.b1 * xr - self.a1 * yr + self.s2_r;
-            self.s2_r = self.b2 * xr - self.a2 * yr;
-            *right = yr as f32;
-        } else {
-            self.s1_r = 0.0;
-            self.s2_r = 0.0;
-            *right = 0.0;
-        }
+        self.process_channel(left, 0);
+        self.process_channel(right, 1);
     }
 }
 
@@ -315,7 +311,7 @@ impl AudioEqualizer10Band {
     /// Constructs a new `AudioEqualizer10Band` for the specified sample rate and configuration.
     pub fn new(sample_rate: u32, config: AudioEqualizerConfig) -> Self {
         let mut eq = Self {
-            sample_rate: sample_rate.max(8000),
+            sample_rate: sample_rate.clamp(8_000, 384_000),
             config,
             filters: [BiquadFilter::identity(); 10],
             pre_amp_linear: 1.0,
@@ -324,6 +320,30 @@ impl AudioEqualizer10Band {
         };
         eq.recalculate();
         eq
+    }
+
+    /// Returns the currently configured sample rate in Hertz (`8_000..=384_000`).
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Updates the sample rate (`clamped to 8_000..=384_000`) and recalculates all 10 peaking
+    /// biquad coefficients in-place with zero heap allocations.
+    ///
+    /// Preserves filter delay lines across moderate rate changes (e.g. `44.1 <-> 48 kHz` or
+    /// `48 <-> 96 kHz`) and clears state only on drastic jumps (`> 2x`).
+    pub fn set_sample_rate(&mut self, sample_rate: u32) {
+        let sr = sample_rate.clamp(8_000, 384_000);
+        if sr == self.sample_rate {
+            return;
+        }
+        let drastic_change = sr.max(self.sample_rate) > sr.min(self.sample_rate).saturating_mul(2);
+        self.sample_rate = sr;
+        if drastic_change {
+            self.reset();
+        }
+        self.recalculate();
     }
 
     /// Returns the active equalizer configuration.
@@ -375,28 +395,63 @@ impl AudioEqualizer10Band {
     /// Multiplies by pre-amp gain, chains active biquad filters, and applies `true_peak_limit_sample`
     /// to eliminate digital clipping distortion without distorting mastered audio up to `-0.175 dBFS`.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
-        if !self.is_active() || samples.is_empty() {
+        self.process_interleaved_channels(samples, 2);
+    }
+
+    /// Processes interleaved audio samples for `1..=8` channels (mono through 7.1 surround)
+    /// in-place with zero heap allocations.
+    ///
+    /// Any extra channels beyond [`MAX_DSP_CHANNELS`] are still pre-amped and true-peak limited
+    /// without invoking per-channel biquad delay lines.
+    pub fn process_interleaved_channels(&mut self, samples: &mut [f32], channels: usize) {
+        if !self.is_active() || samples.is_empty() || channels == 0 {
             return;
         }
 
         let pre_amp = self.pre_amp_linear;
         let active_count = self.active_band_count;
-        let (chunks, remainder) = samples.as_chunks_mut::<2>();
 
-        for [left, right] in chunks {
-            *left *= pre_amp;
-            *right *= pre_amp;
+        if channels == 2 {
+            let (chunks, remainder) = samples.as_chunks_mut::<2>();
+            for [left, right] in chunks {
+                *left *= pre_amp;
+                *right *= pre_amp;
 
-            for slot in 0..active_count {
-                let idx = self.active_band_indices[slot];
-                self.filters[idx].process_stereo(left, right);
+                for slot in 0..active_count {
+                    let idx = self.active_band_indices[slot];
+                    self.filters[idx].process_stereo(left, right);
+                }
+
+                *left = true_peak_limit_sample(*left);
+                *right = true_peak_limit_sample(*right);
             }
-
-            *left = true_peak_limit_sample(*left);
-            *right = true_peak_limit_sample(*right);
+            for rem in remainder {
+                *rem = true_peak_limit_sample(*rem * pre_amp);
+            }
+            return;
         }
 
-        for rem in remainder {
+        let active_ch = channels.min(MAX_DSP_CHANNELS);
+        let frames = samples.len() / channels;
+        for frame_idx in 0..frames {
+            let base = frame_idx * channels;
+            for ch in 0..active_ch {
+                let s = &mut samples[base + ch];
+                *s *= pre_amp;
+
+                for slot in 0..active_count {
+                    let idx = self.active_band_indices[slot];
+                    self.filters[idx].process_channel(s, ch);
+                }
+
+                *s = true_peak_limit_sample(*s);
+            }
+            for s in &mut samples[(base + active_ch)..(base + channels)] {
+                *s = true_peak_limit_sample(*s * pre_amp);
+            }
+        }
+
+        for rem in &mut samples[(frames * channels)..] {
             *rem = true_peak_limit_sample(*rem * pre_amp);
         }
     }
@@ -416,10 +471,8 @@ mod tests {
         assert!((r - (-0.5)).abs() < 1e-6);
 
         biquad.reset();
-        assert_eq!(biquad.s1_l, 0.0);
-        assert_eq!(biquad.s2_l, 0.0);
-        assert_eq!(biquad.s1_r, 0.0);
-        assert_eq!(biquad.s2_r, 0.0);
+        assert_eq!(biquad.s1, [0.0; MAX_DSP_CHANNELS]);
+        assert_eq!(biquad.s2, [0.0; MAX_DSP_CHANNELS]);
     }
 
     #[test]
@@ -439,7 +492,7 @@ mod tests {
         }
         eq.process_interleaved(&mut block1);
         let prev_l = block1[block1.len() - 2];
-        let state_before = (eq.filters[0].s1_l, eq.filters[0].s2_l);
+        let state_before = (eq.filters[0].s1[0], eq.filters[0].s2[0]);
         assert!(
             state_before.0.abs() > 1e-5 || state_before.1.abs() > 1e-5,
             "filter delay state should be populated during sine processing"
@@ -449,7 +502,7 @@ mod tests {
         cfg.bands[0] = 6.5;
         eq.set_config(cfg);
         assert_eq!(
-            (eq.filters[0].s1_l, eq.filters[0].s2_l),
+            (eq.filters[0].s1[0], eq.filters[0].s2[0]),
             state_before,
             "set_config must update biquad coefficients in-place without clearing delay lines"
         );

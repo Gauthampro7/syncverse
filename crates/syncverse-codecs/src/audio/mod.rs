@@ -17,7 +17,7 @@ pub use dsp::{
     apply_gain, calculate_peak, calculate_rms, db_to_linear, linear_to_db, AudioDynamicsCompressor,
     AudioStereoPan, MomentaryLoudnessMeter, StereoSpatializer, DB_FLOOR, LINEAR_FLOOR,
     LOUDNESS_MAX_SAMPLE_RATE, LOUDNESS_MIN_SAMPLE_RATE, LUFS_CEILING, LUFS_FLOOR,
-    SPATIALIZER_DEFAULT_WIDTH, SPATIALIZER_MAX_WIDTH, SPATIALIZER_MIN_WIDTH,
+    MAX_DSP_CHANNELS, SPATIALIZER_DEFAULT_WIDTH, SPATIALIZER_MAX_WIDTH, SPATIALIZER_MIN_WIDTH,
 };
 pub use equalizer::{
     AudioEqualizer10Band, AudioEqualizerConfig, EqualizerPreset, BAND_FREQUENCIES,
