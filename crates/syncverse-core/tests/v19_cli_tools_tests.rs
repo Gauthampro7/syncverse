@@ -240,6 +240,7 @@ fn parse_probe_args_valid_help_and_errors() {
             target: "movie.mkv".into(),
             json: false,
             show_help: false,
+            timeout_secs: 15,
         }
     );
 

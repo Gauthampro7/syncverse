@@ -336,7 +336,7 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         category: "Playback",
         title: "Open Network Stream URL...",
         keywords: "url network stream http hls link web",
-        shortcut: "Ctrl+N",
+        shortcut: "Ctrl+U",
     },
     PaletteEntry {
         action: PaletteAction::TogglePlayPause,
@@ -449,7 +449,7 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         category: "Video",
         title: "Take Screenshot",
         keywords: "screenshot snapshot capture frame png image",
-        shortcut: "Shift+S",
+        shortcut: "F8",
     },
     // --- Audio ---
     PaletteEntry {
@@ -572,7 +572,7 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         category: "Tools",
         title: "Open Media & Codec Information",
         keywords: "media info codec metadata bitrate streams resolution container",
-        shortcut: "Ctrl+I",
+        shortcut: "Ctrl+J",
     },
     PaletteEntry {
         action: PaletteAction::SetSleepTimer15m,
@@ -615,7 +615,7 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         category: "View",
         title: "Toggle Watch-Party Sidebar",
         keywords: "sidebar panel chat members room drawer",
-        shortcut: "Tab",
+        shortcut: "Ctrl+B",
     },
     PaletteEntry {
         action: PaletteAction::ToggleStatsHud,
@@ -777,7 +777,48 @@ impl CommandPalette {
         scored.into_iter().map(|(_, entry, score)| (entry, score)).collect()
     }
 
-    /// Renders the centered top-third dark-glass command palette modal.
+    /// Resolves the display shortcut string for a [`PaletteEntry`], dynamically reflecting
+    /// the user's active [`syncverse_common::KeyBindings`] when provided and applicable, or
+    /// falling back to the entry's static default shortcut.
+    #[must_use]
+    pub fn shortcut_for_entry(
+        entry: &PaletteEntry,
+        bindings: Option<&syncverse_common::KeyBindings>,
+    ) -> String {
+        if let Some(kb) = bindings {
+            let mapped = match entry.action {
+                PaletteAction::OpenFile => Some(syncverse_common::KeyAction::OpenFile),
+                PaletteAction::OpenNetworkUrl => Some(syncverse_common::KeyAction::OpenUrl),
+                PaletteAction::TogglePlayPause => {
+                    Some(syncverse_common::KeyAction::TogglePlayPause)
+                }
+                PaletteAction::Stop => Some(syncverse_common::KeyAction::Stop),
+                PaletteAction::ToggleMute => Some(syncverse_common::KeyAction::ToggleMute),
+                PaletteAction::ToggleFullscreen => {
+                    Some(syncverse_common::KeyAction::ToggleFullscreen)
+                }
+                PaletteAction::ToggleSidebar => Some(syncverse_common::KeyAction::ToggleSidebar),
+                PaletteAction::ToggleStatsHud => Some(syncverse_common::KeyAction::ToggleStatsHud),
+                PaletteAction::RotateVideo90 => Some(syncverse_common::KeyAction::RotateVideo),
+                PaletteAction::FlipHorizontal => Some(syncverse_common::KeyAction::FlipHorizontal),
+                PaletteAction::CycleSubtitleTrack => {
+                    Some(syncverse_common::KeyAction::CycleSubtitle)
+                }
+                PaletteAction::TakeScreenshot => Some(syncverse_common::KeyAction::Screenshot),
+                _ => None,
+            };
+            if let Some(key_action) = mapped {
+                return kb
+                    .binding_for(key_action)
+                    .map(|combo| combo.to_string())
+                    .unwrap_or_default();
+            }
+        }
+        entry.shortcut.to_string()
+    }
+
+    /// Renders the centered top-third dark-glass command palette modal using static default
+    /// shortcut chips.
     ///
     /// Returns immediately with `None` when closed (zero rendering cost).
     /// Supports `ArrowDown` / `ArrowUp` wrapping navigation, `Enter` to invoke
@@ -785,6 +826,25 @@ impl CommandPalette {
     /// mouse click on any command row. Clamps cleanly to any viewport including
     /// compact `480×360` windows.
     pub fn show(&mut self, ctx: &Context) -> Option<PaletteAction> {
+        self.show_internal(ctx, None)
+    }
+
+    /// Renders the centered top-third dark-glass command palette modal with shortcut chips
+    /// dynamically reflecting the user's active [`syncverse_common::KeyBindings`].
+    pub fn show_with_keybindings(
+        &mut self,
+        ctx: &Context,
+        bindings: &syncverse_common::KeyBindings,
+    ) -> Option<PaletteAction> {
+        self.show_internal(ctx, Some(bindings))
+    }
+
+    /// Internal shared renderer for [`Self::show`] and [`Self::show_with_keybindings`].
+    fn show_internal(
+        &mut self,
+        ctx: &Context,
+        bindings: Option<&syncverse_common::KeyBindings>,
+    ) -> Option<PaletteAction> {
         if !self.open {
             return None;
         }
@@ -801,7 +861,7 @@ impl CommandPalette {
         // Handle modal keyboard controls before rendering widgets so Escape,
         // ArrowUp/ArrowDown, and Enter behave deterministically even while the
         // search TextEdit has focus.
-        let escape_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+        let escape_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         if escape_pressed {
             self.close();
             return None;
@@ -1049,7 +1109,8 @@ impl CommandPalette {
                                 );
 
                                 // Right-aligned shortcut chip
-                                if !entry.shortcut.is_empty() {
+                                let shortcut_text = Self::shortcut_for_entry(&entry, bindings);
+                                if !shortcut_text.is_empty() {
                                     row_ui.with_layout(
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
@@ -1060,7 +1121,7 @@ impl CommandPalette {
                                                 .inner_margin(Margin::symmetric(5, 1))
                                                 .show(ui, |ui| {
                                                     ui.label(
-                                                        RichText::new(entry.shortcut)
+                                                        RichText::new(&shortcut_text)
                                                             .font(FontId::monospace(badge_size))
                                                             .color(text_muted),
                                                     );
