@@ -434,8 +434,17 @@ impl UpnpMappingGuard {
         if !cfg.try_natpmp {
             return Err(PortMapError::Upnp(upnp_err));
         }
-        if let Ok(g) = Self::map_pcp(port, cfg) {
-            return Ok(g);
+        match Self::map_pcp(port, cfg) {
+            Ok(g) => return Ok(g),
+            Err(PcpError::NonRoutableExternalIp { ip, range }) => {
+                // Preserve CGNAT / double-NAT detection from PCP rather than masking it behind
+                // a subsequent NAT-PMP timeout or refusal.
+                return Err(PortMapError::Both {
+                    upnp: upnp_err,
+                    natpmp: NatPmpError::NonRoutableExternalIp { ip, range },
+                });
+            }
+            Err(_) => {}
         }
         match Self::map_natpmp(port, cfg) {
             Ok(g) => Ok(g),
@@ -813,8 +822,8 @@ fn discover_igd(
         socket
             .set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))))
             .map_err(io_err("setting the SSDP timeout"))?;
-        let n = match socket.recv_from(&mut buf) {
-            Ok((n, _)) => n,
+        let (n, responder) = match socket.recv_from(&mut buf) {
+            Ok((n, from)) => (n, from),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -830,9 +839,35 @@ fn discover_igd(
             last_err = UpnpError::MissingLocation;
             continue;
         };
-        match fetch_and_parse_root_desc(&location, http_timeout) {
+        match fetch_and_parse_root_desc(&location, responder.ip(), http_timeout) {
             Ok(svc) => return Ok(svc),
             Err(e) => last_err = e,
+        }
+    }
+}
+
+/// Hard upper bound on HTTP response bytes read from an IGD router (256 KiB).
+const MAX_HTTP_RESPONSE_BYTES: u64 = 256 * 1024;
+
+/// Returns `true` when the SSDP `LOCATION` IP either matches the SSDP responder IP or lies
+/// within a local private / link-local range (preventing SSDP-to-Internet or LAN-to-localhost SSRF).
+fn is_allowed_ssdp_location_ip(location_ip: IpAddr, responder_ip: IpAddr) -> bool {
+    let canonical = |ip: IpAddr| match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    let loc = canonical(location_ip);
+    let resp = canonical(responder_ip);
+    if loc == resp {
+        return true;
+    }
+    match loc {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xFE00) == 0xFC00;
+            let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
+            is_ula || is_link_local
         }
     }
 }
@@ -840,6 +875,7 @@ fn discover_igd(
 /// Fetches the router's root XML description and extracts the WAN connection control URL.
 fn fetch_and_parse_root_desc(
     location_url: &str,
+    responder_ip: IpAddr,
     timeout: Duration,
 ) -> Result<IgdService, UpnpError> {
     let url_without_proto = location_url
@@ -862,6 +898,14 @@ fn fetch_and_parse_root_desc(
     } else {
         format!("{raw_host}:80")
     };
+    let parsed_host: SocketAddr = host
+        .parse()
+        .map_err(|_| UpnpError::InvalidResponse("SSDP LOCATION host is not a valid IP:port"))?;
+    if !is_allowed_ssdp_location_ip(parsed_host.ip(), responder_ip) {
+        return Err(UpnpError::InvalidResponse(
+            "SSDP LOCATION host does not match responder or local private network",
+        ));
+    }
     let path = if slash_idx < url_without_proto.len() {
         &url_without_proto[slash_idx..]
     } else {
@@ -1187,11 +1231,18 @@ fn http_request(
         .map_err(io_err("sending to the router"))?;
 
     let mut raw = Vec::new();
+    // Cap HTTP response reading at 256 KiB (+1 sentinel byte) to prevent OOM from rogue LAN servers.
+    let mut limited = stream.take(MAX_HTTP_RESPONSE_BYTES + 1);
     // A reset after a complete answer is common on cheap routers; keep what we have.
-    if let Err(e) = stream.read_to_end(&mut raw) {
+    if let Err(e) = limited.read_to_end(&mut raw) {
         if raw.is_empty() {
             return Err(io_err("reading the router answer")(e));
         }
+    }
+    if raw.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        return Err(UpnpError::InvalidResponse(
+            "router HTTP response exceeded 256 KiB safety limit",
+        ));
     }
     let text = String::from_utf8_lossy(&raw);
     let status = text
@@ -1487,27 +1538,57 @@ pub fn pcp_map_port_with_addr(
     let mut timeout = initial_timeout;
     let mut buf = [0u8; 128];
     let max_attempts = attempts.max(1);
+    let mut saw_nonce_mismatch = false;
     for _ in 0..max_attempts {
         socket.send(&req).map_err(|e| PcpError::Io(e.kind()))?;
-        socket
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| PcpError::Io(e.kind()))?;
-        match socket.recv(&mut buf) {
-            Ok(n) => {
-                return decode_pcp_map_response(&buf[..n], &nonce, internal_port, lifetime_secs > 0);
+        let attempt_deadline = Instant::now() + timeout;
+        loop {
+            let now = Instant::now();
+            if now >= attempt_deadline {
+                break;
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::ConnectionRefused
-                ) => {}
-            Err(e) => return Err(PcpError::Io(e.kind())),
+            let remaining = (attempt_deadline - now).max(Duration::from_millis(1));
+            socket
+                .set_read_timeout(Some(remaining))
+                .map_err(|e| PcpError::Io(e.kind()))?;
+            match socket.recv(&mut buf) {
+                Ok(n) => {
+                    match decode_pcp_map_response(
+                        &buf[..n],
+                        &nonce,
+                        internal_port,
+                        lifetime_secs > 0,
+                    ) {
+                        Ok(mapping) => return Ok(mapping),
+                        Err(PcpError::NonceMismatch) => {
+                            // Discard stale or mismatched-nonce PCP datagrams and keep waiting
+                            // until the attempt deadline for the matching response.
+                            saw_nonce_mismatch = true;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    break;
+                }
+                Err(e) => return Err(PcpError::Io(e.kind())),
+            }
         }
         timeout *= 2;
     }
-    Err(PcpError::Timeout)
+    if saw_nonce_mismatch {
+        Err(PcpError::NonceMismatch)
+    } else {
+        Err(PcpError::Timeout)
+    }
 }
 
 /// Helper to extract header value from HTTP/SSDP headers case-insensitively.

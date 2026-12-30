@@ -16,24 +16,44 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ring::digest::{digest, SHA256};
 use thiserror::Error;
 
-/// Six-byte magic prefix identifying every `SVREL1` UDP relay datagram.
+/// Six-byte magic prefix identifying every legacy `SVREL1` UDP relay datagram.
 pub const RELAY_MAGIC: &[u8; 6] = b"SVREL1";
 
-/// Fixed header length in bytes: 6-byte magic + 1-byte flags + 16-byte room token.
+/// Fixed header length in bytes for `SVREL1`: 6-byte magic + 1-byte flags + 16-byte room token.
 pub const RELAY_HEADER_LEN: usize = 23;
+
+/// Six-byte magic prefix identifying every routed `SVREL2` UDP relay datagram.
+pub const RELAY_V2_MAGIC: &[u8; 6] = b"SVREL2";
+
+/// Fixed header length in bytes for `SVREL2`:
+/// 6-byte magic + 1-byte flags + 16-byte room token + 4-byte `sender_id` + 4-byte `dest_id`.
+pub const RELAY_V2_HEADER_LEN: usize = 31;
 
 /// Flag value for peer registration / keep-alive frames (not forwarded to other peers).
 pub const RELAY_FLAG_REGISTER: u8 = 0x01;
 
-/// Flag value for opaque data frames forwarded to all other peers in the same room.
+/// Flag value for opaque data frames forwarded within the room.
 pub const RELAY_FLAG_DATA: u8 = 0x02;
+
+/// Flag value for `SVREL2` registration acknowledgement carrying the server-assigned peer ID.
+pub const RELAY_FLAG_REGISTER_ACK: u8 = 0x03;
+
+/// Destination ID (`0`) instructing the relay to broadcast a `Data` frame to all other room peers.
+pub const RELAY_DEST_BROADCAST: u32 = 0;
+
+/// IPv6 ULA prefix (`fd00:5356:5245:4c32::/64`, ASCII `"SVREL2"`) used to synthesize unique
+/// per-peer virtual socket addresses for relayed peers inside the sync transport.
+const RELAY_VIRTUAL_PREFIX: [u16; 4] = [0xfd00, 0x5356, 0x5245, 0x4c32];
+
+/// Fixed port assigned to synthesized virtual relay peer addresses.
+const RELAY_VIRTUAL_PORT: u16 = 1;
 
 /// Maximum datagram size read by [`RelayServer`] in a single `recv_from`.
 const RELAY_RECV_BUF_LEN: usize = 4096;
@@ -152,10 +172,182 @@ impl RelayFrame {
     }
 }
 
-/// Fast prefix predicate checking whether a datagram starts with the `SVREL1` magic bytes.
+/// Frame type encoded in the 1-byte `SVREL2` flags field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RelayV2FrameKind {
+    /// Register or refresh this peer's presence in a room (`0x01`).
+    Register = RELAY_FLAG_REGISTER,
+    /// Forward opaque payload bytes to a specific `dest_id` or broadcast (`dest_id == 0`) (`0x02`).
+    Data = RELAY_FLAG_DATA,
+    /// Server reply to `Register` carrying the peer's assigned non-zero `peer_id` in `dest_id` (`0x03`).
+    RegisterAck = RELAY_FLAG_REGISTER_ACK,
+}
+
+impl RelayV2FrameKind {
+    /// Parses a wire flags byte into a [`RelayV2FrameKind`].
+    #[inline]
+    pub fn from_byte(byte: u8) -> Result<Self, RelayError> {
+        match byte {
+            RELAY_FLAG_REGISTER => Ok(Self::Register),
+            RELAY_FLAG_DATA => Ok(Self::Data),
+            RELAY_FLAG_REGISTER_ACK => Ok(Self::RegisterAck),
+            other => Err(RelayError::InvalidFlags(other)),
+        }
+    }
+
+    /// Returns the wire flags byte representation.
+    #[inline]
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Decoded `SVREL2` routed relay frame carrying authenticated `sender_id` and `dest_id` routing
+/// metadata alongside the 16-byte room token and opaque end-to-end encrypted payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayV2Frame {
+    /// Frame kind (`Register`, `Data`, or `RegisterAck`).
+    pub kind: RelayV2FrameKind,
+    /// 16-byte room routing token (see [`room_token_from_room`]).
+    pub room_token: [u8; 16],
+    /// Server-stamped non-zero sender peer ID (`0` on client-originated frames before relay stamping).
+    pub sender_id: u32,
+    /// Target peer ID (`0` = broadcast to all other peers in room; for `RegisterAck`, the assigned peer ID).
+    pub dest_id: u32,
+    /// Opaque application payload bytes.
+    pub payload: Vec<u8>,
+}
+
+impl RelayV2Frame {
+    /// Constructs an `SVREL2` registration / keep-alive frame for `room_token`.
+    pub fn new_register(room_token: [u8; 16]) -> Self {
+        Self {
+            kind: RelayV2FrameKind::Register,
+            room_token,
+            sender_id: 0,
+            dest_id: RELAY_DEST_BROADCAST,
+            payload: Vec::new(),
+        }
+    }
+
+    /// Constructs an `SVREL2` registration acknowledgement carrying `assigned_peer_id`.
+    pub fn new_register_ack(room_token: [u8; 16], assigned_peer_id: u32) -> Self {
+        Self {
+            kind: RelayV2FrameKind::RegisterAck,
+            room_token,
+            sender_id: 0,
+            dest_id: assigned_peer_id,
+            payload: Vec::new(),
+        }
+    }
+
+    /// Constructs an `SVREL2` data forwarding frame with routing IDs and opaque `payload`.
+    pub fn new_data(room_token: [u8; 16], sender_id: u32, dest_id: u32, payload: Vec<u8>) -> Self {
+        Self {
+            kind: RelayV2FrameKind::Data,
+            room_token,
+            sender_id,
+            dest_id,
+            payload,
+        }
+    }
+
+    /// Encodes this frame into its compact 31-byte-header `SVREL2` wire representation.
+    pub fn encode(&self) -> Vec<u8> {
+        encode_v2_frame_parts(
+            self.kind,
+            &self.room_token,
+            self.sender_id,
+            self.dest_id,
+            &self.payload,
+        )
+    }
+
+    /// Decodes an `SVREL2` wire datagram into an owned [`RelayV2Frame`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, RelayError> {
+        let (kind, room_token, sender_id, dest_id, payload) = Self::decode_slice(bytes)?;
+        Ok(Self {
+            kind,
+            room_token,
+            sender_id,
+            dest_id,
+            payload: payload.to_vec(),
+        })
+    }
+
+    /// Zero-copy decoder returning `(kind, room_token, sender_id, dest_id, payload_slice)`.
+    #[allow(clippy::type_complexity)]
+    pub fn decode_slice(
+        bytes: &[u8],
+    ) -> Result<(RelayV2FrameKind, [u8; 16], u32, u32, &[u8]), RelayError> {
+        if bytes.len() < RELAY_V2_HEADER_LEN {
+            return Err(RelayError::TooShort { len: bytes.len() });
+        }
+        if &bytes[..RELAY_V2_MAGIC.len()] != RELAY_V2_MAGIC {
+            return Err(RelayError::InvalidMagic);
+        }
+        let kind = RelayV2FrameKind::from_byte(bytes[6])?;
+        let mut room_token = [0u8; 16];
+        room_token.copy_from_slice(&bytes[7..23]);
+        let sender_id = u32::from_be_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+        let dest_id = u32::from_be_bytes([bytes[27], bytes[28], bytes[29], bytes[30]]);
+        Ok((kind, room_token, sender_id, dest_id, &bytes[RELAY_V2_HEADER_LEN..]))
+    }
+}
+
+/// Synthesizes a deterministic unique virtual IPv6 socket address for a relayed peer identified
+/// by its non-zero `SVREL2` `sender_id`.
+///
+/// Uses the private ULA prefix `fd00:5356:5245:4c32::/64` so every relayed peer has a distinct
+/// `SocketAddr` and `IpAddr` in [`crate::transport::HostServer::clients`] without ever colliding
+/// with the relay server's real IP address or other relayed peers.
+pub fn relay_virtual_addr(sender_id: u32) -> SocketAddr {
+    let hi = (sender_id >> 16) as u16;
+    let lo = (sender_id & 0xFFFF) as u16;
+    let ip = Ipv6Addr::new(
+        RELAY_VIRTUAL_PREFIX[0],
+        RELAY_VIRTUAL_PREFIX[1],
+        RELAY_VIRTUAL_PREFIX[2],
+        RELAY_VIRTUAL_PREFIX[3],
+        0,
+        0,
+        hi,
+        lo,
+    );
+    SocketAddr::new(IpAddr::V6(ip), RELAY_VIRTUAL_PORT)
+}
+
+/// Extracts the non-zero `SVREL2` `sender_id` from a synthesized virtual address returned by
+/// [`relay_virtual_addr`], or `None` for any normal (non-virtual) socket address.
+pub fn relay_sender_id_from_virtual_addr(addr: SocketAddr) -> Option<u32> {
+    let SocketAddr::V6(v6) = addr else {
+        return None;
+    };
+    if v6.port() != RELAY_VIRTUAL_PORT {
+        return None;
+    }
+    let segs = v6.ip().segments();
+    if segs[0..4] != RELAY_VIRTUAL_PREFIX || segs[4] != 0 || segs[5] != 0 {
+        return None;
+    }
+    let id = ((segs[6] as u32) << 16) | (segs[7] as u32);
+    (id != 0).then_some(id)
+}
+
+/// Returns `true` if `addr` is a synthesized per-peer virtual relay address created by
+/// [`relay_virtual_addr`].
+#[inline]
+pub fn is_relay_virtual_addr(addr: SocketAddr) -> bool {
+    relay_sender_id_from_virtual_addr(addr).is_some()
+}
+
+/// Fast prefix predicate checking whether a datagram starts with the `SVREL1` or `SVREL2` magic bytes.
 #[inline]
 pub fn looks_like_relay(data: &[u8]) -> bool {
-    data.len() >= RELAY_MAGIC.len() && &data[..RELAY_MAGIC.len()] == RELAY_MAGIC
+    data.len() >= RELAY_MAGIC.len()
+        && (&data[..RELAY_MAGIC.len()] == RELAY_MAGIC
+            || &data[..RELAY_V2_MAGIC.len()] == RELAY_V2_MAGIC)
 }
 
 /// Derives a deterministic 16-byte room routing token from `room_name` by truncating
@@ -172,6 +364,23 @@ fn encode_frame_parts(kind: RelayFrameKind, room_token: &[u8; 16], payload: &[u8
     out.extend_from_slice(RELAY_MAGIC);
     out.push(kind.as_byte());
     out.extend_from_slice(room_token);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn encode_v2_frame_parts(
+    kind: RelayV2FrameKind,
+    room_token: &[u8; 16],
+    sender_id: u32,
+    dest_id: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(RELAY_V2_HEADER_LEN + payload.len());
+    out.extend_from_slice(RELAY_V2_MAGIC);
+    out.push(kind.as_byte());
+    out.extend_from_slice(room_token);
+    out.extend_from_slice(&sender_id.to_be_bytes());
+    out.extend_from_slice(&dest_id.to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -208,20 +417,52 @@ impl RelayClient {
         self.room_token
     }
 
-    /// Encodes a `SVREL1` registration / keep-alive datagram for this client's room.
+    /// Encodes a legacy `SVREL1` registration / keep-alive datagram for this client's room.
     pub fn encode_register(&self) -> Vec<u8> {
         encode_frame_parts(RelayFrameKind::Register, &self.room_token, &[])
     }
 
-    /// Encodes a `SVREL1` opaque data datagram for this client's room.
+    /// Encodes an `SVREL2` registration / keep-alive datagram for this client's room.
+    pub fn encode_register_v2(&self) -> Vec<u8> {
+        encode_v2_frame_parts(
+            RelayV2FrameKind::Register,
+            &self.room_token,
+            0,
+            RELAY_DEST_BROADCAST,
+            &[],
+        )
+    }
+
+    /// Encodes a legacy `SVREL1` opaque data datagram for this client's room.
     pub fn encode_data(&self, payload: &[u8]) -> Vec<u8> {
         encode_frame_parts(RelayFrameKind::Data, &self.room_token, payload)
     }
 
-    /// Unwraps an inbound `SVREL1` datagram, returning `Ok(Some(payload))` when it is a
-    /// valid `Data` frame matching this client's `room_token`, `Ok(None)` for `Register`
-    /// frames or frames belonging to another room, or `Err` if malformed.
+    /// Encodes an `SVREL2` routed opaque data datagram targeting `dest_id` (`0` = room broadcast).
+    pub fn encode_data_v2(&self, dest_id: u32, payload: &[u8]) -> Vec<u8> {
+        encode_v2_frame_parts(
+            RelayV2FrameKind::Data,
+            &self.room_token,
+            0,
+            dest_id,
+            payload,
+        )
+    }
+
+    /// Unwraps an inbound `SVREL1` or `SVREL2` datagram, returning `Ok(Some(payload))` when it
+    /// is a valid `Data` frame matching this client's `room_token`, `Ok(None)` for `Register` /
+    /// `RegisterAck` frames or frames belonging to another room, or `Err` if malformed.
     pub fn unwrap_data<'a>(&self, datagram: &'a [u8]) -> Result<Option<&'a [u8]>, RelayError> {
+        if datagram.len() >= RELAY_V2_MAGIC.len()
+            && &datagram[..RELAY_V2_MAGIC.len()] == RELAY_V2_MAGIC
+        {
+            let (kind, token, _sender_id, _dest_id, payload) =
+                RelayV2Frame::decode_slice(datagram)?;
+            if kind == RelayV2FrameKind::Data && token == self.room_token {
+                return Ok(Some(payload));
+            }
+            return Ok(None);
+        }
         let (kind, token, payload) = RelayFrame::decode_slice(datagram)?;
         if kind == RelayFrameKind::Data && token == self.room_token {
             Ok(Some(payload))
@@ -230,15 +471,47 @@ impl RelayClient {
         }
     }
 
-    /// Sends a registration / keep-alive frame to the relay over `socket`.
+    /// Unwraps an inbound `SVREL2` `Data` datagram matching this client's `room_token`,
+    /// returning `Ok(Some((sender_id, dest_id, payload)))` or `Ok(None)` for control/other-room frames.
+    #[allow(clippy::type_complexity)]
+    pub fn unwrap_routed_data<'a>(
+        &self,
+        datagram: &'a [u8],
+    ) -> Result<Option<(u32, u32, &'a [u8])>, RelayError> {
+        let (kind, token, sender_id, dest_id, payload) = RelayV2Frame::decode_slice(datagram)?;
+        if kind == RelayV2FrameKind::Data && token == self.room_token {
+            Ok(Some((sender_id, dest_id, payload)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Sends a legacy `SVREL1` registration / keep-alive frame to the relay over `socket`.
     pub fn send_register(&self, socket: &UdpSocket) -> Result<usize, RelayError> {
         let frame = self.encode_register();
         Ok(socket.send_to(&frame, self.relay_addr)?)
     }
 
-    /// Sends an opaque data frame to the relay over `socket`.
+    /// Sends an `SVREL2` registration / keep-alive frame to the relay over `socket`.
+    pub fn send_register_v2(&self, socket: &UdpSocket) -> Result<usize, RelayError> {
+        let frame = self.encode_register_v2();
+        Ok(socket.send_to(&frame, self.relay_addr)?)
+    }
+
+    /// Sends a legacy `SVREL1` opaque data frame to the relay over `socket`.
     pub fn send_data(&self, socket: &UdpSocket, payload: &[u8]) -> Result<usize, RelayError> {
         let frame = self.encode_data(payload);
+        Ok(socket.send_to(&frame, self.relay_addr)?)
+    }
+
+    /// Sends an `SVREL2` routed opaque data frame targeting `dest_id` (`0` = broadcast) over `socket`.
+    pub fn send_data_v2(
+        &self,
+        socket: &UdpSocket,
+        dest_id: u32,
+        payload: &[u8],
+    ) -> Result<usize, RelayError> {
+        let frame = self.encode_data_v2(dest_id, payload);
         Ok(socket.send_to(&frame, self.relay_addr)?)
     }
 }
@@ -321,21 +594,31 @@ impl TokenBucket {
     }
 }
 
-#[derive(Default)]
-struct RoomEntry {
-    peers: HashMap<SocketAddr, Instant>,
+#[derive(Debug, Clone, Copy)]
+struct RelayPeerEntry {
+    peer_id: u32,
+    last_seen: Instant,
+    supports_v2: bool,
 }
 
-/// Pure-Rust opaque-E2EE UDP relay server implementing the `SVREL1` protocol.
+#[derive(Default)]
+struct RoomEntry {
+    peers: HashMap<SocketAddr, RelayPeerEntry>,
+}
+
+/// Pure-Rust opaque-E2EE UDP relay server implementing both `SVREL1` (legacy broadcast) and
+/// `SVREL2` (authenticated `sender_id` tagging + unicast `dest_id` routing).
 ///
-/// The relay groups peers by their 16-byte `room_token` and forwards every `Data` frame
-/// verbatim (without inspecting or decrypting `payload`) to all other registered peers
-/// in the same room.
+/// The relay groups peers by their 16-byte `room_token` and forwards every `Data` frame's
+/// opaque `payload` without inspecting or decrypting it. For `SVREL2` peers, every forwarded
+/// datagram is stamped with the server-verified `sender_id` of the source socket and honors
+/// unicast `dest_id` targets so private control/moderation replies never leak to the whole room.
 pub struct RelayServer {
     socket: UdpSocket,
     config: RelayConfig,
     rooms: HashMap<[u8; 16], RoomEntry>,
     peer_buckets: HashMap<SocketAddr, TokenBucket>,
+    next_peer_id: u32,
     stats: RelayStats,
 }
 
@@ -355,8 +638,23 @@ impl RelayServer {
             config,
             rooms: HashMap::new(),
             peer_buckets: HashMap::new(),
+            next_peer_id: 1,
             stats: RelayStats::default(),
         })
+    }
+
+    fn alloc_peer_id(&mut self, room_token: &[u8; 16]) -> u32 {
+        loop {
+            let candidate = self.next_peer_id;
+            self.next_peer_id = self.next_peer_id.wrapping_add(1).max(1);
+            let in_use = self
+                .rooms
+                .get(room_token)
+                .is_some_and(|r| r.peers.values().any(|p| p.peer_id == candidate));
+            if !in_use {
+                return candidate;
+            }
+        }
     }
 
     /// Binds a dual-stack UDP socket on `port` via [`crate::transport::bind_dual_stack_udp`]
@@ -407,7 +705,7 @@ impl RelayServer {
         self.rooms.retain(|_, room| {
             let before = room.peers.len();
             room.peers
-                .retain(|_, last_seen| now.saturating_duration_since(*last_seen) < ttl);
+                .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < ttl);
             evicted += before - room.peers.len();
             !room.peers.is_empty()
         });
@@ -496,11 +794,34 @@ impl RelayServer {
 
     /// Processes a single inbound datagram at timestamp `now` (used by `poll_once`/`run_until`).
     fn handle_datagram_at(&mut self, raw: &[u8], from: SocketAddr, now: Instant) {
-        let (kind, room_token, _payload) = match RelayFrame::decode_slice(raw) {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
-                return;
+        let is_v2 = raw.len() >= RELAY_V2_MAGIC.len()
+            && &raw[..RELAY_V2_MAGIC.len()] == RELAY_V2_MAGIC;
+
+        let (kind_is_data, kind_is_register, room_token, dest_id, payload) = if is_v2 {
+            match RelayV2Frame::decode_slice(raw) {
+                Ok((RelayV2FrameKind::Data, token, _client_sender, dest_id, payload)) => {
+                    (true, false, token, dest_id, payload)
+                }
+                Ok((RelayV2FrameKind::Register, token, _, _, payload)) => {
+                    (false, true, token, RELAY_DEST_BROADCAST, payload)
+                }
+                Ok((RelayV2FrameKind::RegisterAck, _, _, _, _)) | Err(_) => {
+                    self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                    return;
+                }
+            }
+        } else {
+            match RelayFrame::decode_slice(raw) {
+                Ok((RelayFrameKind::Data, token, payload)) => {
+                    (true, false, token, RELAY_DEST_BROADCAST, payload)
+                }
+                Ok((RelayFrameKind::Register, token, payload)) => {
+                    (false, true, token, RELAY_DEST_BROADCAST, payload)
+                }
+                Err(_) => {
+                    self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                    return;
+                }
             }
         };
 
@@ -546,15 +867,76 @@ impl RelayServer {
             return;
         }
 
-        let room = self.rooms.entry(room_token).or_default();
-        room.peers.insert(from, now);
+        let existing_id = self
+            .rooms
+            .get(&room_token)
+            .and_then(|r| r.peers.get(&from))
+            .map(|p| p.peer_id);
+        let sender_peer_id = match existing_id {
+            Some(id) => id,
+            None => self.alloc_peer_id(&room_token),
+        };
 
-        if kind == RelayFrameKind::Data {
-            // Forward the exact raw SVREL1 frame untouched to all other peers in this room.
+        let room = self.rooms.entry(room_token).or_default();
+        let entry = room.peers.entry(from).or_insert(RelayPeerEntry {
+            peer_id: sender_peer_id,
+            last_seen: now,
+            supports_v2: is_v2,
+        });
+        entry.last_seen = now;
+        if is_v2 {
+            entry.supports_v2 = true;
+        }
+
+        if kind_is_register && is_v2 {
+            let ack = encode_v2_frame_parts(
+                RelayV2FrameKind::RegisterAck,
+                &room_token,
+                0,
+                sender_peer_id,
+                &[],
+            );
+            let _ = self.socket.send_to(&ack, from);
+            return;
+        }
+
+        if kind_is_data {
+            // Prepare encoded frames lazily so we never re-allocate per recipient.
+            let mut v2_frame: Option<Vec<u8>> = None;
+            let mut v1_frame: Option<Vec<u8>> = None;
             let mut forwarded = 0u64;
-            for &peer_addr in room.peers.keys() {
-                if peer_addr != from && self.socket.send_to(raw, peer_addr).is_ok() {
+
+            for (&peer_addr, peer_entry) in &room.peers {
+                if peer_addr == from {
+                    continue;
+                }
+                if dest_id != RELAY_DEST_BROADCAST && peer_entry.peer_id != dest_id {
+                    continue;
+                }
+                let wire: &[u8] = if peer_entry.supports_v2 {
+                    v2_frame.get_or_insert_with(|| {
+                        // Always stamp the server-verified `sender_peer_id` so no peer can spoof
+                        // another peer or the room host over the shared relay.
+                        encode_v2_frame_parts(
+                            RelayV2FrameKind::Data,
+                            &room_token,
+                            sender_peer_id,
+                            dest_id,
+                            payload,
+                        )
+                    })
+                } else if !is_v2 {
+                    raw
+                } else {
+                    v1_frame.get_or_insert_with(|| {
+                        encode_frame_parts(RelayFrameKind::Data, &room_token, payload)
+                    })
+                };
+                if self.socket.send_to(wire, peer_addr).is_ok() {
                     forwarded = forwarded.saturating_add(1);
+                }
+                if dest_id != RELAY_DEST_BROADCAST {
+                    break;
                 }
             }
             self.stats.forwarded_packets = self.stats.forwarded_packets.saturating_add(forwarded);

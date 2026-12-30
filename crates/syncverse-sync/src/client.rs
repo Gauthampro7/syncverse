@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::crypto::random_u32;
-use crate::wire::{ByeReason, HelloStatus, PacketPayload, WirePacket};
+use crate::wire::{ByeReason, HelloAckPayload, HelloStatus, PacketPayload, WirePacket};
 
 pub use crate::transport::{ClientNode, HostMediaInfo};
 
@@ -219,6 +219,10 @@ pub(crate) struct LinkMachine {
     cfg: ResilienceConfig,
     state: ClientConnectionState,
     nonce: u32,
+    /// Wire CRC32 tokens of recently transmitted encrypted `Hello` packets so a host that
+    /// cannot decrypt a mismatched-password `Hello` can echo a non-guessable 32-bit token
+    /// in its plaintext `HelloAck(AuthFailed)` refusal.
+    hello_reject_tokens: Vec<u32>,
     phase_started: Instant,
     last_hello: Option<Instant>,
     last_legacy_probe: Option<Instant>,
@@ -240,6 +244,7 @@ impl LinkMachine {
             cfg,
             state: ClientConnectionState::Idle,
             nonce: 0,
+            hello_reject_tokens: Vec::new(),
             phase_started: now,
             last_hello: None,
             last_legacy_probe: None,
@@ -253,6 +258,27 @@ impl LinkMachine {
             host_epoch: None,
             events: Vec::new(),
         }
+    }
+
+    /// Records the wire CRC32 of a transmitted encrypted `Hello` datagram so an authenticated
+    /// host rejection (`HelloStatus::AuthFailed`) echoing that token is accepted while forged
+    /// rejections with guessed nonces are discarded.
+    pub(crate) fn note_hello_wire_crc(&mut self, crc: u32) {
+        if self.hello_reject_tokens.len() >= 8 {
+            self.hello_reject_tokens.remove(0);
+        }
+        if !self.hello_reject_tokens.contains(&crc) {
+            self.hello_reject_tokens.push(crc);
+        }
+    }
+
+    /// Returns `true` when `ack` carries the active join nonce (or, for an unencrypted
+    /// `AuthFailed` reply to an undecryptable `Hello`, a recently transmitted encrypted `Hello`
+    /// wire CRC token).
+    pub(crate) fn matches_hello_ack_nonce(&self, ack: &HelloAckPayload) -> bool {
+        (self.nonce != 0 && ack.nonce == self.nonce)
+            || (ack.status == HelloStatus::AuthFailed
+                && self.hello_reject_tokens.contains(&ack.nonce))
     }
 
     pub(crate) fn config(&self) -> &ResilienceConfig {
@@ -297,6 +323,7 @@ impl LinkMachine {
         self.nonce = random_u32()
             .unwrap_or_else(|_| self.nonce.wrapping_add(1))
             .max(1);
+        self.hello_reject_tokens.clear();
         self.phase_started = now;
         self.last_hello = Some(now);
         self.last_legacy_probe = None;
@@ -329,6 +356,7 @@ impl LinkMachine {
         self.nonce = random_u32()
             .unwrap_or_else(|_| self.nonce.wrapping_add(1))
             .max(1);
+        self.hello_reject_tokens.clear();
         self.phase_started = now;
         self.attempt = 1;
         self.last_hello = Some(now);
@@ -343,6 +371,7 @@ impl LinkMachine {
 
     fn become_connected(&mut self, now: Instant, legacy: bool) {
         self.legacy = legacy;
+        self.hello_reject_tokens.clear();
         self.last_rx = now;
         self.last_hb = now;
         self.attempt = 0;
@@ -353,6 +382,7 @@ impl LinkMachine {
     }
 
     fn restore(&mut self, now: Instant, host_restarted: bool) -> Vec<LinkAction> {
+        self.hello_reject_tokens.clear();
         self.last_rx = now;
         self.last_hb = now;
         self.attempt = 0;
@@ -367,17 +397,23 @@ impl LinkMachine {
         let mut actions = Vec::new();
         match &packet.payload {
             PacketPayload::HelloAck(ack) => {
+                // Verify nonce on ALL HelloAck packets (both Accepted and rejections) to prevent
+                // off-path / forged HelloAck DoS against connecting or reconnecting clients.
+                if !self.matches_hello_ack_nonce(ack) {
+                    return actions;
+                }
                 if ack.status != HelloStatus::Accepted {
-                    if self.state == ClientConnectionState::Connecting {
+                    if matches!(
+                        self.state,
+                        ClientConnectionState::Connecting
+                            | ClientConnectionState::Reconnecting { .. }
+                    ) {
                         self.fail(match ack.status {
                             HelloStatus::AuthFailed => ConnectFailReason::AuthFailed,
                             HelloStatus::HostFull => ConnectFailReason::HostFull,
                             _ => ConnectFailReason::VersionUnsupported,
                         });
                     }
-                    return actions;
-                }
-                if ack.nonce != self.nonce {
                     return actions;
                 }
                 self.last_rx = now;
@@ -448,7 +484,15 @@ impl LinkMachine {
                 if !hb.is_reply {
                     actions.push(LinkAction::HeartbeatReply(hb.seq));
                 }
-                if matches!(self.state, ClientConnectionState::Reconnecting { .. }) {
+                // Only an in-flight Heartbeat reply matching our latest probe sequence from an
+                // already-authenticated host epoch may restore Reconnecting -> Connected without
+                // waiting for HelloAck.
+                if matches!(self.state, ClientConnectionState::Reconnecting { .. })
+                    && hb.is_reply
+                    && self.hb_seq != 0
+                    && hb.seq == self.hb_seq
+                    && self.host_epoch.is_some()
+                {
                     actions.extend(self.restore(now, false));
                 }
             }
@@ -456,7 +500,9 @@ impl LinkMachine {
                 self.last_rx = now;
                 match self.state {
                     ClientConnectionState::Connecting => self.legacy_evidence = true,
-                    ClientConnectionState::Reconnecting { .. } => {
+                    // Non-legacy hosts must confirm rejoin via HelloAck (or matching Heartbeat
+                    // reply) so host restarts and server-side prunes are never masked by stray UDP.
+                    ClientConnectionState::Reconnecting { .. } if self.legacy => {
                         actions.extend(self.restore(now, false));
                     }
                     _ => {}
@@ -649,10 +695,24 @@ mod tests {
     fn reject_status_maps_to_failure_reason() {
         let start = Instant::now();
         let mut m = LinkMachine::new(ResilienceConfig::default(), start);
-        m.begin_join(start);
+        let LinkAction::Hello { nonce } = m.begin_join(start)[0] else {
+            panic!("expected hello")
+        };
+        // Forged rejection with wrong nonce must be ignored.
         m.on_host_packet(
             start,
             &WirePacket::hello_ack(0, HelloStatus::AuthFailed, 0, 0),
+        );
+        m.on_host_packet(
+            start,
+            &WirePacket::hello_ack(nonce ^ 0x5555, HelloStatus::AuthFailed, 0, 0),
+        );
+        assert_eq!(m.state(), ClientConnectionState::Connecting);
+
+        // Matching nonce is honored.
+        m.on_host_packet(
+            start,
+            &WirePacket::hello_ack(nonce, HelloStatus::AuthFailed, 0, 0),
         );
         assert_eq!(
             m.state(),

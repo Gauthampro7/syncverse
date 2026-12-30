@@ -51,6 +51,7 @@ struct ReplayWindow {
     max_seq: u32,
     bitmap: u64,
     initialized: bool,
+    last_access: u64,
 }
 
 impl ReplayWindow {
@@ -59,6 +60,7 @@ impl ReplayWindow {
             max_seq: 0,
             bitmap: 0,
             initialized: false,
+            last_access: 0,
         }
     }
 
@@ -79,11 +81,12 @@ impl ReplayWindow {
 
     /// Marks `seq` as seen after AEAD authentication succeeds.
     /// Returns `false` if `seq` was already seen or fell outside the window.
-    fn record(&mut self, seq: u32) -> bool {
+    fn record(&mut self, seq: u32, access_tick: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
             self.bitmap = 1;
+            self.last_access = access_tick;
             return true;
         }
         if seq > self.max_seq {
@@ -94,6 +97,7 @@ impl ReplayWindow {
                 self.bitmap = (self.bitmap << diff) | 1;
             }
             self.max_seq = seq;
+            self.last_access = access_tick;
             true
         } else {
             let diff = self.max_seq - seq;
@@ -105,9 +109,17 @@ impl ReplayWindow {
                 return false;
             }
             self.bitmap |= mask;
+            self.last_access = access_tick;
             true
         }
     }
+}
+
+/// Bounded per-sender-epoch replay tracking table with deterministic LRU eviction.
+#[derive(Debug, Default)]
+struct ReplayTable {
+    windows: HashMap<u32, ReplayWindow>,
+    access_tick: u64,
 }
 
 /// Cryptographic session managing ChaCha20-Poly1305 AEAD sealing, opening, and anti-replay
@@ -117,7 +129,7 @@ pub struct RoomCryptoSession {
     salt: [u8; 4],
     packet_counter: AtomicU64,
     /// Per-sender-epoch (`counter >> 32`) 64-packet sliding anti-replay windows.
-    replay_windows: Mutex<HashMap<u32, ReplayWindow>>,
+    replay_windows: Mutex<ReplayTable>,
 }
 
 impl RoomCryptoSession {
@@ -159,7 +171,7 @@ impl RoomCryptoSession {
             sealing_key: LessSafeKey::new(unbound_key),
             salt,
             packet_counter: AtomicU64::new(initial_counter),
-            replay_windows: Mutex::new(HashMap::new()),
+            replay_windows: Mutex::new(ReplayTable::default()),
         })
     }
 
@@ -213,7 +225,7 @@ impl RoomCryptoSession {
                 .replay_windows
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(win) = guard.get(&epoch) {
+            if let Some(win) = guard.windows.get(&epoch) {
                 if !win.is_fresh(seq) {
                     return Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected));
                 }
@@ -233,18 +245,29 @@ impl RoomCryptoSession {
 
         // Commit counter to replay window only after AEAD verification succeeded
         {
-            let mut guard = self
+            let mut table = self
                 .replay_windows
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !guard.contains_key(&epoch) && guard.len() >= MAX_TRACKED_EPOCHS {
-                // Evict an arbitrary stale epoch to bound memory
-                if let Some(&evict_key) = guard.keys().next() {
-                    guard.remove(&evict_key);
+            if !table.windows.contains_key(&epoch) && table.windows.len() >= MAX_TRACKED_EPOCHS {
+                // Evict the least-recently-used epoch deterministically (oldest last_access,
+                // tie-broken by lowest epoch) so active senders are never evicted by churn.
+                if let Some(evict_key) = table
+                    .windows
+                    .iter()
+                    .min_by_key(|(&ep, win)| (win.last_access, ep))
+                    .map(|(&ep, _)| ep)
+                {
+                    table.windows.remove(&evict_key);
                 }
             }
-            let win = guard.entry(epoch).or_insert_with(ReplayWindow::new);
-            if !win.record(seq) {
+            table.access_tick = table.access_tick.saturating_add(1);
+            let tick = table.access_tick;
+            let win = table
+                .windows
+                .entry(epoch)
+                .or_insert_with(ReplayWindow::new);
+            if !win.record(seq, tick) {
                 return Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected));
             }
         }
@@ -378,5 +401,61 @@ mod tests {
         let a = random_u64().expect("CSPRNG must succeed on host OS");
         let b = random_u64().expect("CSPRNG must succeed on host OS");
         assert_ne!(a, b, "consecutive CSPRNG draws must differ");
+    }
+
+    #[test]
+    fn test_replay_table_lru_evicts_oldest_epoch_preserving_active_senders() {
+        let sender = RoomCryptoSession::from_password("lru-room", "pw").unwrap();
+        let receiver = RoomCryptoSession::from_password("lru-room", "pw").unwrap();
+        let aad = b"SPNT\x01\x01";
+
+        // Active sender epoch 1 transmits packet 1.
+        sender
+            .packet_counter
+            .store((1u64 << 32) | 1, Ordering::Relaxed);
+        let (active_ctr0, active_ct0) = sender.encrypt(b"active-0", aad).unwrap();
+        assert_eq!(
+            receiver.decrypt(active_ctr0, &active_ct0, aad).unwrap(),
+            b"active-0"
+        );
+
+        // Epoch 2 is recorded immediately after and never refreshed (becomes oldest LRU victim).
+        sender
+            .packet_counter
+            .store((2u64 << 32) | 1, Ordering::Relaxed);
+        let (stale_ctr, stale_ct) = sender.encrypt(b"stale", aad).unwrap();
+        assert_eq!(
+            receiver.decrypt(stale_ctr, &stale_ct, aad).unwrap(),
+            b"stale"
+        );
+
+        // Fill > MAX_TRACKED_EPOCHS (256) distinct epochs while refreshing epoch 1 midway.
+        for ep in 3u64..=(MAX_TRACKED_EPOCHS as u64 + 10) {
+            sender
+                .packet_counter
+                .store((ep << 32) | 1, Ordering::Relaxed);
+            let (ctr, ct) = sender.encrypt(b"churn", aad).unwrap();
+            assert_eq!(receiver.decrypt(ctr, &ct, aad).unwrap(), b"churn");
+            if ep == 150 {
+                sender
+                    .packet_counter
+                    .store((1u64 << 32) | 2, Ordering::Relaxed);
+                let (c1, ct1) = sender.encrypt(b"active-1", aad).unwrap();
+                assert_eq!(receiver.decrypt(c1, &ct1, aad).unwrap(), b"active-1");
+            }
+        }
+
+        // Table size remains strictly bounded at MAX_TRACKED_EPOCHS.
+        assert_eq!(
+            receiver.replay_windows.lock().unwrap().windows.len(),
+            MAX_TRACKED_EPOCHS
+        );
+        // Active epoch 1 was refreshed and MUST still detect replay of its earlier packet.
+        assert_eq!(
+            receiver.decrypt(active_ctr0, &active_ct0, aad),
+            Err(SyncError::Crypto(CryptoErrorKind::ReplayDetected))
+        );
+        // Oldest untouched epoch 2 was evicted deterministically by LRU.
+        assert!(!receiver.replay_windows.lock().unwrap().windows.contains_key(&2));
     }
 }

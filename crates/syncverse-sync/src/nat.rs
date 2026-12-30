@@ -44,7 +44,10 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::relay::{looks_like_relay, RelayClient, RelayError, RelayFrame, RelayFrameKind};
+use crate::relay::{
+    looks_like_relay, RelayClient, RelayError, RelayFrame, RelayFrameKind, RelayV2Frame,
+    RelayV2FrameKind, RELAY_DEST_BROADCAST,
+};
 use crate::stun::{
     decode_binding_response, encode_binding_request, looks_like_stun, map_target_for_local,
     normalize_mapped_addr, peek_transaction_id, resolve_server_candidates, StunConfig, StunError,
@@ -362,10 +365,19 @@ impl NatMux {
         }
         if looks_like_relay(data) {
             self.inner.consumed.fetch_add(1, Ordering::Relaxed);
-            let (kind, room_token, payload) = RelayFrame::decode_slice(data).ok()?;
-            if kind != RelayFrameKind::Data {
-                return None;
-            }
+            let (room_token, payload) = match RelayV2Frame::decode_slice(data) {
+                Ok((RelayV2FrameKind::Data, token, _sender_id, _dest_id, payload)) => {
+                    (token, payload)
+                }
+                Ok(_) => return None,
+                Err(_) => {
+                    let (kind, token, payload) = RelayFrame::decode_slice(data).ok()?;
+                    if kind != RelayFrameKind::Data {
+                        return None;
+                    }
+                    (token, payload)
+                }
+            };
             let norm_from = normalize_mapped_addr(from);
             let (relay_addr, expected_token) = self.inner.state().relay?;
             if room_token == expected_token && normalize_mapped_addr(relay_addr) == norm_from {
@@ -395,7 +407,7 @@ impl NatMux {
         rx
     }
 
-    /// Sends a `SVREL1` registration / keep-alive datagram to the configured relay server.
+    /// Sends an `SVREL2` registration / keep-alive datagram to the configured relay server.
     pub fn send_relay_register(&self) -> Result<usize, RelayError> {
         let (relay_addr, room_token) = self
             .inner
@@ -404,10 +416,10 @@ impl NatMux {
             .ok_or(RelayError::NotConfigured)?;
         let target = self.map_relay_target(relay_addr);
         let client = RelayClient::new(target, room_token);
-        client.send_register(&self.inner.socket)
+        client.send_register_v2(&self.inner.socket)
     }
 
-    /// Encapsulates `payload` inside a `SVREL1` `Data` frame and transmits it to the
+    /// Encapsulates `payload` inside an `SVREL2` broadcast `Data` frame and transmits it to the
     /// configured relay server over this mux's UDP socket.
     pub fn send_via_relay(&self, payload: &[u8]) -> Result<usize, RelayError> {
         let (relay_addr, room_token) = self
@@ -417,7 +429,7 @@ impl NatMux {
             .ok_or(RelayError::NotConfigured)?;
         let target = self.map_relay_target(relay_addr);
         let client = RelayClient::new(target, room_token);
-        client.send_data(&self.inner.socket, payload)
+        client.send_data_v2(&self.inner.socket, RELAY_DEST_BROADCAST, payload)
     }
 
     fn map_relay_target(&self, relay_addr: SocketAddr) -> SocketAddr {
@@ -430,12 +442,19 @@ impl NatMux {
     }
 
     fn handle_relay(&self, data: &[u8], from: SocketAddr) {
-        let Ok((kind, room_token, payload)) = RelayFrame::decode_slice(data) else {
-            return;
+        let (room_token, payload) = match RelayV2Frame::decode_slice(data) {
+            Ok((RelayV2FrameKind::Data, token, _sender_id, _dest_id, payload)) => (token, payload),
+            Ok(_) => return,
+            Err(_) => {
+                let Ok((kind, token, payload)) = RelayFrame::decode_slice(data) else {
+                    return;
+                };
+                if kind != RelayFrameKind::Data {
+                    return;
+                }
+                (token, payload)
+            }
         };
-        if kind != RelayFrameKind::Data {
-            return;
-        }
         let norm_from = normalize_mapped_addr(from);
         let mut state = self.inner.state();
         let Some((relay_addr, expected_token)) = state.relay else {
@@ -800,13 +819,20 @@ impl NatMux {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_thread = Arc::clone(&stop);
         let socket = Arc::clone(&self.inner.socket);
+        let target = self
+            .inner
+            .socket
+            .local_addr()
+            .ok()
+            .and_then(|local| map_target_for_local(peer, &local))
+            .unwrap_or(peer);
         let handle = std::thread::Builder::new()
             .name("syncverse-nat-keepalive".to_string())
             .spawn(move || {
                 let (flag, cv) = &*stop_thread;
                 let mut stopped = flag.lock().unwrap_or_else(|e| e.into_inner());
                 while !*stopped {
-                    let _ = socket.send_to(&keepalive_datagram(), peer);
+                    let _ = socket.send_to(&keepalive_datagram(), target);
                     let (guard, _) = cv
                         .wait_timeout(stopped, interval)
                         .unwrap_or_else(|e| e.into_inner());
@@ -832,7 +858,7 @@ impl NatMux {
         let handle = std::thread::Builder::new()
             .name("syncverse-nat-reader".to_string())
             .spawn(move || {
-                let mut buf = [0u8; 2048];
+                let mut buf = [0u8; 4096];
                 while !stop_thread.load(Ordering::Relaxed) {
                     if let Ok((n, from)) = mux.inner.socket.recv_from(&mut buf) {
                         let data = &buf[..n];
