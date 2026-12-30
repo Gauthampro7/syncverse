@@ -774,9 +774,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var cb: f32 = cb_raw - 0.5;
     var cr: f32 = cr_raw - 0.5;
     if (color_range == 0u) {
-        y_val = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
-        cb = (cb_raw - (128.0 / 255.0)) * (255.0 / 224.0);
-        cr = (cr_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+        if (fmt == 2u || fmt == 3u) {
+            // Exact 10-bit P010LE limited range (Y: 64..940 << 6 = 4096..60160, UV: 64..960 << 6 = 4096..61440)
+            y_val = (y_raw - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
+            cb = (cb_raw - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
+            cr = (cr_raw - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
+        } else {
+            y_val = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+            cb = (cb_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+            cr = (cr_raw - (128.0 / 255.0)) * (255.0 / 224.0);
+        }
     }
 
     // YCbCr -> R'G'B' matrix (0 = BT.601, 1 = BT.709, 2 = BT.2020)
@@ -1798,8 +1805,27 @@ pub fn yuv_to_rgb_f32(
     space: VideoColorSpace,
     full_range: bool,
 ) -> [f32; 3] {
+    yuv_to_rgb_f32_with_p010(y_raw, cb_raw, cr_raw, space, full_range, false)
+}
+
+/// Internal YCbCr-to-RGB helper supporting exact 10-bit `P010LE` limited-range constants
+/// (`4096/65535` black, `56064/65535` Y span, `32768/65535` UV center, `57344/65535` UV span).
+fn yuv_to_rgb_f32_with_p010(
+    y_raw: f32,
+    cb_raw: f32,
+    cr_raw: f32,
+    space: VideoColorSpace,
+    full_range: bool,
+    is_p010: bool,
+) -> [f32; 3] {
     let (y, cb, cr) = if full_range {
         (y_raw, cb_raw - 0.5, cr_raw - 0.5)
+    } else if is_p010 {
+        (
+            (y_raw - 4096.0 / 65535.0) * (65535.0 / 56064.0),
+            (cb_raw - 32768.0 / 65535.0) * (65535.0 / 57344.0),
+            (cr_raw - 32768.0 / 65535.0) * (65535.0 / 57344.0),
+        )
     } else {
         (
             (y_raw - 16.0 / 255.0) * (255.0 / 219.0),
@@ -2194,11 +2220,17 @@ pub fn convert_planar_frame_cpu(
 
     let space = frame.colorimetry.effective_color_space(frame.height);
     let full_range = frame.colorimetry.is_full_range();
+    let is_p010 = frame.format == PlanarPixelFormat::P010Le;
     let transfer = frame.colorimetry.transfer;
     let is_hdr_transfer = matches!(
         transfer,
         VideoTransferFunction::Pq | VideoTransferFunction::Hlg | VideoTransferFunction::Linear
     );
+    let effective_tonemap = if frame.colorimetry.is_hdr() {
+        tonemap
+    } else {
+        ToneMapOperator::None
+    };
     let y_buf = frame.y_plane.as_slice();
     let uv_buf = frame.uv_plane.as_slice();
     let v_buf = frame.v_plane.as_ref().map(|b| b.as_slice());
@@ -2276,7 +2308,8 @@ pub fn convert_planar_frame_cpu(
                 cr_norm = bob_spatial_deinterlace_sample(cr_up, cr_norm, cr_dn, w_comb);
             }
 
-            let mut rgb = yuv_to_rgb_f32(y_norm, cb_norm, cr_norm, space, full_range);
+            let mut rgb =
+                yuv_to_rgb_f32_with_p010(y_norm, cb_norm, cr_norm, space, full_range, is_p010);
 
             if is_hdr_transfer {
                 let hdr_peak = frame
@@ -2301,7 +2334,7 @@ pub fn convert_planar_frame_cpu(
                 if matches!(space, VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl) {
                     lin = bt2020_to_bt709_linear(lin);
                 }
-                let mapped = match tonemap {
+                let mapped = match effective_tonemap {
                     ToneMapOperator::Bt2390 => {
                         tonemap_bt2390(lin, DEFAULT_SDR_WHITE_NITS, hdr_peak)
                     }
@@ -2355,10 +2388,6 @@ struct FallbackCacheKey {
     contrast_bits: u32,
     saturation_bits: u32,
     gamma_bits: u32,
-    sharpness_bits: u32,
-    deband_threshold_bits: u32,
-    deband_grain_bits: u32,
-    scaling_filter: VideoScalingFilter,
     flip_horizontal: bool,
     flip_vertical: bool,
     user_rotation_degrees: u16,
@@ -2394,10 +2423,6 @@ impl FallbackCacheKey {
             contrast_bits: adjustments.contrast.to_bits(),
             saturation_bits: adjustments.saturation.to_bits(),
             gamma_bits: adjustments.gamma.to_bits(),
-            sharpness_bits: adjustments.sharpness.to_bits(),
-            deband_threshold_bits: adjustments.deband_threshold.to_bits(),
-            deband_grain_bits: adjustments.deband_grain.to_bits(),
-            scaling_filter: adjustments.scaling_filter,
             flip_horizontal: adjustments.flip_horizontal,
             flip_vertical: adjustments.flip_vertical,
             user_rotation_degrees: adjustments.normalized_rotation(),
@@ -3121,12 +3146,15 @@ mod tests {
         let key_before_scaler = presenter.last_fallback_key;
         let bicubic = VideoColorAdjustments {
             scaling_filter: VideoScalingFilter::BicubicCatmullRom,
+            sharpness: 0.75,
+            deband_threshold: 0.4,
+            deband_grain: 0.2,
             ..bright
         };
         presenter.prepare_fallback_texture(&ctx, &arc_frame, bicubic);
-        assert_ne!(
+        assert_eq!(
             presenter.last_fallback_key, key_before_scaler,
-            "Switching scaling_filter must invalidate FallbackCacheKey"
+            "GPU-only post-params (scaling_filter/sharpness/deband) must not invalidate FallbackCacheKey"
         );
 
         // 3. wgpu path emits PaintCallback and performs zero CPU fallback conversion

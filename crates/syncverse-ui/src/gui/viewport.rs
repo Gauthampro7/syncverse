@@ -1288,13 +1288,43 @@ impl VideoViewport {
         self.lut_intensity
     }
 
-    /// Returns a copy of the most recently presented video frame for lossless screenshot saving.
+    /// Returns a copy of the most recently presented video frame for lossless screenshot saving,
+    /// applying active video color adjustments, 3D Cube LUT grading, clockwise rotation
+    /// (`0°`/`90°`/`180°`/`270°`), and horizontal/vertical flips consistently across both
+    /// RGBA and planar GPU paths.
     ///
     /// When the viewport holds a planar GPU frame, performs on-demand CPU color/HDR conversion
     /// only when invoked (zero overhead during normal playback).
     pub fn capture_frame(&self) -> Option<VideoFrameRGBA> {
         let mut frame = if let Some(ref frame) = self.last_frame {
-            frame.clone()
+            if self.video_adjustments.is_identity() {
+                frame.clone()
+            } else {
+                let w = frame.width as usize;
+                let h = frame.height as usize;
+                let mut packed = Vec::with_capacity(w * h * 4);
+                self.video_adjustments.apply_to_rgba(
+                    &frame.data,
+                    &mut packed,
+                    w,
+                    h,
+                    frame.stride,
+                );
+                let mut adjusted = VideoFrameRGBA::new(frame.width, frame.height, frame.pts_ms);
+                adjusted.generation = frame.generation;
+                let row_bytes = w * 4;
+                if adjusted.stride == row_bytes {
+                    adjusted.data[..row_bytes * h].copy_from_slice(&packed[..row_bytes * h]);
+                } else {
+                    for y in 0..h {
+                        let src_start = y * row_bytes;
+                        let dst_start = y * adjusted.stride;
+                        adjusted.data[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&packed[src_start..src_start + row_bytes]);
+                    }
+                }
+                adjusted
+            }
         } else {
             self.planar_frame.as_ref().map(|planar| {
                 convert_planar_frame_cpu(
@@ -1321,6 +1351,12 @@ impl VideoViewport {
                     }
                 }
             }
+        }
+        let rot = super::gpu_video::normalize_rotation_degrees(self.effective_rotation_degrees());
+        let flip_h = self.video_adjustments.flip_horizontal;
+        let flip_v = self.video_adjustments.flip_vertical;
+        if rot != 0 || flip_h || flip_v {
+            frame = transform_rgba_frame(&frame, rot, flip_h, flip_v);
         }
         Some(frame)
     }
@@ -2258,6 +2294,51 @@ impl VideoViewport {
 
         interacted
     }
+}
+
+/// Applies clockwise quarter-turn rotation (`0°`/`90°`/`180°`/`270°`) and optional
+/// horizontal/vertical mirror flips to a packed RGBA frame, matching the GPU shader
+/// `transform_uv` mapping so screenshots reflect on-screen geometry.
+fn transform_rgba_frame(
+    src: &VideoFrameRGBA,
+    rotation_degrees: i32,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+) -> VideoFrameRGBA {
+    let src_w = src.width as usize;
+    let src_h = src.height as usize;
+    if src_w == 0 || src_h == 0 {
+        return src.clone();
+    }
+
+    let rot = super::gpu_video::normalize_rotation_degrees(rotation_degrees);
+    let (dst_w, dst_h) = if rot == 90 || rot == 270 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+
+    let mut dst = VideoFrameRGBA::new(dst_w as u32, dst_h as u32, src.pts_ms);
+    dst.generation = src.generation;
+
+    for dy in 0..dst_h {
+        let fy = if flip_vertical { dst_h - 1 - dy } else { dy };
+        let dst_row = dy * dst.stride;
+        for dx in 0..dst_w {
+            let fx = if flip_horizontal { dst_w - 1 - dx } else { dx };
+            let (sx, sy) = match rot {
+                90 => (fy, src_h - 1 - fx),
+                180 => (src_w - 1 - fx, src_h - 1 - fy),
+                270 => (src_w - 1 - fy, fx),
+                _ => (fx, fy),
+            };
+            let s_off = sy * src.stride + sx * 4;
+            let d_off = dst_row + dx * 4;
+            dst.data[d_off..d_off + 4].copy_from_slice(&src.data[s_off..s_off + 4]);
+        }
+    }
+
+    dst
 }
 
 #[cfg(test)]
