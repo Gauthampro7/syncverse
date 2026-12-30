@@ -82,7 +82,9 @@ impl RoomInvite {
     /// Encodes this invite as a shareable `syncverse://` URI string.
     pub fn encode(&self) -> String {
         let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
+            // RFC 6874: percent-encode `%` in IPv6 zone IDs (`fe80::1%eth0` -> `[fe80::1%25eth0]`).
+            let escaped = self.host.replace('%', "%25");
+            format!("[{}]", escaped)
         } else {
             self.host.clone()
         };
@@ -111,9 +113,13 @@ impl RoomInvite {
     /// Decodes a `syncverse://` invite URI string into a [`RoomInvite`].
     pub fn decode(input: &str) -> Result<Self, InviteError> {
         let trimmed = input.trim();
-        let rest = trimmed
+        let rest_with_fragment = trimmed
             .strip_prefix(INVITE_SCHEME)
             .ok_or(InviteError::InvalidScheme)?;
+        // RFC 3986: strip any `#fragment` before parsing authority, path, and query.
+        let rest = rest_with_fragment
+            .split_once('#')
+            .map_or(rest_with_fragment, |(before, _)| before);
 
         let (authority, path_and_query) = rest
             .split_once('/')
@@ -124,13 +130,34 @@ impl RoomInvite {
         }
 
         let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
-            let (ipv6, after_close) = after_bracket
+            let (ipv6_raw, after_close) = after_bracket
                 .split_once("]:")
                 .ok_or(InviteError::InvalidHost)?;
-            if ipv6.is_empty() {
+            if ipv6_raw.is_empty() {
                 return Err(InviteError::InvalidHost);
             }
-            (ipv6.to_string(), after_close)
+            let ipv6 = if ipv6_raw.contains('%') {
+                match percent_decode(ipv6_raw) {
+                    Ok(decoded) => decoded,
+                    Err(_) => {
+                        if let Some((addr_part, zone_part)) = ipv6_raw.split_once('%') {
+                            if !addr_part.is_empty()
+                                && !zone_part.is_empty()
+                                && !zone_part.contains('%')
+                            {
+                                ipv6_raw.to_string()
+                            } else {
+                                return Err(InviteError::InvalidEncoding);
+                            }
+                        } else {
+                            return Err(InviteError::InvalidEncoding);
+                        }
+                    }
+                }
+            } else {
+                ipv6_raw.to_string()
+            };
+            (ipv6, after_close)
         } else {
             let (h, p) = authority
                 .rsplit_once(':')
@@ -162,7 +189,7 @@ impl RoomInvite {
             for pair in query.split('&') {
                 if let Some((k, v)) = pair.split_once('=') {
                     match k {
-                        "pw" => {
+                        "pw" | "pass" => {
                             let decoded_pw = percent_decode(v)?;
                             if !decoded_pw.is_empty() {
                                 password = Some(decoded_pw);
@@ -172,6 +199,7 @@ impl RoomInvite {
                             let decoded_relay = percent_decode(v)?;
                             let trimmed = decoded_relay.trim();
                             if !trimmed.is_empty() {
+                                validate_relay_endpoint(trimmed)?;
                                 relay = Some(trimmed.to_string());
                             }
                         }
@@ -203,6 +231,36 @@ impl FromStr for RoomInvite {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::decode(s)
     }
+}
+
+/// Validates that a decoded `relay` query value has valid `host:port` or `[ipv6]:port` syntax
+/// with a non-zero `u16` port and no URI/control delimiters.
+fn validate_relay_endpoint(raw: &str) -> Result<(), InviteError> {
+    if raw.bytes().any(|b| {
+        b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'?' | b'#' | b'@')
+    }) {
+        return Err(InviteError::InvalidHost);
+    }
+    let port_str = if let Some(after_bracket) = raw.strip_prefix('[') {
+        let (ipv6, after_close) = after_bracket
+            .split_once("]:")
+            .ok_or(InviteError::InvalidHost)?;
+        if ipv6.is_empty() || ipv6.contains('[') || ipv6.contains(']') {
+            return Err(InviteError::InvalidHost);
+        }
+        after_close
+    } else {
+        let (host, port_part) = raw.rsplit_once(':').ok_or(InviteError::InvalidPort)?;
+        if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+            return Err(InviteError::InvalidHost);
+        }
+        port_part
+    };
+    let port: u16 = port_str.parse().map_err(|_| InviteError::InvalidPort)?;
+    if port == 0 {
+        return Err(InviteError::InvalidPort);
+    }
+    Ok(())
 }
 
 /// Percent-encodes bytes outside RFC 3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`).

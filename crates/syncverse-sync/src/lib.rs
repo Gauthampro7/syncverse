@@ -34,7 +34,8 @@ pub use lan_discovery::{
     DiscoveredLanRoom, LanBeaconPacket, LanDiscoveryError, LanRoomAnnouncer, LanRoomScanner,
     DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_ROOM_TTL, LAN_BEACON_PROTOCOL_VERSION, LAN_DISCOVERY_MAGIC,
     LAN_DISCOVERY_PORT, LAN_FLAG_HAS_PASSCODE, LAN_FLAG_HAS_RELAY, LAN_FLAG_ROOM_LOCKED,
-    LAN_MULTICAST_V4, MAX_HOST_USERNAME_BYTES, MAX_LAN_BEACON_BYTES, MAX_MEDIA_TITLE_BYTES,
+    LAN_MULTICAST_V4, MAX_DISCOVERED_ROOMS, MAX_DISCOVERED_ROOMS_PER_IP, MAX_HOST_USERNAME_BYTES,
+    MAX_LAN_BEACON_BYTES, MAX_MEDIA_TITLE_BYTES,
 };
 pub use migration::{
     elect_next_host, nat_election_tier, nat_mapping_from_tier, HostCandidate, HostMigrationEvent,
@@ -47,9 +48,11 @@ pub use nat::*;
 pub use stun::*;
 pub use pll::{PllCorrection, PllSpeedController, PllZone};
 pub use relay::{
-    looks_like_relay, room_token_from_room, RelayClient, RelayConfig, RelayError, RelayFrame,
-    RelayFrameKind, RelayServer, RelayStats, RELAY_FLAG_DATA, RELAY_FLAG_REGISTER,
-    RELAY_HEADER_LEN, RELAY_MAGIC,
+    is_relay_virtual_addr, looks_like_relay, relay_sender_id_from_virtual_addr, relay_virtual_addr,
+    room_token_from_room, RelayClient, RelayConfig, RelayError, RelayFrame, RelayFrameKind,
+    RelayServer, RelayStats, RelayV2Frame, RelayV2FrameKind, RELAY_DEST_BROADCAST,
+    RELAY_FLAG_DATA, RELAY_FLAG_REGISTER, RELAY_FLAG_REGISTER_ACK, RELAY_HEADER_LEN, RELAY_MAGIC,
+    RELAY_V2_HEADER_LEN, RELAY_V2_MAGIC,
 };
 pub use timeline::RoomState;
 pub use transport::{

@@ -59,6 +59,12 @@ const LAN_BEACON_HEADER_LEN: usize = 12;
 /// Upper bound of datagrams drained per [`LanRoomScanner::poll`] call to prevent flood starvation.
 const MAX_DATAGRAMS_PER_POLL: usize = 64;
 
+/// Maximum total number of distinct LAN rooms tracked concurrently by [`LanRoomScanner`].
+pub const MAX_DISCOVERED_ROOMS: usize = 128;
+
+/// Maximum number of distinct LAN rooms tracked from any single source IP address.
+pub const MAX_DISCOVERED_ROOMS_PER_IP: usize = 4;
+
 /// Beacon flag bit 0: room playback controls are locked to the host.
 pub const LAN_FLAG_ROOM_LOCKED: u8 = 1 << 0;
 
@@ -485,6 +491,22 @@ impl LanRoomScanner {
                     }
                     let host_ip = src.ip();
                     let host_port = packet.host_port;
+                    let key = (host_ip, host_port);
+                    if !self.rooms.contains_key(&key) {
+                        self.rooms.retain(|_, room| {
+                            now.saturating_duration_since(room.last_seen) <= self.ttl
+                        });
+                        let per_ip_count = self
+                            .rooms
+                            .keys()
+                            .filter(|(ip, _)| *ip == host_ip)
+                            .count();
+                        if per_ip_count >= MAX_DISCOVERED_ROOMS_PER_IP
+                            || self.rooms.len() >= MAX_DISCOVERED_ROOMS
+                        {
+                            continue;
+                        }
+                    }
                     let room_locked = packet.is_room_locked();
                     let has_passcode = packet.has_passcode();
                     let room = DiscoveredLanRoom {
@@ -498,7 +520,7 @@ impl LanRoomScanner {
                         has_passcode,
                         last_seen: now,
                     };
-                    self.rooms.insert((host_ip, host_port), room);
+                    self.rooms.insert(key, room);
                     accepted += 1;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,

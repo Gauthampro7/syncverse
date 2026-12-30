@@ -22,14 +22,17 @@ use crate::error::SyncError;
 use crate::migration::MigrationTimelineSnapshot;
 use crate::ntp::{ProbeSample, Rfc5905Filter};
 use crate::pll::{PllCorrection, PllSpeedController, PllZone};
-use crate::relay::{looks_like_relay, RelayClient, RelayFrame, RelayFrameKind};
+use crate::relay::{
+    is_relay_virtual_addr, looks_like_relay, relay_sender_id_from_virtual_addr, relay_virtual_addr,
+    RelayClient, RelayFrame, RelayFrameKind, RelayV2Frame, RelayV2FrameKind, RELAY_DEST_BROADCAST,
+};
 use crate::stun::{map_target_for_local, normalize_mapped_addr};
 use crate::timeline::RoomState;
 use crate::wire::{
     ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, ModerationAction,
     ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
     PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload, WirePacket,
-    FLAG_BARRIER_COMMIT,
+    FLAG_BARRIER_COMMIT, FLAG_ENCRYPTED, HEADER_LEN, MAX_PLAYLIST_UDP_WIRE_BYTES,
 };
 
 /// How long a peer that said `Bye` is ignored by implicit (v0.4-style) registration, so
@@ -38,6 +41,17 @@ const BYE_TOMBSTONE: Duration = Duration::from_secs(1);
 
 /// Minimum spacing of plaintext auth-failure replies to one address.
 const REJECT_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Minimum spacing between `RequestSyncSnapshot` welcome bursts served to the same peer
+/// (prevents UDP amplification from rapid snapshot request floods).
+const SNAPSHOT_REQUEST_COOLDOWN: Duration = Duration::from_millis(500);
+
+/// Silence age threshold after which a peer on a different IP with the same username may be
+/// evicted as a stale ghost session during `Hello`.
+const GHOST_EVICT_STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// Maximum number of virtual relay peer mappings retained per [`UdpSyncTransport`].
+const MAX_TRACKED_RELAY_PEERS: usize = 512;
 
 /// Maximum number of tracked source addresses in `reject_cooldown`.
 const MAX_REJECT_COOLDOWN_ENTRIES: usize = 256;
@@ -98,10 +112,14 @@ pub struct UdpSyncTransport {
     crypto: Option<Arc<RoomCryptoSession>>,
     interceptor: Mutex<Option<DatagramInterceptor>>,
     relay: Mutex<Option<RelayRoute>>,
+    /// Reverse mapping from synthesized virtual relay peer `SocketAddr` -> `SVREL2` `sender_id`.
+    relay_peers: Mutex<HashMap<SocketAddr, u32>>,
+    /// Optional default `SVREL2` destination peer ID (used by a client once it authenticates its host).
+    relay_default_dest: Mutex<Option<u32>>,
     dropped_datagrams: AtomicU64,
     intercepted_datagrams: AtomicU64,
     auth_failed_datagrams: AtomicU64,
-    pending_auth_rejects: Mutex<Vec<SocketAddr>>,
+    pending_auth_rejects: Mutex<Vec<(SocketAddr, u32)>>,
     last_decode_error: Mutex<Option<SyncError>>,
 }
 
@@ -120,6 +138,8 @@ impl UdpSyncTransport {
             crypto: None,
             interceptor: Mutex::new(None),
             relay: Mutex::new(None),
+            relay_peers: Mutex::new(HashMap::new()),
+            relay_default_dest: Mutex::new(None),
             dropped_datagrams: AtomicU64::new(0),
             intercepted_datagrams: AtomicU64::new(0),
             auth_failed_datagrams: AtomicU64::new(0),
@@ -128,9 +148,16 @@ impl UdpSyncTransport {
         })
     }
 
-    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    /// Configures or clears the optional `SVREL2`/`SVREL1` UDP relay fallback endpoint and 16-byte room token.
     pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
         let mut guard = lock_ignore_poison(&self.relay);
+        let unchanged = match (&*guard, &relay) {
+            (Some(prev), Some((addr, tok))) => {
+                prev.relay_addr == *addr && prev.room_token == *tok
+            }
+            (None, None) => true,
+            _ => false,
+        };
         *guard = relay.map(|(relay_addr, room_token)| {
             let preserve_active = guard
                 .as_ref()
@@ -141,16 +168,40 @@ impl UdpSyncTransport {
                 active: preserve_active,
             }
         });
+        drop(guard);
+        if !unchanged {
+            lock_ignore_poison(&self.relay_peers).clear();
+            *lock_ignore_poison(&self.relay_default_dest) = None;
+        }
     }
 
-    /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
+    /// Sets or clears the default `SVREL2` destination peer ID used when routing outbound packets
+    /// to the host over the relay.
+    pub(crate) fn set_relay_default_dest(&self, dest_id: Option<u32>) {
+        *lock_ignore_poison(&self.relay_default_dest) = dest_id;
+    }
+
+    /// Sends an `SVREL2` registration / keep-alive datagram to the configured relay server.
+    pub fn send_relay_register(&self) -> Result<usize, SyncError> {
+        let Some(route) = *lock_ignore_poison(&self.relay) else {
+            return Err(SyncError::MalformedPayload(
+                "no UDP relay endpoint is configured".to_string(),
+            ));
+        };
+        let relay_target = self.map_target(route.relay_addr);
+        let client = RelayClient::new(relay_target, route.room_token);
+        let frame = client.encode_register_v2();
+        Ok(self.socket.send_to(&frame, relay_target)?)
+    }
+
+    /// Enables or disables sending outbound packets encapsulated through the configured `SVREL2` relay.
     pub fn set_relay_active(&self, active: bool) {
         if let Some(route) = lock_ignore_poison(&self.relay).as_mut() {
             route.active = active;
         }
     }
 
-    /// Returns `true` when outbound packets are currently routed through the configured `SVREL1` relay.
+    /// Returns `true` when outbound packets are currently routed through the configured relay.
     pub fn is_relay_active(&self) -> bool {
         lock_ignore_poison(&self.relay)
             .as_ref()
@@ -173,12 +224,26 @@ impl UdpSyncTransport {
     fn send_raw_or_relay(&self, bytes: &[u8], target: SocketAddr) -> Result<usize, SyncError> {
         let route = *lock_ignore_poison(&self.relay);
         if let Some(r) = route {
+            // Check whether `target` is a synthesized per-peer virtual relay address so
+            // HostServer unicasts strictly to that single peer (`dest_id = sender_id`).
+            let unicast_dest = lock_ignore_poison(&self.relay_peers)
+                .get(&target)
+                .copied()
+                .or_else(|| relay_sender_id_from_virtual_addr(target));
             let target_is_relay =
                 normalize_mapped_addr(target) == normalize_mapped_addr(r.relay_addr);
+            if let Some(dest_id) = unicast_dest {
+                let relay_target = self.map_target(r.relay_addr);
+                let client = RelayClient::new(relay_target, r.room_token);
+                let frame = client.encode_data_v2(dest_id, bytes);
+                return Ok(self.socket.send_to(&frame, relay_target)?);
+            }
             if r.active || target_is_relay {
                 let relay_target = self.map_target(r.relay_addr);
                 let client = RelayClient::new(relay_target, r.room_token);
-                let frame = client.encode_data(bytes);
+                let dest_id =
+                    lock_ignore_poison(&self.relay_default_dest).unwrap_or(RELAY_DEST_BROADCAST);
+                let frame = client.encode_data_v2(dest_id, bytes);
                 return Ok(self.socket.send_to(&frame, relay_target)?);
             }
         }
@@ -197,7 +262,9 @@ impl UdpSyncTransport {
                 if let Some(r) = route {
                     let relay_target = self.map_target(r.relay_addr);
                     let client = RelayClient::new(relay_target, r.room_token);
-                    let frame = client.encode_data(bytes);
+                    let dest_id = lock_ignore_poison(&self.relay_default_dest)
+                        .unwrap_or(RELAY_DEST_BROADCAST);
+                    let frame = client.encode_data_v2(dest_id, bytes);
                     Ok(self.socket.send_to(&frame, relay_target)?)
                 } else {
                     Err(SyncError::from(err))
@@ -245,8 +312,8 @@ impl UdpSyncTransport {
         self.auth_failed_datagrams.load(Ordering::Relaxed)
     }
 
-    /// Drains the senders of `Hello` packets that failed encryption validation.
-    pub fn take_pending_auth_rejects(&self) -> Vec<SocketAddr> {
+    /// Drains the senders (and echo tokens) of `Hello` packets that failed encryption validation.
+    pub fn take_pending_auth_rejects(&self) -> Vec<(SocketAddr, u32)> {
         std::mem::take(&mut *lock_ignore_poison(&self.pending_auth_rejects))
     }
 
@@ -255,13 +322,51 @@ impl UdpSyncTransport {
         Ok(self.socket.local_addr()?)
     }
 
+    fn serialize_for_udp(&self, packet: &WirePacket, encrypted: bool) -> Result<Vec<u8>, SyncError> {
+        // Ensure oversized PlaylistState payloads are truncated cleanly to fit inside 4 KiB
+        // UDP receive buffers even with SPNT + AEAD + SVREL2 framing overhead.
+        let bounded_playlist = match &packet.payload {
+            PacketPayload::PlaylistState(pl)
+                if pl.encoded_wire_len() > MAX_PLAYLIST_UDP_WIRE_BYTES =>
+            {
+                Some(WirePacket::playlist_state(
+                    pl.truncated_to_wire_budget(MAX_PLAYLIST_UDP_WIRE_BYTES),
+                ))
+            }
+            _ => None,
+        };
+        let effective = bounded_playlist.as_ref().unwrap_or(packet);
+        if encrypted {
+            if let Some(crypto) = &self.crypto {
+                return effective.to_encrypted_bytes(crypto);
+            }
+        }
+        effective.try_to_bytes()
+    }
+
     /// Sends a wire packet to the specified remote target address.
     pub fn send_packet(&self, packet: &WirePacket, target: SocketAddr) -> Result<usize, SyncError> {
-        let bytes = match &self.crypto {
-            Some(crypto) => packet.to_encrypted_bytes(crypto)?,
-            None => packet.try_to_bytes()?,
-        };
+        let bytes = self.serialize_for_udp(packet, true)?;
         self.send_raw_or_relay(&bytes, target)
+    }
+
+    /// Sends a wire packet and returns `(bytes_sent, encrypted_wire_crc)` so an encrypted
+    /// client sending `Hello` can match a host's plaintext `AuthFailed` reply token.
+    pub(crate) fn send_packet_with_wire_crc(
+        &self,
+        packet: &WirePacket,
+        target: SocketAddr,
+    ) -> Result<(usize, Option<u32>), SyncError> {
+        let bytes = self.serialize_for_udp(packet, true)?;
+        let wire_crc = if self.crypto.is_some() && bytes.len() >= HEADER_LEN {
+            Some(u32::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11],
+            ]))
+        } else {
+            None
+        };
+        let sent = self.send_raw_or_relay(&bytes, target)?;
+        Ok((sent, wire_crc))
     }
 
     /// Sends a wire packet in plaintext even on an encrypted transport.
@@ -272,7 +377,8 @@ impl UdpSyncTransport {
         packet: &WirePacket,
         target: SocketAddr,
     ) -> Result<usize, SyncError> {
-        self.send_raw_or_relay(&packet.try_to_bytes()?, target)
+        let bytes = self.serialize_for_udp(packet, false)?;
+        self.send_raw_or_relay(&bytes, target)
     }
 
     fn intercept(&self, data: &[u8], addr: SocketAddr) -> bool {
@@ -295,15 +401,42 @@ impl UdpSyncTransport {
         *lock_ignore_poison(&self.last_decode_error) = Some(err.clone());
         if matches!(err, SyncError::Crypto(_)) {
             self.auth_failed_datagrams.fetch_add(1, Ordering::Relaxed);
-            // The packet type byte is visible in the clear header; remember failed Hellos so
-            // the host can send a plaintext rejection.
-            if data.len() > 4
+            // The packet type byte is visible in the clear header; remember failed Hellos along
+            // with an unguessable echo token (either the plaintext `hello.nonce` or the verified
+            // encrypted datagram's header CRC32) so the host can send a nonce-bound rejection.
+            if data.len() >= HEADER_LEN
                 && data[..4] == crate::wire::WIRE_MAGIC
                 && data[4] == PacketType::Hello as u8
             {
-                let mut pending = lock_ignore_poison(&self.pending_auth_rejects);
-                if pending.len() < MAX_PENDING_REJECTS && !pending.contains(&addr) {
-                    pending.push(addr);
+                let reject_token = if (data[5] & FLAG_ENCRYPTED) == 0 {
+                    match WirePacket::from_bytes(data) {
+                        Ok(WirePacket {
+                            payload: PacketPayload::Hello(hello),
+                            ..
+                        }) => Some(hello.nonce),
+                        _ => None,
+                    }
+                } else {
+                    let body_len = u16::from_le_bytes([data[6], data[7]]) as usize;
+                    if data.len() >= HEADER_LEN + body_len {
+                        let expected_crc =
+                            u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                        let actual_crc =
+                            syncverse_common::Crc32::digest(&data[HEADER_LEN..HEADER_LEN + body_len]);
+                        (actual_crc == expected_crc).then_some(expected_crc)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(token) = reject_token {
+                    let mut pending = lock_ignore_poison(&self.pending_auth_rejects);
+                    if let Some((_, existing_tok)) =
+                        pending.iter_mut().find(|(a, _)| *a == addr)
+                    {
+                        *existing_tok = token;
+                    } else if pending.len() < MAX_PENDING_REJECTS {
+                        pending.push((addr, token));
+                    }
                 }
             }
         }
@@ -326,24 +459,47 @@ impl UdpSyncTransport {
                     let mut effective_data = raw;
                     let mut effective_addr = addr;
 
-                    // When an SVREL1 relay route is configured on this transport, unwrap matching
-                    // relay Data frames zero-copy before invoking the STUN/punch interceptor.
+                    // When a relay route is configured on this transport, unwrap matching
+                    // SVREL2 (per-peer virtual SocketAddr) or legacy SVREL1 Data frames zero-copy.
                     let mut unwrapped_relay = false;
                     if looks_like_relay(raw) {
                         if let Some(route) = *lock_ignore_poison(&self.relay) {
-                            if let Ok((kind, token, payload)) = RelayFrame::decode_slice(raw) {
-                                if kind == RelayFrameKind::Data
-                                    && token == route.room_token
-                                    && normalize_mapped_addr(addr)
-                                        == normalize_mapped_addr(route.relay_addr)
+                            if normalize_mapped_addr(addr) == normalize_mapped_addr(route.relay_addr)
+                            {
+                                if let Ok((kind, token, sender_id, _dest_id, payload)) =
+                                    RelayV2Frame::decode_slice(raw)
                                 {
-                                    effective_data = payload;
-                                    effective_addr = route.relay_addr;
-                                    unwrapped_relay = true;
+                                    if kind == RelayV2FrameKind::Data
+                                        && token == route.room_token
+                                        && sender_id != 0
+                                    {
+                                        let vaddr = relay_virtual_addr(sender_id);
+                                        let mut peers = lock_ignore_poison(&self.relay_peers);
+                                        if !peers.contains_key(&vaddr)
+                                            && peers.len() >= MAX_TRACKED_RELAY_PEERS
+                                        {
+                                            if let Some(&evict) = peers.keys().next() {
+                                                peers.remove(&evict);
+                                            }
+                                        }
+                                        peers.insert(vaddr, sender_id);
+                                        drop(peers);
+                                        effective_data = payload;
+                                        effective_addr = vaddr;
+                                        unwrapped_relay = true;
+                                    }
+                                } else if let Ok((kind, token, payload)) =
+                                    RelayFrame::decode_slice(raw)
+                                {
+                                    if kind == RelayFrameKind::Data && token == route.room_token {
+                                        effective_data = payload;
+                                        effective_addr = route.relay_addr;
+                                        unwrapped_relay = true;
+                                    }
                                 }
                             }
                             if !unwrapped_relay {
-                                // Drop malformed, non-data, or wrong-room relay frames cleanly.
+                                // Drop malformed, RegisterAck, or wrong-room relay frames cleanly.
                                 continue;
                             }
                         }
@@ -431,6 +587,8 @@ pub struct ClientSession {
     rtt_samples: VecDeque<u64>,
     /// Exponential moving average of recent RTT probe samples in milliseconds.
     rtt_ema_ms: f64,
+    /// Last instant a `RequestSyncSnapshot` welcome burst was sent to this peer (cooldown guard).
+    last_snapshot_sent: Option<Instant>,
 }
 
 impl ClientSession {
@@ -458,6 +616,7 @@ impl ClientSession {
             nat_tier: 2,
             rtt_samples,
             rtt_ema_ms: rtt_ms as f64,
+            last_snapshot_sent: None,
         }
     }
 
@@ -699,9 +858,14 @@ impl HostServer {
         self.transport.set_datagram_interceptor(interceptor);
     }
 
-    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    /// Configures or clears the optional `SVREL2`/`SVREL1` UDP relay fallback endpoint and 16-byte room token.
     pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
         self.transport.set_relay(relay);
+    }
+
+    /// Sends an `SVREL2` registration / keep-alive datagram to the configured relay server.
+    pub fn send_relay_register(&self) -> Result<usize, SyncError> {
+        self.transport.send_relay_register()
     }
 
     /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
@@ -920,11 +1084,21 @@ impl HostServer {
     pub fn ban_peer(&mut self, target_username_or_id: &str, reason: &str) -> Option<(u32, String)> {
         let (addr, client_id, username) = self.find_peer_for_moderation(target_username_or_id)?;
         let ip = Self::canonical_ip(addr.ip());
-        self.moderation.banned_ips.insert(ip);
+        // Never ban the relay server's own IP address (relayed SVREL2 peers carry unique
+        // per-sender virtual IPs, and legacy SVREL1 fallback must never lock out other peers).
+        let is_relay_server_ip = self
+            .transport
+            .relay_addr()
+            .is_some_and(|r| Self::canonical_ip(r.ip()) == ip);
+        if !is_relay_server_ip {
+            self.moderation.banned_ips.insert(ip);
+        }
         let normalized = Self::normalize_username(&username);
         if !normalized.is_empty() {
             self.moderation.banned_usernames.insert(normalized.clone());
-            self.moderation.banned_peer_ips.insert(normalized, ip);
+            if !is_relay_server_ip {
+                self.moderation.banned_peer_ips.insert(normalized, ip);
+            }
         }
         let notice = WirePacket::moderation_notice(ModerationAction::Banned, client_id, reason);
         let bye = WirePacket::bye(ByeReason::Banned, client_id);
@@ -1165,6 +1339,14 @@ impl HostServer {
             }
             let is_new_client = !self.clients.contains_key(&addr);
             if is_new_client {
+                // P0-7: Never allow implicit session creation via non-Hello packets when
+                // room lock or username banlist governance is active.
+                if self.moderation.room_locked || !self.moderation.banned_usernames.is_empty() {
+                    let _ = self
+                        .transport
+                        .send_packet(&WirePacket::bye(ByeReason::NotJoined, 0), addr);
+                    return Ok(None);
+                }
                 if self.clients.len() >= self.max_clients {
                     return Ok(res);
                 }
@@ -1229,8 +1411,20 @@ impl HostServer {
                 }
                 PacketPayload::PeerControl(ctrl) => {
                     if ctrl.action == PeerControlAction::RequestSyncSnapshot {
-                        self.newly_joined_peers.retain(|&a| a != addr);
-                        self.send_welcome_to_peer(addr)?;
+                        let allowed = self
+                            .clients
+                            .get(&addr)
+                            .and_then(|c| c.last_snapshot_sent)
+                            .is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= SNAPSHOT_REQUEST_COOLDOWN
+                            });
+                        if allowed {
+                            if let Some(c) = self.clients.get_mut(&addr) {
+                                c.last_snapshot_sent = Some(now);
+                            }
+                            self.newly_joined_peers.retain(|&a| a != addr);
+                            self.send_welcome_to_peer(addr)?;
+                        }
                     } else if self.can_peer_control(addr) {
                         push_bounded(&mut self.pending_peer_controls, (addr, *ctrl), MAX_PENDING_EVENTS);
                     }
@@ -1250,15 +1444,31 @@ impl HostServer {
                     }
                 }
                 PacketPayload::PeerStatus(status) => {
+                    // Pre-check whether a legacy v0.4 implicit session (hello_nonce == 0) may
+                    // adopt an initial username from its first PeerStatus without bypassing
+                    // bans or DJ allowlist locks.
+                    let can_adopt_legacy_name = self.clients.get(&addr).is_some_and(|c| {
+                        c.hello_nonce == 0
+                            && c.username.is_empty()
+                            && !status.username.trim().is_empty()
+                    }) && !self.is_banned(addr.ip(), &status.username)
+                        && !(self.host_locked
+                            && self
+                                .dj_allowlist
+                                .contains(&Self::normalize_username(&status.username)));
                     let Some(client) = self.clients.get_mut(&addr) else {
                         return Ok(res);
                     };
-                    // Do NOT overwrite host-assigned client.client_id from peer-supplied status
+                    // Do NOT overwrite host-assigned client.client_id from peer-supplied status.
+                    // P0-8: Treat `client.username` as immutable after `Hello` so a peer cannot
+                    // rename itself via `PeerStatus` to hijack `dj_allowlist` privileges or evade bans.
+                    if can_adopt_legacy_name {
+                        client.username = status.username.clone();
+                    }
                     client.has_media = status.has_media;
                     client.is_user_ready = status.is_ready;
                     client.duration_ms = status.duration_ms;
                     client.file_size_bytes = status.file_size_bytes;
-                    client.username = status.username.clone();
                     client.filename = status.filename.clone();
                     client.media_hash = status.media_hash;
                     client.is_buffering = status.is_buffering;
@@ -1269,8 +1479,8 @@ impl HostServer {
                     {
                         client.nat_tier = status.nat_tier;
                     }
-                    // Always relay the authoritative host-assigned `client.client_id`
-                    // (never untrusted peer-supplied `status.client_id`, preventing host impersonation).
+                    // Always relay the authoritative host-assigned `client.client_id` and
+                    // immutable `client.username` (never untrusted peer-supplied identity fields).
                     let relayed_status = PeerStatusPayload {
                         client_id: client.client_id,
                         has_media: client.has_media,
@@ -1282,7 +1492,7 @@ impl HostServer {
                         media_hash: client.media_hash,
                         is_buffering: client.is_buffering,
                         drift_ms: client.drift_ms,
-                        observed_addr: Some(addr),
+                        observed_addr: (!is_relay_virtual_addr(addr)).then_some(addr),
                         rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
                         nat_tier: client.nat_tier,
                     };
@@ -1340,7 +1550,14 @@ impl HostServer {
     /// Sends plaintext `AuthFailed` rejections to peers whose `Hello` failed encryption checks.
     fn flush_auth_rejects(&mut self) {
         let now = Instant::now();
-        for addr in self.transport.take_pending_auth_rejects() {
+        for (addr, reject_nonce) in self.transport.take_pending_auth_rejects() {
+            if self
+                .moderation
+                .banned_ips
+                .contains(&Self::canonical_ip(addr.ip()))
+            {
+                continue;
+            }
             let recently = self
                 .reject_cooldown
                 .get(&addr)
@@ -1355,7 +1572,8 @@ impl HostServer {
                 REJECT_COOLDOWN,
                 MAX_REJECT_COOLDOWN_ENTRIES,
             );
-            let reject = WirePacket::hello_ack(0, HelloStatus::AuthFailed, 0, self.host_epoch);
+            let reject =
+                WirePacket::hello_ack(reject_nonce, HelloStatus::AuthFailed, 0, self.host_epoch);
             let _ = self.transport.send_packet_plain(&reject, addr);
         }
     }
@@ -1401,27 +1619,41 @@ impl HostServer {
             }
             client.client_id
         } else {
-            // NAT port-change / reconnect ghost-peer eviction:
-            // If a peer reconnects from a new SocketAddr with the same non-empty username,
-            // evict the stale ghost session cleanly before enforcing `max_clients`, so the
-            // room neither accumulates duplicate entries nor hits `max_clients` prematurely.
-            if !hello.username.is_empty() {
-                if let Some(old_addr) = self
+            // NAT port-change / reconnect ghost-peer eviction (P0-8 hardened):
+            // Only evict an existing session with the same normalized username if the reconnecting
+            // `Hello` comes from the SAME canonical IP address OR the existing session has been
+            // silent longer than `GHOST_EVICT_STALE_AFTER` (10s). This prevents an attacker from a
+            // different IP (or different relayed peer) from ghost-kicking an active user.
+            let normalized_hello = Self::normalize_username(&hello.username);
+            let mut active_duplicate_name = false;
+            if !normalized_hello.is_empty() {
+                let incoming_ip = Self::canonical_ip(addr.ip());
+                let existing_match = self
                     .clients
                     .iter()
                     .find(|(&existing_addr, c)| {
-                        existing_addr != addr && c.username == hello.username
+                        existing_addr != addr
+                            && Self::normalize_username(&c.username) == normalized_hello
                     })
-                    .map(|(&existing_addr, _)| existing_addr)
-                {
-                    let _ = self.remove_client(old_addr, ByeReason::Timeout);
-                    Self::insert_bounded_timestamp(
-                        &mut self.tombstones,
-                        old_addr,
-                        now,
-                        BYE_TOMBSTONE,
-                        MAX_TOMBSTONE_ENTRIES,
-                    );
+                    .map(|(&existing_addr, c)| {
+                        let same_ip = Self::canonical_ip(existing_addr.ip()) == incoming_ip;
+                        let is_stale =
+                            now.saturating_duration_since(c.last_seen) > GHOST_EVICT_STALE_AFTER;
+                        (existing_addr, same_ip || is_stale)
+                    });
+                if let Some((old_addr, can_evict)) = existing_match {
+                    if can_evict {
+                        let _ = self.remove_client(old_addr, ByeReason::Timeout);
+                        Self::insert_bounded_timestamp(
+                            &mut self.tombstones,
+                            old_addr,
+                            now,
+                            BYE_TOMBSTONE,
+                            MAX_TOMBSTONE_ENTRIES,
+                        );
+                    } else {
+                        active_duplicate_name = true;
+                    }
                 }
             }
             if self.clients.len() >= self.max_clients {
@@ -1433,7 +1665,13 @@ impl HostServer {
             let id = self.alloc_client_id(hello.requested_client_id);
             let mut session = ClientSession::new(addr, id, 0);
             session.hello_nonce = hello.nonce;
-            session.username = hello.username.clone();
+            // Disambiguate if another active peer from a different IP already holds this
+            // normalized username, preventing DJ allowlist impersonation.
+            session.username = if active_duplicate_name {
+                format!("{}#{}", hello.username.trim(), id)
+            } else {
+                hello.username.clone()
+            };
             self.clients.insert(addr, session);
             self.newly_joined_peers.push(addr);
             id
@@ -2130,6 +2368,9 @@ pub struct ClientNode {
     join_username: String,
     cached_status: Option<CachedPeerStatus>,
     departed_peers: Vec<u32>,
+    /// Authenticated `SVREL2` `sender_id` of the room host, recorded on `HelloAck(Accepted)`.
+    /// Relayed packets from any other `sender_id` are rejected to prevent peer-to-peer host spoofing.
+    relayed_host_sender_id: Option<u32>,
 }
 
 /// Last locally announced peer status, replayed to the host after a rejoin.
@@ -2214,6 +2455,7 @@ impl ClientNode {
             join_username: String::new(),
             cached_status: None,
             departed_peers: Vec::new(),
+            relayed_host_sender_id: None,
         })
     }
 
@@ -2244,6 +2486,8 @@ impl ClientNode {
         if !self.is_connected() {
             self.last_applied_room_state_server_ms = 0;
             self.last_applied_seek_event_id = None;
+            self.relayed_host_sender_id = None;
+            self.transport.set_relay_default_dest(None);
         }
         let actions = self.link.begin_join(Instant::now());
         self.run_link_actions(actions);
@@ -2357,8 +2601,17 @@ impl ClientNode {
         for action in actions {
             match action {
                 LinkAction::Hello { nonce } => {
+                    if !self.is_connected() {
+                        // Broadcast Hello over the relay so a new or restarted host receives it
+                        // even if its relay peer ID changed.
+                        self.transport.set_relay_default_dest(None);
+                    }
                     let pkt = WirePacket::hello(nonce, self.client_id, self.join_username.clone());
-                    let _ = self.transport.send_packet(&pkt, self.host_addr);
+                    if let Ok((_, Some(wire_crc))) =
+                        self.transport.send_packet_with_wire_crc(&pkt, self.host_addr)
+                    {
+                        self.link.note_hello_wire_crc(wire_crc);
+                    }
                 }
                 LinkAction::Heartbeat(seq) => {
                     let _ = self
@@ -2482,9 +2735,14 @@ impl ClientNode {
         self.transport.set_datagram_interceptor(interceptor);
     }
 
-    /// Configures or clears the optional `SVREL1` UDP relay fallback endpoint and 16-byte room token.
+    /// Configures or clears the optional `SVREL2`/`SVREL1` UDP relay fallback endpoint and 16-byte room token.
     pub fn set_relay(&self, relay: Option<(SocketAddr, [u8; 16])>) {
         self.transport.set_relay(relay);
+    }
+
+    /// Sends an `SVREL2` registration / keep-alive datagram to the configured relay server.
+    pub fn send_relay_register(&self) -> Result<usize, SyncError> {
+        self.transport.send_relay_register()
     }
 
     /// Enables or disables sending outbound packets encapsulated through the configured `SVREL1` relay.
@@ -2544,6 +2802,8 @@ impl ClientNode {
         self.scheduled_unpause_local_ms = None;
         self.pending_probes.clear();
         self.peer_statuses.clear();
+        self.relayed_host_sender_id = None;
+        self.transport.set_relay_default_dest(None);
         let actions = self.link.begin_join(Instant::now());
         self.run_link_actions(actions);
     }
@@ -2720,24 +2980,92 @@ impl ClientNode {
         })
     }
 
+    /// Disarms any pending barrier unpause state and countdown timers cleanly.
+    ///
+    /// When `record_cancelled_session` is `true`, remembers the cancelled session ID so a late
+    /// UDP retransmission of the superseded `BarrierPrepare` cannot re-arm the countdown.
+    fn disarm_barrier(&mut self, record_cancelled_session: bool) {
+        self.scheduled_unpause_local_ms = None;
+        if record_cancelled_session {
+            if let Some(sid) = self.barrier_session_id.take() {
+                self.last_completed_barrier_session_id = Some(sid);
+            }
+        } else {
+            self.barrier_session_id = None;
+        }
+        self.barrier_ready_retransmits_left = 0;
+        self.barrier_ready_next_retransmit = None;
+        self.barrier = BarrierStateMachine::default();
+    }
+
     /// Polls for incoming datagrams and dispatches them according to protocol logic.
     pub fn poll_and_process(&mut self) -> Result<Option<WirePacket>, SyncError> {
         let res = self.transport.poll_packet()?;
         if let Some((ref packet, addr)) = res {
             let from_host = normalize_mapped_addr(addr) == normalize_mapped_addr(self.host_addr);
-            let from_relay = self
+            let relayed_sender_id = relay_sender_id_from_virtual_addr(addr);
+            let from_relay_legacy = self
                 .transport
                 .relay_addr()
                 .is_some_and(|r| normalize_mapped_addr(addr) == normalize_mapped_addr(r));
-            if from_host || from_relay {
+
+            let ack_nonce_matched = match &packet.payload {
+                PacketPayload::HelloAck(ack) => self.link.matches_hello_ack_nonce(ack),
+                _ => false,
+            };
+
+            // P0-6: Authenticate relayed packets against the Host's verified SVREL2 `sender_id`
+            // so a malicious peer on the same relay room cannot spoof `RoomStateBroadcast`,
+            // `BarrierPrepare`, `HostHandoff`, `ModerationNotice`, or `Bye` packets.
+            let is_authorized_source = if let Some(sid) = relayed_sender_id {
+                match self.relayed_host_sender_id {
+                    Some(host_sid) if host_sid == sid => true,
+                    Some(_) => {
+                        // Allow a restarted host on a new relay socket only when it answers our
+                        // fresh Reconnecting `Hello` nonce with `HelloAck(Accepted)`.
+                        if matches!(self.link.state(), ClientConnectionState::Reconnecting { .. })
+                            && matches!(
+                                &packet.payload,
+                                PacketPayload::HelloAck(ack)
+                                    if ack.status == HelloStatus::Accepted && ack_nonce_matched
+                            )
+                        {
+                            self.relayed_host_sender_id = Some(sid);
+                            self.transport.set_relay_default_dest(Some(sid));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => match &packet.payload {
+                        PacketPayload::HelloAck(ack) if ack_nonce_matched => {
+                            if ack.status == HelloStatus::Accepted {
+                                self.relayed_host_sender_id = Some(sid);
+                                self.transport.set_relay_default_dest(Some(sid));
+                            }
+                            true
+                        }
+                        _ if self.link.state() == ClientConnectionState::Idle => true,
+                        _ => false,
+                    },
+                }
+            } else if from_host {
+                true
+            } else {
+                from_relay_legacy && self.relayed_host_sender_id.is_none()
+            };
+
+            if is_authorized_source {
                 let actions = self.link.on_host_packet(Instant::now(), packet);
                 self.run_link_actions(actions);
                 match &packet.payload {
                     PacketPayload::NtpProbeResponse(resp) => {
-                        let t1 = self
-                            .pending_probes
-                            .remove(&resp.probe_id)
-                            .unwrap_or(resp.t1_client_send_ns);
+                        // Require probe_id to exist in pending_probes so unsolicited or replayed
+                        // NTP responses cannot poison the RFC 5905 clock offset filter.
+                        let Some(t1) = self.pending_probes.remove(&resp.probe_id) else {
+                            self.tick();
+                            return Ok(res.map(|(p, _)| p));
+                        };
                         let t4 = self.current_local_nanos();
                         let sample =
                             ProbeSample::new(t1, resp.t2_server_recv_ns, resp.t3_server_send_ns, t4);
@@ -2772,6 +3100,13 @@ impl ClientNode {
                             self.last_applied_room_state_server_ms =
                                 room_payload.ref_server_wall_ms;
                             self.latest_room_state = Some(room);
+                            // P1-8: Disarm any pending barrier countdown when the host pauses
+                            // or supersedes an uncommitted barrier with a newer room sequence.
+                            if room_payload.is_paused()
+                                || !matches!(self.barrier.phase(), BarrierPhase::Committed { .. })
+                            {
+                                self.disarm_barrier(true);
+                            }
                         }
                     }
                     PacketPayload::BarrierPrepare(prep) => {
@@ -2928,10 +3263,12 @@ impl ClientNode {
                         self.pending_host_handoff = Some(*handoff);
                     }
                     PacketPayload::HelloAck(ack) => {
-                        if ack.status == HelloStatus::Accepted {
-                            self.last_hello_reject_status = None;
-                        } else {
-                            self.last_hello_reject_status = Some(ack.status);
+                        if ack_nonce_matched {
+                            if ack.status == HelloStatus::Accepted {
+                                self.last_hello_reject_status = None;
+                            } else {
+                                self.last_hello_reject_status = Some(ack.status);
+                            }
                         }
                     }
                     PacketPayload::ModerationNotice(notice) => {

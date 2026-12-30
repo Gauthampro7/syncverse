@@ -647,6 +647,11 @@ pub const MAX_PLAYLIST_ITEMS: usize = 256;
 /// Maximum UTF-8 byte length permitted for a [`SharedPlaylistItem::title`] on the wire.
 pub const MAX_PLAYLIST_TITLE_BYTES: usize = 256;
 
+/// Safe maximum serialized payload length in bytes for a `PlaylistState` UDP datagram so the
+/// complete frame (SPNT header + AEAD counter/tag + SVREL2 relay header) fits cleanly inside
+/// 4096-byte UDP receive buffers.
+pub const MAX_PLAYLIST_UDP_WIRE_BYTES: usize = 3800;
+
 /// Truncates `s` on a valid UTF-8 character boundary to at most `max_bytes` bytes.
 #[inline]
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -680,6 +685,50 @@ pub struct PlaylistStatePayload {
     pub active_index: u32,
     /// Ordered list of queued media items (capped at [`MAX_PLAYLIST_ITEMS`]).
     pub items: Vec<SharedPlaylistItem>,
+}
+
+impl PlaylistStatePayload {
+    /// Computes the exact serialized wire byte length of this payload (subject to
+    /// [`MAX_PLAYLIST_ITEMS`] and [`MAX_PLAYLIST_TITLE_BYTES`]).
+    pub fn encoded_wire_len(&self) -> usize {
+        let mut total = 14usize;
+        for item in self.items.iter().take(MAX_PLAYLIST_ITEMS) {
+            let title_len = truncate_utf8_bytes(&item.title, MAX_PLAYLIST_TITLE_BYTES).len();
+            total = total.saturating_add(2 + title_len + 8 + 32);
+        }
+        total
+    }
+
+    /// Returns a clone whose `items` list is truncated cleanly so its serialized wire payload
+    /// never exceeds `max_wire_bytes` (typically [`MAX_PLAYLIST_UDP_WIRE_BYTES`]).
+    pub fn truncated_to_wire_budget(&self, max_wire_bytes: usize) -> Self {
+        let mut used = 14usize;
+        let mut fitted = Vec::new();
+        for item in self.items.iter().take(MAX_PLAYLIST_ITEMS) {
+            let title_len = truncate_utf8_bytes(&item.title, MAX_PLAYLIST_TITLE_BYTES).len();
+            let item_bytes = 2 + title_len + 8 + 32;
+            if used.saturating_add(item_bytes) > max_wire_bytes {
+                break;
+            }
+            used += item_bytes;
+            fitted.push(item.clone());
+        }
+        let active_index = if self.active_index != u32::MAX
+            && !fitted.is_empty()
+            && (self.active_index as usize) >= fitted.len()
+        {
+            (fitted.len() - 1) as u32
+        } else if fitted.is_empty() && self.active_index != u32::MAX {
+            u32::MAX
+        } else {
+            self.active_index
+        };
+        Self {
+            version: self.version,
+            active_index,
+            items: fitted,
+        }
+    }
 }
 
 /// Typed representation of wire packet payloads.
