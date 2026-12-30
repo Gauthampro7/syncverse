@@ -291,9 +291,44 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), UserDataError> {
     Ok(())
 }
 
-/// Reads a text file, returning `None` if absent/unreadable; strips a UTF-8 BOM, lossy-decodes.
+/// Maximum byte size allowed when reading small persistent text stores (4 MiB).
+pub const MAX_TEXT_STORE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum byte size allowed when reading playlist or queue files (16 MiB).
+pub const MAX_PLAYLIST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads at most `max_bytes` from `path` into a byte vector.
+///
+/// Uses `File::open(path)?.take(max_bytes.saturating_add(1))` so oversized regular files
+/// or FIFOs cannot exhaust memory before failing. Returns [`std::io::ErrorKind::InvalidData`]
+/// if the stream exceeds `max_bytes`.
+pub fn read_bytes_capped(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte safety cap"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads at most `max_bytes` from `path` into a UTF-8 [`String`].
+///
+/// Uses [`read_bytes_capped`] so oversized files or FIFOs are rejected with
+/// [`std::io::ErrorKind::InvalidData`] without unbounded allocation. Invalid UTF-8
+/// also returns [`std::io::ErrorKind::InvalidData`].
+pub fn read_to_string_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_bytes_capped(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Reads a text file (capped at [`MAX_TEXT_STORE_BYTES`]), returning `None` if absent/unreadable;
+/// strips a UTF-8 BOM, lossy-decodes.
 fn read_text(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_bytes_capped(path, MAX_TEXT_STORE_BYTES).ok()?;
     let s = String::from_utf8_lossy(&bytes).into_owned();
     Some(s.strip_prefix('\u{feff}').map(str::to_owned).unwrap_or(s))
 }
@@ -336,6 +371,30 @@ pub mod keys {
     pub const KEYBIND_PREFIX: &str = "keybind.";
     /// Smart chapter skip policy (`"manual"`, `"auto"`, or `"off"`).
     pub const CHAPTER_SKIP_POLICY: &str = "chapter_skip_policy";
+    /// Video scaling filter (`"bilinear"` or `"bicubic"`).
+    pub const SCALING_FILTER: &str = "scaling_filter";
+    /// Video deinterlace mode (`"off"` or `"bob"`).
+    pub const DEINTERLACE_MODE: &str = "deinterlace_mode";
+    /// Built-in 3D `.cube` LUT preset (`"none"`, `"warm_cinema"`, `"teal_orange"`, `"anime_vivid"`, or `"noir"`).
+    pub const CUBE_LUT_PRESET: &str = "cube_lut_preset";
+    /// Blend intensity for the active `.cube` LUT preset (`0.0..=1.0`).
+    pub const CUBE_LUT_INTENSITY: &str = "cube_lut_intensity";
+    /// Audio output downmix/spatialization mode (`"stereo"`, `"dialogue_boost"`, `"surround"`, or `"mono"`).
+    pub const AUDIO_OUTPUT_MODE: &str = "audio_output_mode";
+    /// Preserve the source media's native audio sample rate when supported by hardware (`true`/`false`).
+    pub const PRESERVE_NATIVE_SAMPLE_RATE: &str = "preserve_native_sample_rate";
+    /// Loudness normalization target (`"off"`, `"web"`, `"cinema"`, or `"broadcast"`).
+    pub const LOUDNESS_TARGET: &str = "loudness_target";
+    /// Stereo field width multiplier (`0.0..=2.0`, `1.0` = neutral).
+    pub const STEREO_WIDTH: &str = "stereo_width";
+    /// UI theme mode (`"dark"`, `"oled"`, or `"light"`).
+    pub const THEME_MODE: &str = "theme_mode";
+    /// UI accent color preset or hex string (empty = theme default).
+    pub const ACCENT_COLOR: &str = "accent_color";
+    /// UI zoom scaling factor (`0.75..=2.0`, `1.0` = 100%).
+    pub const UI_ZOOM: &str = "ui_zoom";
+    /// Automatically mute playback while the window is minimized (`true`/`false`).
+    pub const MUTE_ON_MINIMIZE: &str = "mute_on_minimize";
 }
 
 /// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
@@ -584,6 +643,244 @@ impl Settings {
                 }
             }
         }
+    }
+
+    /// Returns the video scaling filter (`"bilinear"` or `"bicubic"`), defaulting to `"bilinear"`.
+    pub fn scaling_filter(&self) -> &'static str {
+        match self
+            .get(keys::SCALING_FILTER)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("bicubic") => "bicubic",
+            _ => "bilinear",
+        }
+    }
+
+    /// Sets the video scaling filter (`"bilinear"` or `"bicubic"`), normalizing invalid values to `"bilinear"`.
+    pub fn set_scaling_filter(&mut self, filter: &str) {
+        let normalized = match filter.trim().to_ascii_lowercase().as_str() {
+            "bicubic" => "bicubic",
+            _ => "bilinear",
+        };
+        self.set(keys::SCALING_FILTER, normalized);
+    }
+
+    /// Returns the video deinterlace mode (`"off"` or `"bob"`), defaulting to `"off"`.
+    pub fn deinterlace_mode(&self) -> &'static str {
+        match self
+            .get(keys::DEINTERLACE_MODE)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("bob") => "bob",
+            _ => "off",
+        }
+    }
+
+    /// Sets the video deinterlace mode (`"off"` or `"bob"`), normalizing invalid values to `"off"`.
+    pub fn set_deinterlace_mode(&mut self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "bob" => "bob",
+            _ => "off",
+        };
+        self.set(keys::DEINTERLACE_MODE, normalized);
+    }
+
+    /// Returns the active 3D `.cube` LUT preset (`"none"`, `"warm_cinema"`, `"teal_orange"`,
+    /// `"anime_vivid"`, or `"noir"`), defaulting to `"none"`.
+    pub fn cube_lut_preset(&self) -> &'static str {
+        match self
+            .get(keys::CUBE_LUT_PRESET)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("warm_cinema") => "warm_cinema",
+            Some("teal_orange") => "teal_orange",
+            Some("anime_vivid") => "anime_vivid",
+            Some("noir") => "noir",
+            _ => "none",
+        }
+    }
+
+    /// Sets the active 3D `.cube` LUT preset, normalizing unrecognized values to `"none"`.
+    pub fn set_cube_lut_preset(&mut self, preset: &str) {
+        let normalized = match preset.trim().to_ascii_lowercase().as_str() {
+            "warm_cinema" => "warm_cinema",
+            "teal_orange" => "teal_orange",
+            "anime_vivid" => "anime_vivid",
+            "noir" => "noir",
+            _ => "none",
+        };
+        self.set(keys::CUBE_LUT_PRESET, normalized);
+    }
+
+    /// Returns the `.cube` LUT blend intensity clamped to `0.0..=1.0`, defaulting to `1.0`.
+    pub fn cube_lut_intensity(&self) -> f32 {
+        self.get_f32(keys::CUBE_LUT_INTENSITY)
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Sets the `.cube` LUT blend intensity, clamping finite values to `0.0..=1.0` and
+    /// falling back to `1.0` for non-finite inputs.
+    pub fn set_cube_lut_intensity(&mut self, intensity: f32) {
+        let v = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.set(keys::CUBE_LUT_INTENSITY, format!("{v:.3}"));
+    }
+
+    /// Returns the audio output mode (`"stereo"`, `"dialogue_boost"`, `"surround"`, or `"mono"`),
+    /// defaulting to `"stereo"`.
+    pub fn audio_output_mode(&self) -> &'static str {
+        match self
+            .get(keys::AUDIO_OUTPUT_MODE)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("dialogue_boost") => "dialogue_boost",
+            Some("surround") => "surround",
+            Some("mono") => "mono",
+            _ => "stereo",
+        }
+    }
+
+    /// Sets the audio output mode, normalizing unrecognized values to `"stereo"`.
+    pub fn set_audio_output_mode(&mut self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "dialogue_boost" => "dialogue_boost",
+            "surround" => "surround",
+            "mono" => "mono",
+            _ => "stereo",
+        };
+        self.set(keys::AUDIO_OUTPUT_MODE, normalized);
+    }
+
+    /// Returns whether preserving the source media's native audio sample rate is enabled
+    /// (default: `false`).
+    pub fn preserve_native_sample_rate(&self) -> bool {
+        self.get_bool(keys::PRESERVE_NATIVE_SAMPLE_RATE)
+            .unwrap_or(false)
+    }
+
+    /// Sets whether to preserve the source media's native audio sample rate.
+    pub fn set_preserve_native_sample_rate(&mut self, preserve: bool) {
+        self.set_bool(keys::PRESERVE_NATIVE_SAMPLE_RATE, preserve);
+    }
+
+    /// Returns the loudness normalization target (`"off"`, `"web"`, `"cinema"`, or `"broadcast"`),
+    /// defaulting to `"off"`.
+    pub fn loudness_target(&self) -> &'static str {
+        match self
+            .get(keys::LOUDNESS_TARGET)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("web") => "web",
+            Some("cinema") => "cinema",
+            Some("broadcast") => "broadcast",
+            _ => "off",
+        }
+    }
+
+    /// Sets the loudness normalization target, normalizing unrecognized values to `"off"`.
+    pub fn set_loudness_target(&mut self, target: &str) {
+        let normalized = match target.trim().to_ascii_lowercase().as_str() {
+            "web" => "web",
+            "cinema" => "cinema",
+            "broadcast" => "broadcast",
+            _ => "off",
+        };
+        self.set(keys::LOUDNESS_TARGET, normalized);
+    }
+
+    /// Returns the stereo width multiplier clamped to `0.0..=2.0`, defaulting to `1.0`.
+    pub fn stereo_width(&self) -> f32 {
+        self.get_f32(keys::STEREO_WIDTH)
+            .map(|v| v.clamp(0.0, 2.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Sets the stereo width multiplier, clamping finite values to `0.0..=2.0` and falling back
+    /// to `1.0` for non-finite inputs.
+    pub fn set_stereo_width(&mut self, width: f32) {
+        let v = if width.is_finite() {
+            width.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.set(keys::STEREO_WIDTH, format!("{v:.3}"));
+    }
+
+    /// Returns the UI theme mode (`"dark"`, `"oled"`, or `"light"`), defaulting to `"dark"`.
+    pub fn theme_mode(&self) -> &'static str {
+        match self
+            .get(keys::THEME_MODE)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("oled") => "oled",
+            Some("light") => "light",
+            _ => "dark",
+        }
+    }
+
+    /// Sets the UI theme mode, normalizing unrecognized values to `"dark"`.
+    pub fn set_theme_mode(&mut self, mode: &str) {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "oled" => "oled",
+            "light" => "light",
+            _ => "dark",
+        };
+        self.set(keys::THEME_MODE, normalized);
+    }
+
+    /// Returns the configured UI accent color string (empty string means theme default).
+    pub fn accent_color(&self) -> &str {
+        self.get(keys::ACCENT_COLOR).unwrap_or("")
+    }
+
+    /// Sets the UI accent color string, trimming surrounding whitespace and stripping control characters.
+    pub fn set_accent_color(&mut self, color: &str) {
+        let clean: String = color
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        self.set(keys::ACCENT_COLOR, clean);
+    }
+
+    /// Returns the UI zoom factor clamped to `0.75..=2.0`, defaulting to `1.0`.
+    pub fn ui_zoom(&self) -> f32 {
+        self.get_f32(keys::UI_ZOOM)
+            .map(|v| v.clamp(0.75, 2.0))
+            .unwrap_or(1.0)
+    }
+
+    /// Sets the UI zoom factor, clamping finite values to `0.75..=2.0` and falling back
+    /// to `1.0` for non-finite inputs.
+    pub fn set_ui_zoom(&mut self, zoom: f32) {
+        let v = if zoom.is_finite() {
+            zoom.clamp(0.75, 2.0)
+        } else {
+            1.0
+        };
+        self.set(keys::UI_ZOOM, format!("{v:.3}"));
+    }
+
+    /// Returns whether playback should automatically mute while the window is minimized
+    /// (default: `false`).
+    pub fn mute_on_minimize(&self) -> bool {
+        self.get_bool(keys::MUTE_ON_MINIMIZE).unwrap_or(false)
+    }
+
+    /// Sets whether playback should automatically mute while the window is minimized.
+    pub fn set_mute_on_minimize(&mut self, mute: bool) {
+        self.set_bool(keys::MUTE_ON_MINIMIZE, mute);
     }
 }
 

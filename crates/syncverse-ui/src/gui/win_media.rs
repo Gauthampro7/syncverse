@@ -118,6 +118,9 @@ const fn extract_appcommand_code(l_param: isize) -> u32 {
 /// performs zero-thread, state-diffed metadata tracking.
 pub struct WindowsMediaController {
     last_metadata: WindowsMediaMetadata,
+    is_active: bool,
+    #[cfg(target_os = "windows")]
+    desired_active: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
     thread_id: Arc<AtomicU32>,
     #[cfg(target_os = "windows")]
@@ -138,23 +141,32 @@ impl WindowsMediaController {
     /// Starts the native Windows global media-key bridge forwarding commands into `command_tx`.
     ///
     /// On Windows, spawns a dedicated `"syncverse-win-media"` thread with a message-only
-    /// window (`HWND_MESSAGE`) and registers `VK_MEDIA_*` hotkeys gracefully (if another
-    /// application already holds a hotkey, registration failure is ignored without panicking).
+    /// window (`HWND_MESSAGE`). Global `VK_MEDIA_*` hotkeys are NOT held while idle; call
+    /// [`Self::set_active`] with `true` when media is loaded/active and `false` when idle
+    /// so Syncverse never steals media keys from other applications.
     /// On non-Windows platforms, returns a lightweight state-tracking controller with no
     /// spawned OS threads.
     pub fn start(command_tx: Sender<PlayerCommand>) -> Self {
         #[cfg(target_os = "windows")]
         {
+            let desired_active = Arc::new(AtomicBool::new(false));
             let thread_id = Arc::new(AtomicU32::new(0));
             let shutdown = Arc::new(AtomicBool::new(false));
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<u32>(1);
 
+            let desired_clone = Arc::clone(&desired_active);
             let tid_clone = Arc::clone(&thread_id);
             let shutdown_clone = Arc::clone(&shutdown);
             let worker = std::thread::Builder::new()
                 .name("syncverse-win-media".to_string())
                 .spawn(move || {
-                    windows_media::run_worker(command_tx, tid_clone, shutdown_clone, ready_tx);
+                    windows_media::run_worker(
+                        command_tx,
+                        desired_clone,
+                        tid_clone,
+                        shutdown_clone,
+                        ready_tx,
+                    );
                 })
                 .ok();
             let ready_rx = if worker.is_some() {
@@ -165,6 +177,8 @@ impl WindowsMediaController {
 
             Self {
                 last_metadata: WindowsMediaMetadata::default(),
+                is_active: false,
+                desired_active,
                 thread_id,
                 shutdown,
                 ready_rx,
@@ -186,6 +200,9 @@ impl WindowsMediaController {
     pub fn noop() -> Self {
         Self {
             last_metadata: WindowsMediaMetadata::default(),
+            is_active: false,
+            #[cfg(target_os = "windows")]
+            desired_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "windows")]
             thread_id: Arc::new(AtomicU32::new(0)),
             #[cfg(target_os = "windows")]
@@ -195,6 +212,32 @@ impl WindowsMediaController {
             #[cfg(target_os = "windows")]
             worker: None,
         }
+    }
+
+    /// Enables or disables global `VK_MEDIA_*` hotkey registration.
+    ///
+    /// Deduplicated: calling with the current state is a zero-cost no-op.
+    /// On Windows, posts `WM_APP + 1` to the message-only window thread so hotkeys are
+    /// registered only while media is active and released immediately when idle.
+    pub fn set_active(&mut self, active: bool) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        #[cfg(target_os = "windows")]
+        {
+            self.desired_active.store(active, Ordering::Release);
+            let tid = self.thread_id.load(Ordering::Acquire);
+            if tid != 0 {
+                windows_media::post_set_active(tid, active);
+            }
+        }
+    }
+
+    /// Returns whether global media-key capture is currently marked active.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.is_active
     }
 
     /// Updates tracked media metadata using equality diffing so unchanged snapshots
@@ -250,6 +293,7 @@ mod windows_media {
     const WM_QUIT: u32 = 0x0012;
     const WM_HOTKEY: u32 = 0x0312;
     const WM_APPCOMMAND: u32 = 0x0319;
+    const WM_APP_SET_ACTIVE: u32 = 0x8001; // WM_APP + 1
     const PM_NOREMOVE: u32 = 0x0000;
 
     const HOTKEY_ID_NEXT: i32 = 1;
@@ -402,8 +446,38 @@ mod windows_media {
         }
     }
 
+    pub(super) fn post_set_active(thread_id: u32, active: bool) {
+        // SAFETY: `PostThreadMessageW` posts `WM_APP_SET_ACTIVE` with integer parameters
+        // only and has no pointer preconditions. Returning `0` if the target thread already
+        // exited is harmless and handled safely.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_APP_SET_ACTIVE, usize::from(active), 0);
+        }
+    }
+
+    #[allow(unsafe_code)]
+    unsafe fn sync_hotkeys(
+        hwnd: *mut c_void,
+        registered_ids: &mut [bool; HOTKEYS.len()],
+        active: bool,
+    ) {
+        for (idx, &(id, vk)) in HOTKEYS.iter().enumerate() {
+            if active && !registered_ids[idx] {
+                // Gracefully ignore keys already owned by another application.
+                if RegisterHotKey(hwnd, id, 0, vk) != 0 {
+                    registered_ids[idx] = true;
+                }
+            } else if !active && registered_ids[idx] {
+                let _ = UnregisterHotKey(hwnd, id);
+                registered_ids[idx] = false;
+            }
+        }
+    }
+
     pub(super) fn run_worker(
         command_tx: Sender<PlayerCommand>,
+        desired_active: Arc<AtomicBool>,
         thread_id: Arc<AtomicU32>,
         shutdown: Arc<AtomicBool>,
         ready_tx: SyncSender<u32>,
@@ -490,18 +564,22 @@ mod windows_media {
             }
 
             let mut registered_ids = [false; HOTKEYS.len()];
-            for (idx, &(id, vk)) in HOTKEYS.iter().enumerate() {
-                // Gracefully ignore keys already owned by another application.
-                if RegisterHotKey(hwnd, id, 0, vk) != 0 {
-                    registered_ids[idx] = true;
-                }
-            }
 
             thread_id.store(tid, Ordering::Release);
             let _ = ready_tx.send(tid);
 
+            // Apply any activation request that arrived before `thread_id` was published.
+            if desired_active.load(Ordering::Acquire) {
+                sync_hotkeys(hwnd, &mut registered_ids, true);
+            }
+
             if !shutdown.load(Ordering::Acquire) {
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_APP_SET_ACTIVE {
+                        let active = msg.w_param != 0;
+                        sync_hotkeys(hwnd, &mut registered_ids, active);
+                        continue;
+                    }
                     if msg.message == WM_HOTKEY {
                         let vk = (((msg.l_param as usize) >> 16) & 0xFFFF) as u32;
                         if let Some(cmd) = map_media_vk_to_command(vk) {
@@ -514,11 +592,7 @@ mod windows_media {
                 }
             }
 
-            for (idx, &(id, _)) in HOTKEYS.iter().enumerate() {
-                if registered_ids[idx] {
-                    let _ = UnregisterHotKey(hwnd, id);
-                }
-            }
+            sync_hotkeys(hwnd, &mut registered_ids, false);
             let _ = DestroyWindow(hwnd);
             THREAD_CMD_TX.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {

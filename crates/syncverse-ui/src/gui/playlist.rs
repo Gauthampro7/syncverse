@@ -425,7 +425,10 @@ impl PlaylistManager {
     /// Returns the number of restored items. A missing file restores nothing (`Ok(0)`); a corrupt or
     /// unreadable file is ignored and `self` is left untouched (`Err`).
     pub fn restore_queue(&mut self, path: &Path) -> Result<usize, QueueError> {
-        let bytes = match std::fs::read(path) {
+        let bytes = match syncverse_common::userdata::read_bytes_capped(
+            path,
+            syncverse_common::userdata::MAX_PLAYLIST_BYTES,
+        ) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(QueueError::Io(e)),
@@ -457,8 +460,11 @@ impl PlaylistManager {
     /// and relative path resolution against the playlist directory. Returns the number of newly added tracks.
     pub fn load_from_m3u(&mut self, path: &Path) -> std::io::Result<usize> {
         use std::io::BufRead;
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
+        let bytes = syncverse_common::userdata::read_bytes_capped(
+            path,
+            syncverse_common::userdata::MAX_PLAYLIST_BYTES,
+        )?;
+        let reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let mut added = 0;
         let mut last_title = None;
@@ -539,8 +545,11 @@ impl PlaylistManager {
         use std::collections::BTreeMap;
         use std::io::BufRead;
 
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
+        let bytes = syncverse_common::userdata::read_bytes_capped(
+            path,
+            syncverse_common::userdata::MAX_PLAYLIST_BYTES,
+        )?;
+        let reader = std::io::BufReader::new(std::io::Cursor::new(bytes));
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
 
         let mut in_playlist_section = false;
@@ -637,7 +646,10 @@ impl PlaylistManager {
     /// decodes `file://` URIs, relative paths, and HTTP(S)/RTSP stream URLs, and handles
     /// malformed or unclosed XML safely without panicking.
     pub fn load_from_xspf(&mut self, path: &Path) -> std::io::Result<usize> {
-        let bytes = std::fs::read(path)?;
+        let bytes = syncverse_common::userdata::read_bytes_capped(
+            path,
+            syncverse_common::userdata::MAX_PLAYLIST_BYTES,
+        )?;
         let content = String::from_utf8_lossy(&bytes);
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
 

@@ -7,8 +7,9 @@
 //! - On other platforms, provides a safe zero-cost fallback.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
 enum LinuxInhibitHandle {
@@ -56,7 +57,7 @@ mod windows_inhibit {
 
 /// Cross-platform system idle inhibitor managing screen-saver suspension during playback.
 pub struct IdleInhibitor {
-    is_active: AtomicBool,
+    is_active: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     handle: Arc<Mutex<Option<LinuxInhibitHandle>>>,
 }
@@ -71,7 +72,7 @@ impl IdleInhibitor {
     /// Creates a new uninhibited `IdleInhibitor`.
     pub fn new() -> Self {
         Self {
-            is_active: AtomicBool::new(false),
+            is_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
             handle: Arc::new(Mutex::new(None)),
         }
@@ -86,10 +87,14 @@ impl IdleInhibitor {
         #[cfg(target_os = "linux")]
         {
             let handle_arc = self.handle.clone();
+            let active_arc = self.is_active.clone();
             let _ = std::thread::Builder::new()
                 .name("syncverse-idle-inhibit".to_string())
                 .spawn(move || {
                     if let Ok(mut lock) = handle_arc.lock() {
+                        if !active_arc.load(Ordering::Acquire) {
+                            return;
+                        }
                         if lock.is_none() {
                             if let Ok(conn) = zbus::blocking::Connection::session() {
                                 let ss_res: Result<u32, _> = conn
@@ -103,7 +108,18 @@ impl IdleInhibitor {
                                     .and_then(|reply| reply.body().deserialize());
 
                                 if let Ok(cookie) = ss_res {
-                                    *lock = Some(LinuxInhibitHandle::ScreenSaver { cookie, conn });
+                                    if !active_arc.load(Ordering::Acquire) {
+                                        let _ = conn.call_method(
+                                            Some("org.freedesktop.ScreenSaver"),
+                                            "/org/freedesktop/ScreenSaver",
+                                            Some("org.freedesktop.ScreenSaver"),
+                                            "UnInhibit",
+                                            &(cookie,),
+                                        );
+                                    } else {
+                                        *lock =
+                                            Some(LinuxInhibitHandle::ScreenSaver { cookie, conn });
+                                    }
                                 } else {
                                     // Fallback to XDG Desktop Portal Inhibit (flag 8 = Idle)
                                     let mut options: std::collections::HashMap<
@@ -125,10 +141,20 @@ impl IdleInhibitor {
                                         .and_then(|reply| reply.body().deserialize());
 
                                     if let Ok(request_path) = portal_res {
-                                        *lock = Some(LinuxInhibitHandle::Portal {
-                                            request_path,
-                                            conn,
-                                        });
+                                        if !active_arc.load(Ordering::Acquire) {
+                                            let _ = conn.call_method(
+                                                Some("org.freedesktop.portal.Desktop"),
+                                                request_path.as_str(),
+                                                Some("org.freedesktop.portal.Request"),
+                                                "Close",
+                                                &(),
+                                            );
+                                        } else {
+                                            *lock = Some(LinuxInhibitHandle::Portal {
+                                                request_path,
+                                                conn,
+                                            });
+                                        }
                                     }
                                 }
                             }

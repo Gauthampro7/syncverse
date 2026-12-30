@@ -18,7 +18,10 @@ impl RecentFilesManager {
         let mut manager = Self::default();
         if let Some(config_path) = Self::config_path() {
             if config_path.exists() {
-                if let Ok(contents) = std::fs::read_to_string(&config_path) {
+                if let Ok(contents) = syncverse_common::userdata::read_to_string_capped(
+                    &config_path,
+                    syncverse_common::userdata::MAX_TEXT_STORE_BYTES,
+                ) {
                     for line in contents.lines() {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {

@@ -52,7 +52,10 @@ impl StreamBookmarkStore {
     /// Missing or unreadable files yield an empty store. Corrupt, malformed, or unsafe lines
     /// are skipped individually without discarding valid entries.
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        match syncverse_common::userdata::read_to_string_capped(
+            path,
+            syncverse_common::userdata::MAX_TEXT_STORE_BYTES,
+        ) {
             Ok(text) => Self::parse(&text),
             Err(_) => Self::new(),
         }

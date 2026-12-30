@@ -481,6 +481,8 @@ mod windows_taskbar {
         fn CoUninitialize();
     }
 
+    const GW_OWNER: u32 = 4;
+
     #[allow(unsafe_code)]
     #[link(name = "user32")]
     extern "system" {
@@ -490,6 +492,8 @@ mod windows_taskbar {
         ) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsWindow(hwnd: *mut c_void) -> i32;
+        fn GetWindow(hwnd: *mut c_void, u_cmd: u32) -> *mut c_void;
     }
 
     #[allow(unsafe_code)]
@@ -510,7 +514,10 @@ mod windows_taskbar {
         let data = &mut *(l_param as *mut EnumWindowData);
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == data.target_pid && IsWindowVisible(hwnd) != 0 {
+        if pid == data.target_pid
+            && IsWindowVisible(hwnd) != 0
+            && GetWindow(hwnd, GW_OWNER).is_null()
+        {
             data.found_hwnd = hwnd;
             0
         } else {
@@ -597,6 +604,15 @@ mod windows_taskbar {
         }
 
         fn apply(&mut self, snapshot: TaskbarProgressSnapshot) {
+            if !self.hwnd.is_null() {
+                // SAFETY: `IsWindow` accepts any HWND handle (including stale handles after
+                // window recreation on fullscreen toggle) and returns 0 if invalid.
+                #[allow(unsafe_code)]
+                let still_valid = unsafe { IsWindow(self.hwnd) != 0 };
+                if !still_valid {
+                    self.hwnd = ptr::null_mut();
+                }
+            }
             if self.hwnd.is_null() {
                 self.hwnd = find_process_window();
                 if self.hwnd.is_null() {
