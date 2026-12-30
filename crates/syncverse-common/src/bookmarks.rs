@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use crate::chapters::{classify_chapter_title, ChapterCategory};
 use crate::subtitle_search::format_hms_timestamp;
-use crate::userdata::{atomic_write, UserDataError, UserDirs};
+use crate::userdata::{
+    atomic_write, read_to_string_capped, UserDataError, UserDirs, MAX_TEXT_STORE_BYTES,
+};
 
 /// Maximum number of bookmarks retained per media key.
 pub const MAX_BOOKMARKS_PER_MEDIA: usize = 256;
@@ -56,7 +58,7 @@ impl MediaBookmarkStore {
     /// cannot be read.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        match read_to_string_capped(path, MAX_TEXT_STORE_BYTES) {
             Ok(text) => Self::parse(&text),
             Err(_) => Self::default(),
         }

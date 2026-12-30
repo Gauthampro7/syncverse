@@ -220,11 +220,31 @@ impl DiscordRichPresence {
     }
 
     #[cfg(unix)]
-    fn socket_path() -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("discord-ipc-0")
+    fn candidate_socket_paths() -> Vec<PathBuf> {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |dir: PathBuf| {
+            if !dir.as_os_str().is_empty() && !bases.contains(&dir) {
+                bases.push(dir);
+            }
+        };
+
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+            push_unique(xdg.join("app").join("com.discordapp.Discord"));
+            push_unique(xdg.join("snap.discord"));
+            push_unique(xdg);
+        }
+        if let Some(tmpdir) = std::env::var_os("TMPDIR").map(PathBuf::from) {
+            push_unique(tmpdir);
+        }
+        push_unique(PathBuf::from("/tmp"));
+
+        let mut candidates = Vec::with_capacity(bases.len() * 10);
+        for base in bases {
+            for idx in 0..=9u8 {
+                candidates.push(base.join(format!("discord-ipc-{idx}")));
+            }
+        }
+        candidates
     }
 
     #[cfg(unix)]
@@ -232,21 +252,22 @@ impl DiscordRichPresence {
         if self.stream.is_some() {
             return true;
         }
-        let path = Self::socket_path();
-        let Ok(mut stream) = UnixStream::connect(path) else {
-            return false;
-        };
         let timeout = Some(Duration::from_millis(50));
-        let _ = stream.set_write_timeout(timeout);
-        let _ = stream.set_read_timeout(timeout);
-
         let handshake = serialize_handshake(&self.client_id);
         let frame = encode_frame(OP_HANDSHAKE, &handshake);
-        if stream.write_all(&frame).is_err() {
-            return false;
+
+        for path in Self::candidate_socket_paths() {
+            let Ok(mut stream) = UnixStream::connect(&path) else {
+                continue;
+            };
+            let _ = stream.set_write_timeout(timeout);
+            let _ = stream.set_read_timeout(timeout);
+            if stream.write_all(&frame).is_ok() {
+                self.stream = Some(stream);
+                return true;
+            }
         }
-        self.stream = Some(stream);
-        true
+        false
     }
 
     #[cfg(unix)]

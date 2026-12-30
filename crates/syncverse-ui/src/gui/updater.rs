@@ -596,15 +596,43 @@ pub fn check_for_updates(current_version: &str) -> Result<Option<UpdateInfo>, Up
     )
 }
 
+/// Single-flight guard preventing concurrent GitHub Releases update-check threads.
+static UPDATE_CHECK_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct UpdateCheckGuard;
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        UPDATE_CHECK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Spawns a background thread to check for application updates without blocking the UI thread.
+///
+/// Guarded by a single-flight atomic flag so rapid repeated clicks cannot spawn unbounded
+/// concurrent HTTP threads.
 pub fn spawn_update_check(
     current_version: &'static str,
     event_tx: Sender<crate::event::UiEvent>,
     ctx: egui::Context,
 ) {
-    let _ = std::thread::Builder::new()
+    if UPDATE_CHECK_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    let spawn_res = std::thread::Builder::new()
         .name("syncverse-updater".into())
         .spawn(move || {
+            let _guard = UpdateCheckGuard;
             match check_for_updates(current_version) {
                 Ok(Some(info)) => {
                     let _ = event_tx.send(crate::event::UiEvent::UpdateAvailable {
@@ -628,6 +656,9 @@ pub fn spawn_update_check(
             }
             ctx.request_repaint();
         });
+    if spawn_res.is_err() {
+        UPDATE_CHECK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Launches the system default web browser or desktop handler for an allowlisted GitHub HTTPS URL.

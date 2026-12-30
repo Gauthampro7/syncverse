@@ -9,8 +9,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use crate::command::PlayerCommand;
 
-/// All 20 video, audio, and playlist MIME types supported by Syncverse,
-/// matching `assets/syncverse.desktop`.
+/// All 22 video, audio, and playlist MIME types supported by Syncverse,
+/// matching `assets/syncverse.desktop` plus PLS and XSPF playlists.
 pub const SUPPORTED_MIME_TYPES: &[&str] = &[
     "video/x-matroska",
     "video/mp4",
@@ -32,6 +32,8 @@ pub const SUPPORTED_MIME_TYPES: &[&str] = &[
     "audio/opus",
     "audio/x-mpegurl",
     "application/vnd.apple.mpegurl",
+    "audio/x-scpls",
+    "application/xspf+xml",
 ];
 
 /// Shared playback metadata and state tracked by the MPRIS D-Bus service.
@@ -609,7 +611,7 @@ mod tests {
 
     #[test]
     fn test_supported_mime_types_matches_desktop_entry() {
-        assert_eq!(SUPPORTED_MIME_TYPES.len(), 20);
+        assert_eq!(SUPPORTED_MIME_TYPES.len(), 22);
         for expected in [
             "video/x-matroska",
             "video/mp4",
@@ -631,6 +633,8 @@ mod tests {
             "audio/opus",
             "audio/x-mpegurl",
             "application/vnd.apple.mpegurl",
+            "audio/x-scpls",
+            "application/xspf+xml",
         ] {
             assert!(
                 SUPPORTED_MIME_TYPES.contains(&expected),
