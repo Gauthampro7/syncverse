@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        1.9.0
+Version:        2.0.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Wed Dec 30 2026 Gautham - 2.0.0-1
+- v2.0.0 release: deep forensic edge-case hardening across audio/streaming reliability, SVREL2 watch-party relay security, GPU/P010LE/histogram/subtitle accuracy, UI/input/settings persistence, OS integration (syncverse:// & playlist associations), and Win32/Linux IPC hardening
+
 * Sun Dec 27 2026 Gautham - 1.9.0-1
 - v1.9.0 release: CLI media toolkit (probe/clip/contact-sheet), live video histogram (Shift+W), saved watch-party rooms, unified chapters/bookmarks drawer (Ctrl+Shift+B), and expanded DSP benchmarks & v1.8 fuzzing
 

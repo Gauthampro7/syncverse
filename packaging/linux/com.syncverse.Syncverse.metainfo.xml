@@ -34,6 +34,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.0.0" date="2026-12-30">
+      <description>
+        <p>
+          Syncverse v2.0.0 delivers deep forensic edge-case hardening across
+          audio and streaming engine reliability, SVREL2 watch-party relay
+          security and moderation, GPU P010LE/histogram/transform/subtitle
+          accuracy, UI/input and full settings persistence, cross-platform
+          playlist and syncverse:// OS associations, and Win32/Linux IPC and
+          thread-safety hardening.
+        </p>
+      </description>
+    </release>
     <release version="1.9.0" date="2026-12-27">
       <description>
         <p>
