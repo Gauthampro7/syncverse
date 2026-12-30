@@ -60,7 +60,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "quicklaunchicon"; Description: "Create a Quick Launch icon"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked; OnlyBelowVersion: 6.1; Check: not IsAdminInstallMode
-Name: "associate_media"; Description: "Associate Syncverse with supported media files (.mkv, .mp4, .m4v, .webm, .avi, .mov, .ts, .flv, .ogg, .ogv, .mp3, .flac, .wav, .opus, .aac)"; GroupDescription: "File Associations:"
+Name: "associate_media"; Description: "Associate Syncverse with supported media, playlist files (.mkv, .mp4, .m4v, .webm, .avi, .mov, .ts, .flv, .ogg, .ogv, .mp3, .flac, .wav, .opus, .aac, .mka, .m3u, .m3u8, .pls, .xspf), and syncverse:// links"; GroupDescription: "File Associations:"
 Name: "firewall"; Description: "Allow Syncverse Watch Party through Windows Firewall (UDP)"; GroupDescription: "Network & Watch Party:"; Check: IsAdminInstallMode
 
 [Files]
@@ -106,6 +106,11 @@ Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAss
 Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".wav"; ValueData: "{#MyAppAssocPrefix}.wav"; Flags: uninsdeletevalue; Tasks: associate_media
 Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".opus"; ValueData: "{#MyAppAssocPrefix}.opus"; Flags: uninsdeletevalue; Tasks: associate_media
 Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".aac"; ValueData: "{#MyAppAssocPrefix}.aac"; Flags: uninsdeletevalue; Tasks: associate_media
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".mka"; ValueData: "{#MyAppAssocPrefix}.mka"; Flags: uninsdeletevalue; Tasks: associate_media
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u"; ValueData: "{#MyAppAssocPrefix}.m3u"; Flags: uninsdeletevalue; Tasks: associate_media
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".m3u8"; ValueData: "{#MyAppAssocPrefix}.m3u8"; Flags: uninsdeletevalue; Tasks: associate_media
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".pls"; ValueData: "{#MyAppAssocPrefix}.pls"; Flags: uninsdeletevalue; Tasks: associate_media
+Root: HKA; Subkey: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".xspf"; ValueData: "{#MyAppAssocPrefix}.xspf"; Flags: uninsdeletevalue; Tasks: associate_media
 
 ; Registered Applications entry
 Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#MyAppName}"; ValueData: "Software\{#MyAppPublisher}\{#MyAppName}\Capabilities"; Flags: uninsdeletevalue
@@ -184,6 +189,37 @@ Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.opus\shell\open\command
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.aac"; ValueType: string; ValueName: ""; ValueData: "AAC Audio File"; Flags: uninsdeletekey; Tasks: associate_media
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.aac\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
 Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.aac\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.mka)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mka"; ValueType: string; ValueName: ""; ValueData: "Matroska Audio File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mka\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.mka\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.m3u)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u"; ValueType: string; ValueName: ""; ValueData: "M3U Playlist File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.m3u8)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u8"; ValueType: string; ValueName: ""; ValueData: "M3U8 UTF-8 Playlist File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u8\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.m3u8\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.pls)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.pls"; ValueType: string; ValueName: ""; ValueData: "PLS Playlist File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.pls\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.pls\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Explorer Context Menu & File Type Associations (.xspf)
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.xspf"; ValueType: string; ValueName: ""; ValueData: "XSPF Playlist File"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.xspf\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\{#MyAppAssocPrefix}.xspf\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
+
+; Custom URL Protocol Handler (syncverse://)
+Root: HKA; Subkey: "Software\Classes\syncverse"; ValueType: string; ValueName: ""; ValueData: "URL:Syncverse Watch-Party Link"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\syncverse"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\syncverse\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey; Tasks: associate_media
+Root: HKA; Subkey: "Software\Classes\syncverse\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: associate_media
 
 ; Right-click "Play with Syncverse" context menu for all video files
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\video\shell\Syncverse"; ValueType: string; ValueName: ""; ValueData: "Play with Syncverse"; Flags: uninsdeletekey

@@ -19,7 +19,7 @@
     </p>
   </description>
 
-  <launchable type="desktop-id">syncverse.desktop</launchable>
+  <launchable type="desktop-id">com.syncverse.Syncverse.desktop</launchable>
 
   <url type="homepage">https://github.com/Gauthampro7/syncverse</url>
   <url type="bugtracker">https://github.com/Gauthampro7/syncverse/issues</url>

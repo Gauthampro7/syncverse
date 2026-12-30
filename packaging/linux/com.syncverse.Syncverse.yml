@@ -39,6 +39,7 @@ modules:
       - cargo build --release --workspace --offline
       - install -Dpm 0755 target/release/syncverse /app/bin/syncverse
       - install -Dpm 0644 assets/syncverse.desktop /app/share/applications/com.syncverse.Syncverse.desktop
+      - sed -i 's/^Icon=syncverse$/Icon=com.syncverse.Syncverse/' /app/share/applications/com.syncverse.Syncverse.desktop
       - install -Dpm 0644 assets/syncverse.svg /app/share/icons/hicolor/scalable/apps/com.syncverse.Syncverse.svg
       - install -Dpm 0644 packaging/linux/com.syncverse.Syncverse.metainfo.xml /app/share/metainfo/com.syncverse.Syncverse.metainfo.xml
     sources:

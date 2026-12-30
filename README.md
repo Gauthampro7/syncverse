@@ -73,6 +73,10 @@ Syncverse is a standalone desktop media player and synchronized watch-party plat
   - **Saved Watch-Party Rooms**: Atomic TSV-persisted `RecentRoomStore` inside Join Watch Party with pin/unpin, rename, relay-aware 1-click reconnect, and zero passcodes on disk.
   - **Persistent Media Bookmarks & Drawer (`Ctrl+Shift+B`)**: Per-media `MediaBookmarkStore` with 1-click bookmarking (`B`), unified Chapters + Bookmarks jump drawer, and Markdown chapter export.
   - **DSP Benchmarks & Fuzz Hardening**: 512-pt FFT & BS.1770 AGC micro-benchmarks plus 17,000+ deterministic fuzz iterations covering QR encoding, stream bookmarks, subtitle search/export, and the loudness leveler.
+- **v2.0.0 Deep Adversarial Audit & Production Hardening**:
+  - **Audio & Streaming Reliability**: Fixed audio-only demux throttle, live Hi-Res/Surround switch flush, CPAL reconfigure deadlock, 7.1 ring capacity (`131,072` samples) & 1–8ch dynamic-rate DSP, instant stream cancellation, HTTP/HLS reconnect recovery, and external audio delay/ReplayGain parity.
+  - **Watch-Party & Relay Security**: Upgraded `SVREL1` relay with per-peer routing IDs (`sender_id`/`dest_id`), closed implicit-join room-lock/ban bypass, DJ hijack, ghost-kick, unauthenticated `HelloAck` reject DoS, and stale post-seek barriers; fixed dual-stack keepalives and `?pass=`/`#fragment` invite links.
+  - **GPU, Subtitles & OS Integration**: Fixed Limited-range Luma/BT.601/709/2020 `VideoHistogram`, 10-bit `P010LE` shader constants, `capture_frame` transform/LUT parity, dual-subtitle `\an7/\an8/\an9` collision avoidance, full v1.1–v1.9 settings persistence, single-instance `syncverse://` & `https://` IPC forwarding, and Linux/Windows `.pls`/`.xspf`/`.mka`/`syncverse://` OS associations.
 - **Terminal / Headless Fallback**: Full TUI presentation mode (`--terminal`) and headless simulation mode (`--headless`) for SSH sessions, CI pipelines, and automated test harnesses.
 
 ---

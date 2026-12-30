@@ -4,6 +4,20 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-30
+
+### Fixed
+- **Audio & Streaming Engine Reliability**: Fixed audio-only MP3/FLAC/Opus/WAV demux throttle, live Hi-Res/Surround format switch flush & livelock, CPAL reconfigure silence deadlock, Hi-Res 7.1 ring capacity (`131,072` samples) & 3–5ch ITU downmix, 1–8ch & dynamic sample-rate DSP (`EQ`/`Compressor`/`NightMode`), instant stream cancellation on Stop/shutdown, HTTP/HLS `reconnect_on_network_error` & live-drop backoff recovery, live-stream seek/A–B/contact-sheet guards, and external audio delay/ReplayGain parity.
+- **Watch-Party Protocol & Relay Security**: Upgraded `SVREL1` relay with per-peer routing IDs (`sender_id`/`dest_id`) eliminating multi-peer collisions, relay-IP self-ban, and peer-to-Host spoofing; closed implicit-join room-lock/ban bypass, DJ username-overwrite hijack, bare-username ghost-kick, unauthenticated `HelloAck` reject DoS, stale post-seek/pause barriers, and Host Migration governance/relay loss; capped UPnP HTTP reads & LAN room maps and fixed dual-stack keepalives & `?pass=`/`#fragment` invite links.
+- **GPU, Histogram & Subtitles Accuracy**: Fixed Limited-range Luma expansion & BT.601/709/2020 matrices in `VideoHistogram`, 10-bit `P010LE` limited-range shader constants, `capture_frame` transform/LUT parity, dual-subtitle `\an7/\an8/\an9` & multi-cue collision avoidance, on-demand embedded subtitle indexing for `Ctrl+Shift+F` & export, delay-aware search jump, and stale secondary-sub cleanup.
+- **UI, Input, Persistence & OS Integration**: Fixed multi-modal double-Escape, `Ctrl+Q` during shortcut capture, Shift/equals hotkey double-firing, Sleep Timer mute/slider edge cases, full v1.1–v1.9 settings persistence + Mute-on-Minimize, dynamic Command Palette shortcut chips, `syncverse://` & `https://` single-instance IPC forwarding, CLI `clip` same-file/hardlink protection & `probe --timeout`, Win32 idle media-key release & `IsWindow`/`GW_OWNER` taskbar validation, Linux `inhibit.rs` D-Bus cookie race, `updater.rs` single-flight guard, bounded file readers, and Discord IPC multi-socket/Flatpak discovery.
+
+### Added
+- **Cross-Platform Playlist & `syncverse://` OS Associations**: Registered `.pls`, `.xspf`, and `x-scheme-handler/syncverse` MIME types in `assets/syncverse.desktop`, aligned Flatpak icon rewriting (`Icon=com.syncverse.Syncverse`) and AppStream `<launchable>` desktop-id, and added `.pls`, `.xspf`, `.mka`, `.m3u`, `.m3u8`, and `syncverse://` URL protocol handler registration to `packaging/windows/installer.iss`.
+
+### Changed
+- Updated `README.md` with `v2.0.0` production hardening highlights and `syncverse://` OS protocol handler notes.
+
 ## [1.9.0] - 2026-12-27
 
 ### Added
