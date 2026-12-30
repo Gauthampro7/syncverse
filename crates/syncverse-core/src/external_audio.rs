@@ -285,6 +285,7 @@ pub struct ExternalAudioSource {
     decoder: UniversalAudioDecoder,
     audio_track_index: usize,
     duration_ms: u64,
+    replay_gain: Option<syncverse_demux::ReplayGainTags>,
     pending_frames: VecDeque<AudioFramePCM>,
     eof: bool,
 }
@@ -328,6 +329,10 @@ impl ExternalAudioSource {
             .ok_or_else(|| ExternalAudioError::NoAudioStream(path.display().to_string()))?;
 
         let duration_ms = info.duration_ms.unwrap_or(0);
+        let replay_gain = selected_track
+            .replay_gain
+            .clone()
+            .or_else(|| info.replay_gain.clone());
         let audio_track_id = selected_track.track_id;
         let audio_track_index = usize::try_from(audio_track_id)
             .map_err(|_| ExternalAudioError::NoAudioStream(path.display().to_string()))?;
@@ -368,9 +373,17 @@ impl ExternalAudioSource {
             decoder,
             audio_track_index,
             duration_ms,
+            replay_gain,
             pending_frames: VecDeque::new(),
             eof: false,
         })
+    }
+
+    /// Returns container or track-level ReplayGain / EBU R128 loudness tags captured from the
+    /// external audio stream at [`Self::open`], if present.
+    #[inline]
+    pub fn replay_gain_tags(&self) -> Option<&syncverse_demux::ReplayGainTags> {
+        self.replay_gain.as_ref()
     }
 
     /// Returns the filesystem path of the opened external audio file.
@@ -439,11 +452,11 @@ impl ExternalAudioSource {
     /// Seeks the external audio stream to `target_ms`, flushing decoder buffers, clearing queued
     /// frames, and resetting EOF state so subsequent [`Self::next_frame`] calls resume cleanly.
     pub fn seek_ms(&mut self, target_ms: u64) -> Result<(), ExternalAudioError> {
+        self.pending_frames.clear();
         self.demuxer
             .seek_to(target_ms)
             .map_err(|source| ExternalAudioError::SeekFailed { target_ms, source })?;
         self.decoder.flush_buffers();
-        self.pending_frames.clear();
         self.eof = false;
         Ok(())
     }

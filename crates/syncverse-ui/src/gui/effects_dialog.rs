@@ -470,7 +470,7 @@ impl EffectsDialog {
         let mut close_dialog = false;
         let mut is_open = self.is_open;
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             close_dialog = true;
         }
 
@@ -711,7 +711,7 @@ impl EffectsDialog {
                             ui.vertical(|ui| {
                                 let mut comp_changed = false;
                                 ui.horizontal(|ui| {
-                                    if ui.checkbox(&mut self.compressor_enabled, "Night Mode (Compressor)").changed() {
+                                    if ui.checkbox(&mut self.compressor_enabled, "Dynamic Range Compressor").changed() {
                                         comp_changed = true;
                                         if !self.compressor_enabled {
                                             self.compressor_auto_enabled_until = None;

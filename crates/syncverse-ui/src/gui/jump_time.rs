@@ -127,8 +127,8 @@ impl JumpToTimeDialog {
         let mut close_dialog = false;
         let mut is_open = self.is_open;
 
-        // Escape cancels and closes dialog
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        // Escape cancels and closes dialog (consume_key avoids double-close with central Escape router)
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             close_dialog = true;
         }
 

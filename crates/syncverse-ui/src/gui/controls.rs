@@ -1541,7 +1541,7 @@ impl PlaybackControlsBar {
                 info_state,
                 ControlAccent::Sky,
                 false,
-                "Media Information & Codec Statistics (Ctrl+I)",
+                "Media Information & Codec Statistics (Ctrl+J)",
             )
             .clicked()
             {

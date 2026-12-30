@@ -23,13 +23,82 @@ use syncverse_codecs::{soft_clip_sample, LinearResampler};
 
 use crate::error::CoreError;
 
+/// Adapts interleaved `f32` PCM samples from `in_ch` channels to `out_ch` channels.
+///
+/// Applies ITU-R BS.775 downmixing for 3.0 (L/R/C), 4.0 Quad (L/R/SL/SR), 5.0 (L/R/C/SL/SR),
+/// 5.1, and 7.1 surround layouts targeting a stereo output, folding Center and Surround channels
+/// at `-3 dB` (`1/sqrt(2)`) with headroom normalization and soft clipping to prevent distortion.
+pub fn adapt_audio_channels(input: &[f32], in_ch: u16, out_ch: u16, out: &mut Vec<f32>) {
+    out.clear();
+    let in_c = in_ch as usize;
+    let out_c = out_ch as usize;
+    if in_c == 0 || out_c == 0 {
+        return;
+    }
+    let frames = input.len() / in_c;
+    out.reserve(frames * out_c);
+
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+    for frame in input.chunks_exact(in_c) {
+        if in_c == 2 && out_c == 1 {
+            // Stereo -> Mono downmix
+            out.push((frame[0] + frame[1]) * 0.5);
+        } else if in_c == 1 && out_c >= 2 {
+            // Mono -> Stereo (zero-pad extra surround channels)
+            out.push(frame[0]);
+            out.push(frame[0]);
+            for _ in 2..out_c {
+                out.push(0.0);
+            }
+        } else if in_c == 3 && out_c == 2 {
+            // 3.0 (L, R, C) -> Stereo
+            let left = frame[0] + frame[2] * INV_SQRT2;
+            let right = frame[1] + frame[2] * INV_SQRT2;
+            out.push(soft_clip_sample(left * INV_SQRT2));
+            out.push(soft_clip_sample(right * INV_SQRT2));
+        } else if in_c == 4 && out_c == 2 {
+            // 4.0 Quad (L, R, SL, SR) -> Stereo
+            let left = frame[0] + frame[2] * INV_SQRT2;
+            let right = frame[1] + frame[3] * INV_SQRT2;
+            out.push(soft_clip_sample(left * INV_SQRT2));
+            out.push(soft_clip_sample(right * INV_SQRT2));
+        } else if in_c == 5 && out_c == 2 {
+            // 5.0 (L, R, C, SL, SR) -> Stereo
+            let left = frame[0] + frame[2] * INV_SQRT2 + frame[3] * INV_SQRT2;
+            let right = frame[1] + frame[2] * INV_SQRT2 + frame[4] * INV_SQRT2;
+            out.push(soft_clip_sample(left * INV_SQRT2));
+            out.push(soft_clip_sample(right * INV_SQRT2));
+        } else if in_c >= 6 && out_c == 2 {
+            // ITU-R BS.775 5.1 / 7.1 -> Stereo safety downmix when surround passthrough targets a stereo DAC
+            let mut left = frame[0] + frame[2] * INV_SQRT2 + frame[4] * INV_SQRT2;
+            let mut right = frame[1] + frame[2] * INV_SQRT2 + frame[5] * INV_SQRT2;
+            if in_c >= 8 {
+                left += frame[6] * INV_SQRT2;
+                right += frame[7] * INV_SQRT2;
+            }
+            // Normalize headroom gently to avoid clipping on dense surround mixes.
+            out.push(soft_clip_sample(left * INV_SQRT2));
+            out.push(soft_clip_sample(right * INV_SQRT2));
+        } else if in_c > 2 && out_c == 1 {
+            let sum: f32 = frame.iter().copied().sum();
+            out.push(soft_clip_sample(sum / (in_c as f32)));
+        } else {
+            let copy_len = in_c.min(out_c);
+            out.extend_from_slice(&frame[..copy_len]);
+            out.resize(out.len() + (out_c - copy_len), 0.0);
+        }
+    }
+}
+
 /// Error type returned by [`AudioSink`] operations.
 pub type AudioSinkError = CoreError;
 
 /// Power-of-two capacity (in `f32` samples) for [`CpalAudioSink`]'s lock-free ring buffer.
 ///
-/// 32,768 samples = 16,384 stereo frames (~341 ms at 48 kHz stereo, 128 KiB).
-const CPAL_RING_CAPACITY: usize = 32_768;
+/// 131,072 samples = 65,536 stereo frames (~1.36 s at 48 kHz stereo, ~85 ms at 192 kHz 8-ch 7.1,
+/// 512 KiB).
+const CPAL_RING_CAPACITY: usize = 131_072;
 
 /// Preferred low-latency hardware period size in frames (~10.67 ms at 48 kHz).
 const PREFERRED_HW_BUFFER_FRAMES: u32 = 512;
@@ -547,44 +616,7 @@ impl CpalRingEngine {
     }
 
     fn adapt_channels(input: &[f32], in_ch: u16, out_ch: u16, out: &mut Vec<f32>) {
-        out.clear();
-        let in_c = in_ch as usize;
-        let out_c = out_ch as usize;
-        let frames = input.len() / in_c;
-        out.reserve(frames * out_c);
-
-        for frame in input.chunks_exact(in_c) {
-            if in_c == 2 && out_c == 1 {
-                // Stereo -> Mono downmix
-                out.push((frame[0] + frame[1]) * 0.5);
-            } else if in_c == 1 && out_c >= 2 {
-                // Mono -> Stereo (zero-pad extra surround channels)
-                out.push(frame[0]);
-                out.push(frame[0]);
-                for _ in 2..out_c {
-                    out.push(0.0);
-                }
-            } else if in_c >= 6 && out_c == 2 {
-                // ITU-R BS.775 5.1 / 7.1 -> Stereo safety downmix when surround passthrough targets a stereo DAC
-                const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-                let mut left = frame[0] + frame[2] * INV_SQRT2 + frame[4] * INV_SQRT2;
-                let mut right = frame[1] + frame[2] * INV_SQRT2 + frame[5] * INV_SQRT2;
-                if in_c >= 8 {
-                    left += frame[6] * INV_SQRT2;
-                    right += frame[7] * INV_SQRT2;
-                }
-                // Normalize headroom gently to avoid clipping on dense surround mixes.
-                out.push(soft_clip_sample(left * 0.707_106_77));
-                out.push(soft_clip_sample(right * 0.707_106_77));
-            } else if in_c > 2 && out_c == 1 {
-                let sum: f32 = frame.iter().copied().sum();
-                out.push(soft_clip_sample(sum / (in_c as f32)));
-            } else {
-                let copy_len = in_c.min(out_c);
-                out.extend_from_slice(&frame[..copy_len]);
-                out.resize(out.len() + (out_c - copy_len), 0.0);
-            }
-        }
+        adapt_audio_channels(input, in_ch, out_ch, out);
     }
 
     fn flush(&mut self) -> Result<(), AudioSinkError> {
@@ -1129,13 +1161,22 @@ impl CpalAudioSink {
         // backends do not reject reopening the same or shared hardware device.
         self.stream = None;
 
-        let (stream, actual_hw_frames) = Self::build_and_start_stream(
+        let (stream, actual_hw_frames) = match Self::build_and_start_stream(
             &device,
             stream_config,
             sample_format,
             estimated_hw_frames,
             Arc::clone(&new_engine.shared),
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.engine
+                    .shared
+                    .device_healthy
+                    .store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
         new_engine.hw_buffer_frames = actual_hw_frames;
 
         let sample_format_label = match sample_format {
@@ -1207,13 +1248,22 @@ impl CpalAudioSink {
 
         self.stream = None;
 
-        let (stream, actual_hw_frames) = Self::build_and_start_stream(
+        let (stream, actual_hw_frames) = match Self::build_and_start_stream(
             &device,
             stream_config,
             sample_format,
             estimated_hw_frames,
             Arc::clone(&new_engine.shared),
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.engine
+                    .shared
+                    .device_healthy
+                    .store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
         new_engine.hw_buffer_frames = actual_hw_frames;
 
         let sample_format_label = match sample_format {

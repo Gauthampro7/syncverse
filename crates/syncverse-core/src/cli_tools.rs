@@ -5,9 +5,11 @@
 //! storyboard generation without launching a graphical window.
 
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use syncverse_codecs::{
     export_smart_clip, ClipExportError, ClipExportMode, ClipExportOptions, ClipExportResult,
@@ -238,8 +240,17 @@ fn push_json_opt_u32(out: &mut String, val: Option<u32>) {
 // 1. Media Probe Utility (`probe`)
 // =============================================================================
 
+/// Default network timeout in seconds for `syncverse probe <url>`.
+pub const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 15;
+
+/// Minimum allowed network probe timeout in seconds.
+const MIN_PROBE_TIMEOUT_SECS: u64 = 1;
+
+/// Maximum allowed network probe timeout in seconds.
+const MAX_PROBE_TIMEOUT_SECS: u64 = 300;
+
 /// Parsed CLI options for the `syncverse probe` subcommand.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeCliOptions {
     /// Local media file path or network stream URL to probe.
     pub target: String,
@@ -247,6 +258,19 @@ pub struct ProbeCliOptions {
     pub json: bool,
     /// Display subcommand usage help and exit without probing.
     pub show_help: bool,
+    /// Network probe timeout in seconds (`1..=300`, default `15`).
+    pub timeout_secs: u64,
+}
+
+impl Default for ProbeCliOptions {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            json: false,
+            show_help: false,
+            timeout_secs: DEFAULT_PROBE_TIMEOUT_SECS,
+        }
+    }
 }
 
 /// Returns the formatted CLI usage manual for `syncverse probe`.
@@ -256,13 +280,14 @@ USAGE:
   syncverse probe <FILE|URL> [OPTIONS]
 
 OPTIONS:
-  --json, -j        Emit machine-readable RFC 8259 JSON metadata
-  -h, --help        Display this help message
+  --json, -j          Emit machine-readable RFC 8259 JSON metadata
+  --timeout <SECS>    Network stream probe timeout in seconds (1..=300, default: 15)
+  -h, --help          Display this help message
 
 EXAMPLES:
   syncverse probe movie.mkv
   syncverse probe movie.mkv --json
-  syncverse probe https://example.com/stream.m3u8 --json
+  syncverse probe https://example.com/stream.m3u8 --json --timeout 10
 "
 }
 
@@ -270,9 +295,12 @@ EXAMPLES:
 pub fn parse_probe_cli_args(args: &[String]) -> Result<ProbeCliOptions, CliToolError> {
     let mut target: Option<String> = None;
     let mut json = false;
+    let mut timeout_secs = DEFAULT_PROBE_TIMEOUT_SECS;
     let mut positional_only = false;
+    let mut i = 0;
 
-    for arg in args {
+    while i < args.len() {
+        let arg = &args[i];
         if positional_only {
             if target.is_some() {
                 return Err(CliToolError::InvalidArguments(format!(
@@ -280,36 +308,52 @@ pub fn parse_probe_cli_args(args: &[String]) -> Result<ProbeCliOptions, CliToolE
                 )));
             }
             target = Some(arg.clone());
+            i += 1;
             continue;
         }
 
-        match arg.as_str() {
-            "-h" | "--help" => {
-                return Ok(ProbeCliOptions {
-                    target: String::new(),
-                    json: false,
-                    show_help: true,
-                });
-            }
-            "--json" | "-j" => {
-                json = true;
-            }
-            "--" => {
-                positional_only = true;
-            }
-            other if other.starts_with('-') => {
+        if arg == "-h" || arg == "--help" {
+            return Ok(ProbeCliOptions {
+                show_help: true,
+                ..ProbeCliOptions::default()
+            });
+        } else if arg == "--json" || arg == "-j" {
+            json = true;
+            i += 1;
+        } else if arg == "--" {
+            positional_only = true;
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--timeout=") {
+            let parsed: u64 = val.trim().parse().map_err(|_| {
+                CliToolError::InvalidArguments(format!(
+                    "invalid --timeout value '{val}' (expected integer seconds in 1..=300)"
+                ))
+            })?;
+            timeout_secs = parsed.clamp(MIN_PROBE_TIMEOUT_SECS, MAX_PROBE_TIMEOUT_SECS);
+            i += 1;
+        } else if arg == "--timeout" {
+            let val = args.get(i + 1).ok_or_else(|| {
+                CliToolError::MissingArgument("missing seconds value for '--timeout'".into())
+            })?;
+            let parsed: u64 = val.trim().parse().map_err(|_| {
+                CliToolError::InvalidArguments(format!(
+                    "invalid --timeout value '{val}' (expected integer seconds in 1..=300)"
+                ))
+            })?;
+            timeout_secs = parsed.clamp(MIN_PROBE_TIMEOUT_SECS, MAX_PROBE_TIMEOUT_SECS);
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(CliToolError::InvalidArguments(format!(
+                "unknown flag '{arg}' for 'probe'"
+            )));
+        } else {
+            if target.is_some() {
                 return Err(CliToolError::InvalidArguments(format!(
-                    "unknown flag '{other}' for 'probe'"
+                    "unexpected extra argument '{arg}' for 'probe'"
                 )));
             }
-            other => {
-                if target.is_some() {
-                    return Err(CliToolError::InvalidArguments(format!(
-                        "unexpected extra argument '{other}' for 'probe'"
-                    )));
-                }
-                target = Some(other.to_string());
-            }
+            target = Some(arg.clone());
+            i += 1;
         }
     }
 
@@ -327,6 +371,7 @@ pub fn parse_probe_cli_args(args: &[String]) -> Result<ProbeCliOptions, CliToolE
         target: normalize_target_path(trimmed),
         json,
         show_help: false,
+        timeout_secs,
     })
 }
 
@@ -640,8 +685,18 @@ fn infer_container_format_from_target(target: &str, is_network: bool) -> String 
 }
 
 /// Probes a local media file or network stream URL (`http://`, `https://`, `rtsp://`, `rtmp://`)
-/// via [`UniversalDemuxer`] and returns a structured [`MediaProbeReport`].
+/// via [`UniversalDemuxer`] with the default network timeout ([`DEFAULT_PROBE_TIMEOUT_SECS`])
+/// and returns a structured [`MediaProbeReport`].
 pub fn probe_media(target: &str) -> Result<MediaProbeReport, CliToolError> {
+    probe_media_with_timeout(target, DEFAULT_PROBE_TIMEOUT_SECS)
+}
+
+/// Probes a local media file or network stream URL via [`UniversalDemuxer`] with an explicit
+/// network timeout in seconds (clamped to `1..=300`) enforced via a cancellable watchdog thread.
+pub fn probe_media_with_timeout(
+    target: &str,
+    timeout_secs: u64,
+) -> Result<MediaProbeReport, CliToolError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(CliToolError::MissingArgument(
@@ -653,9 +708,47 @@ pub fn probe_media(target: &str) -> Result<MediaProbeReport, CliToolError> {
     let is_network = is_network_stream_url(&normalized);
 
     let (demuxer, container_format) = if is_network {
+        let clamped_timeout = timeout_secs.clamp(MIN_PROBE_TIMEOUT_SECS, MAX_PROBE_TIMEOUT_SECS);
         let cancel = Arc::new(AtomicBool::new(false));
-        let demux = UniversalDemuxer::open_url(&normalized, cancel)
-            .map_err(|e| CliToolError::ProbeFailed(e.to_string()))?;
+        let done_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let watchdog_cancel = Arc::clone(&cancel);
+        let watchdog_signal = Arc::clone(&done_signal);
+        let watchdog = std::thread::Builder::new()
+            .name("syncverse-probe-watchdog".into())
+            .spawn(move || {
+                let (lock, cvar) = &*watchdog_signal;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (done, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_secs(clamped_timeout), |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    watchdog_cancel.store(true, Ordering::Release);
+                }
+            })
+            .ok();
+
+        let open_result = UniversalDemuxer::open_url(&normalized, Arc::clone(&cancel));
+
+        {
+            let (lock, cvar) = &*done_signal;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+
+        let demux = open_result.map_err(|e| {
+            if cancel.load(Ordering::Acquire) {
+                CliToolError::ProbeFailed(format!(
+                    "network probe timed out after {clamped_timeout}s: {e}"
+                ))
+            } else {
+                CliToolError::ProbeFailed(e.to_string())
+            }
+        })?;
         let fmt = infer_container_format_from_target(&normalized, true);
         (demux, fmt)
     } else {
@@ -883,6 +976,51 @@ pub fn parse_clip_cli_args(args: &[String]) -> Result<ClipCliOptions, CliToolErr
     })
 }
 
+/// Returns `true` when `input` and `output` resolve to the same filesystem file, preventing
+/// destructive in-place truncation during clip export.
+fn paths_refer_to_same_file(input: &Path, output: &Path) -> bool {
+    if input == output {
+        return true;
+    }
+
+    let input_canon = fs::canonicalize(input).ok();
+    let output_canon = fs::canonicalize(output).ok();
+
+    if let (Some(in_c), Some(out_c)) = (&input_canon, &output_canon) {
+        if in_c == out_c {
+            return true;
+        }
+    }
+
+    // When output does not exist yet, resolve its parent directory canonically + filename.
+    if output_canon.is_none() {
+        if let (Some(in_c), Some(out_name)) = (&input_canon, output.file_name()) {
+            let parent = match output.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Ok(parent_canon) = fs::canonicalize(parent) {
+                if parent_canon.join(out_name) == *in_c {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // On Unix, compare (dev, ino) to catch hardlinks and symlinks pointing to the same inode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(in_meta), Ok(out_meta)) = (fs::metadata(input), fs::metadata(output)) {
+            if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Executes a headless smart clip export using [`syncverse_codecs::export_smart_clip`].
 pub fn run_clip_cli(opts: &ClipCliOptions) -> Result<ClipExportResult, CliToolError> {
     if opts.start_ms >= opts.end_ms {
@@ -890,6 +1028,12 @@ pub fn run_clip_cli(opts: &ClipCliOptions) -> Result<ClipExportResult, CliToolEr
             "invalid clip range: start_ms ({}) must be strictly less than end_ms ({})",
             opts.start_ms, opts.end_ms
         )));
+    }
+
+    if paths_refer_to_same_file(&opts.input, &opts.output) {
+        return Err(CliToolError::InvalidArguments(
+            "output path must differ from input file".into(),
+        ));
     }
 
     let mode = if opts.frame_accurate {
