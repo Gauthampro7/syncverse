@@ -27,6 +27,8 @@ use thiserror::Error;
 pub const SETTINGS_VERSION: u32 = 1;
 /// Maximum number of per-file resume entries retained (LRU).
 pub const RESUME_CAPACITY: usize = 500;
+/// Maximum number of per-media playback profile entries retained (LRU).
+pub const MEDIA_PROFILE_CAPACITY: usize = 512;
 /// Number of bytes hashed at each end of a file by [`FileKey`].
 pub const FILE_KEY_SAMPLE: u64 = 64 * 1024;
 
@@ -84,6 +86,11 @@ impl UserDirs {
 
     /// Resolves directories using a custom variable lookup (used by tests).
     ///
+    /// Precedence:
+    /// 1. `SYNCVERSE_CONFIG_DIR` (isolates both config and state under that directory via [`Self::portable_at`]).
+    /// 2. Platform defaults (`XDG_CONFIG_HOME` / `XDG_STATE_HOME`, `APPDATA` / `LOCALAPPDATA`,
+    ///    `USERPROFILE`, `HOMEDRIVE+HOMEPATH`, `HOME`).
+    ///
     /// Missing, empty, or whitespace-only environment variables are treated as unset.
     pub fn from_lookup(
         get: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -95,6 +102,9 @@ impl UserDirs {
                     .unwrap_or_else(|| !v.is_empty())
             })
         };
+        if let Some(override_dir) = non_empty("SYNCVERSE_CONFIG_DIR") {
+            return Ok(Self::portable_at(PathBuf::from(override_dir)));
+        }
         let p = |k: &str| non_empty(k).map(PathBuf::from);
         let home = p("HOME");
         let win_profile = p("USERPROFILE").or_else(|| {
@@ -124,6 +134,33 @@ impl UserDirs {
         })
     }
 
+    /// Returns self-contained portable directories rooted directly under `base_dir`
+    /// (`base_dir/config`, `base_dir/state`).
+    pub fn portable_at(base_dir: PathBuf) -> Self {
+        Self {
+            config: base_dir.join("config"),
+            state: base_dir.join("state"),
+        }
+    }
+
+    /// Detects whether portable mode should be activated relative to the executable directory.
+    ///
+    /// Returns `Some(exe_dir.join("portable"))` when:
+    /// - `force_portable` is `true` (e.g. `--portable` CLI flag), OR
+    /// - a `.syncverse-portable` marker file exists in `exe_dir`, OR
+    /// - a `portable/` directory exists inside `exe_dir`.
+    ///
+    /// Returns `None` if `exe_dir` is `None` or no portable trigger is present.
+    pub fn detect_portable_dir(exe_dir: Option<&Path>, force_portable: bool) -> Option<PathBuf> {
+        let dir = exe_dir?;
+        let portable_subdir = dir.join("portable");
+        if force_portable || dir.join(".syncverse-portable").exists() || portable_subdir.is_dir() {
+            Some(portable_subdir)
+        } else {
+            None
+        }
+    }
+
     /// Directories rooted under one base directory (`base/config`, `base/state`).
     pub fn under(base: impl AsRef<Path>) -> Self {
         Self {
@@ -145,6 +182,11 @@ impl UserDirs {
     /// `resume.tsv` path.
     pub fn resume_path(&self) -> PathBuf {
         self.state.join("resume.tsv")
+    }
+
+    /// `media_profiles.tsv` path (per-media playback profile store).
+    pub fn media_profiles_path(&self) -> PathBuf {
+        self.state.join("media_profiles.tsv")
     }
 
     /// `queue.m3u` path (playlist autosave).
@@ -395,10 +437,18 @@ pub mod keys {
     pub const UI_ZOOM: &str = "ui_zoom";
     /// Automatically mute playback while the window is minimized (`true`/`false`).
     pub const MUTE_ON_MINIMIZE: &str = "mute_on_minimize";
+    /// HDR tone-mapping operator (`"bt2390"`, `"aces"`, `"hable"`, `"reinhard"`, or `"none"`).
+    pub const TONEMAP_OPERATOR: &str = "tonemap_operator";
+    /// Target SDR white luminance in nits (`80.0..=400.0`, default `203.0`).
+    pub const SDR_WHITE_NITS: &str = "sdr_white_nits";
 }
 
 /// Default ReplayGain normalization mode when [`keys::REPLAY_GAIN_MODE`] is unset or unrecognized.
 pub const DEFAULT_REPLAY_GAIN_MODE: &str = "track";
+/// Default HDR tone-mapping operator when [`keys::TONEMAP_OPERATOR`] is unset or unrecognized.
+pub const DEFAULT_TONEMAP_OPERATOR: &str = "bt2390";
+/// Default target SDR white luminance in nits when [`keys::SDR_WHITE_NITS`] is unset or invalid.
+pub const DEFAULT_SDR_WHITE_NITS: f32 = 203.0;
 /// Default preferred audio languages when [`keys::PREFERRED_AUDIO_LANGS`] is unset (empty = container default).
 pub const DEFAULT_PREFERRED_AUDIO_LANGS: &str = "";
 /// Default preferred subtitle languages when [`keys::PREFERRED_SUB_LANGS`] is unset.
@@ -882,6 +932,53 @@ impl Settings {
     pub fn set_mute_on_minimize(&mut self, mute: bool) {
         self.set_bool(keys::MUTE_ON_MINIMIZE, mute);
     }
+
+    /// Returns the HDR tone-mapping operator (`"bt2390"`, `"aces"`, `"hable"`, `"reinhard"`,
+    /// or `"none"`), defaulting to `"bt2390"`.
+    pub fn tonemap_operator(&self) -> &'static str {
+        match self
+            .get(keys::TONEMAP_OPERATOR)
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("aces") => "aces",
+            Some("hable") => "hable",
+            Some("reinhard") => "reinhard",
+            Some("none") => "none",
+            _ => DEFAULT_TONEMAP_OPERATOR,
+        }
+    }
+
+    /// Sets the HDR tone-mapping operator, normalizing unrecognized values to `"bt2390"`.
+    pub fn set_tonemap_operator(&mut self, operator: &str) {
+        let normalized = match operator.trim().to_ascii_lowercase().as_str() {
+            "aces" => "aces",
+            "hable" => "hable",
+            "reinhard" => "reinhard",
+            "none" => "none",
+            _ => DEFAULT_TONEMAP_OPERATOR,
+        };
+        self.set(keys::TONEMAP_OPERATOR, normalized);
+    }
+
+    /// Returns the target SDR white luminance in nits clamped to `80.0..=400.0`,
+    /// defaulting to `203.0`.
+    pub fn sdr_white_nits(&self) -> f32 {
+        self.get_f32(keys::SDR_WHITE_NITS)
+            .map(|v| v.clamp(80.0, 400.0))
+            .unwrap_or(DEFAULT_SDR_WHITE_NITS)
+    }
+
+    /// Sets the target SDR white luminance in nits, clamping finite values to `80.0..=400.0`
+    /// and falling back to `203.0` for non-finite inputs.
+    pub fn set_sdr_white_nits(&mut self, nits: f32) {
+        let v = if nits.is_finite() {
+            nits.clamp(80.0, 400.0)
+        } else {
+            DEFAULT_SDR_WHITE_NITS
+        };
+        self.set(keys::SDR_WHITE_NITS, format!("{v:.1}"));
+    }
 }
 
 // ───────────────────────────── file key ─────────────────────────────
@@ -1165,6 +1262,240 @@ impl ResumeStore {
     }
 }
 
+// ────────────────────────── media profile store ──────────────────────────
+
+fn sanitize_tsv_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '\t')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_aspect_mode(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() || c == '\t' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "auto".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_profile_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Per-media remembered playback profile (tracks, delays, speed, aspect mode).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaProfile {
+    /// Selected audio stream index (`None` = container default).
+    pub audio_track_index: Option<usize>,
+    /// Selected subtitle stream index (`None` = default/off).
+    pub subtitle_track_index: Option<usize>,
+    /// Audio delay in milliseconds (signed).
+    pub audio_delay_ms: i64,
+    /// Subtitle delay in milliseconds (signed).
+    pub subtitle_delay_ms: i64,
+    /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
+    pub speed: f32,
+    /// Aspect ratio override label (e.g. `"auto"`, `"16:9"`, `"21:9"`).
+    pub aspect_mode: String,
+    /// Unix epoch timestamp in seconds when this profile was last updated.
+    pub updated_epoch_secs: u64,
+}
+
+impl Default for MediaProfile {
+    fn default() -> Self {
+        Self {
+            audio_track_index: None,
+            subtitle_track_index: None,
+            audio_delay_ms: 0,
+            subtitle_delay_ms: 0,
+            speed: 1.0,
+            aspect_mode: "auto".to_string(),
+            updated_epoch_secs: 0,
+        }
+    }
+}
+
+impl MediaProfile {
+    fn to_tsv_line(&self, key: &str) -> Option<String> {
+        let safe_key = sanitize_tsv_token(key);
+        if safe_key.is_empty() {
+            return None;
+        }
+        let audio = self
+            .audio_track_index
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "-1".to_string());
+        let sub = self
+            .subtitle_track_index
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "-1".to_string());
+        let speed = sanitize_profile_speed(self.speed);
+        let aspect = sanitize_aspect_mode(&self.aspect_mode);
+        Some(format!(
+            "{safe_key}\t{audio}\t{sub}\t{}\t{}\t{speed:.3}\t{aspect}\t{}",
+            self.audio_delay_ms, self.subtitle_delay_ms, self.updated_epoch_secs
+        ))
+    }
+
+    fn from_tsv_line(line: &str) -> Option<(String, Self)> {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 8 {
+            return None;
+        }
+        let key = sanitize_tsv_token(fields[0]);
+        if key.is_empty() {
+            return None;
+        }
+        let parse_opt_idx = |s: &str| -> Option<Option<usize>> {
+            let v: i64 = s.parse().ok()?;
+            if v < 0 {
+                Some(None)
+            } else {
+                Some(usize::try_from(v).ok())
+            }
+        };
+        let audio_track_index = parse_opt_idx(fields[1])?;
+        let subtitle_track_index = parse_opt_idx(fields[2])?;
+        let audio_delay_ms: i64 = fields[3].parse().ok()?;
+        let subtitle_delay_ms: i64 = fields[4].parse().ok()?;
+        let speed = sanitize_profile_speed(fields[5].parse().ok()?);
+        let aspect_mode = sanitize_aspect_mode(fields[6]);
+        let updated_epoch_secs: u64 = fields[7].parse().ok()?;
+        Some((
+            key,
+            Self {
+                audio_track_index,
+                subtitle_track_index,
+                audio_delay_ms,
+                subtitle_delay_ms,
+                speed,
+                aspect_mode,
+                updated_epoch_secs,
+            },
+        ))
+    }
+}
+
+/// Bounded LRU store (max [`MEDIA_PROFILE_CAPACITY`] entries) of per-media [`MediaProfile`]
+/// records persisted atomically as TSV (`media_profiles.tsv`) with a 4 MiB read cap.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaProfileStore {
+    entries: Vec<(String, MediaProfile)>,
+}
+
+impl MediaProfileStore {
+    /// Creates an empty [`MediaProfileStore`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of stored media profiles.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no media profiles are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up a profile by key without altering LRU recency.
+    pub fn get(&self, key: &str) -> Option<&MediaProfile> {
+        let safe_key = sanitize_tsv_token(key);
+        self.entries
+            .iter()
+            .find(|(k, _)| k == &safe_key)
+            .map(|(_, p)| p)
+    }
+
+    /// Inserts or replaces a profile as most recently used, evicting the oldest entry
+    /// beyond [`MEDIA_PROFILE_CAPACITY`]. Empty keys are ignored.
+    pub fn put(&mut self, key: impl Into<String>, mut profile: MediaProfile) {
+        let raw_key = key.into();
+        let safe_key = sanitize_tsv_token(&raw_key);
+        if safe_key.is_empty() {
+            return;
+        }
+        profile.speed = sanitize_profile_speed(profile.speed);
+        profile.aspect_mode = sanitize_aspect_mode(&profile.aspect_mode);
+        self.entries.retain(|(k, _)| k != &safe_key);
+        self.entries.insert(0, (safe_key, profile));
+        self.entries.truncate(MEDIA_PROFILE_CAPACITY);
+    }
+
+    /// Removes a profile by key, returning it if present.
+    pub fn remove(&mut self, key: &str) -> Option<MediaProfile> {
+        let safe_key = sanitize_tsv_token(key);
+        let idx = self.entries.iter().position(|(k, _)| k == &safe_key)?;
+        Some(self.entries.remove(idx).1)
+    }
+
+    /// Iterates `(key, profile)` entries in most-recently-used order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &MediaProfile)> {
+        self.entries.iter().map(|(k, p)| (k.as_str(), p))
+    }
+
+    /// Parses TSV text into a [`MediaProfileStore`]. Tolerates UTF-8 BOM, CRLF, blank lines,
+    /// comments, and malformed rows. Duplicate keys keep the first (most recent) entry.
+    pub fn parse(text: &str) -> Self {
+        let mut store = Self::new();
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((key, profile)) = MediaProfile::from_tsv_line(line) {
+                if store.entries.len() < MEDIA_PROFILE_CAPACITY
+                    && !store.entries.iter().any(|(k, _)| k == &key)
+                {
+                    store.entries.push((key, profile));
+                }
+            }
+        }
+        store
+    }
+
+    /// Serializes stored profiles to TSV text (most recent first).
+    pub fn to_text(&self) -> String {
+        let mut out = String::from("# syncverse media_profiles v1\n");
+        for (key, profile) in &self.entries {
+            if let Some(line) = profile.to_tsv_line(key) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Loads profiles from `path` (capped at [`MAX_TEXT_STORE_BYTES`] = 4 MiB).
+    /// Returns an empty store if the file is absent, oversized, or unreadable.
+    pub fn load(path: &Path) -> Self {
+        read_text(path).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    /// Persists profiles atomically to `path` via [`atomic_write`].
+    pub fn save(&self, path: &Path) -> Result<(), UserDataError> {
+        atomic_write(path, self.to_text().as_bytes())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,5 +1770,145 @@ mod tests {
         assert_eq!(cw[0].last_path.as_deref(), Some("/videos/newest_movie.mkv"));
         assert_eq!(cw[1].last_path.as_deref(), Some("/videos/older_show.mkv"));
         assert_eq!(roundtripped.continue_watching(1).len(), 1);
+    }
+
+    #[test]
+    fn settings_tonemap_and_sdr_white_roundtrip_and_clamp() {
+        let mut s = Settings::default();
+        assert_eq!(s.tonemap_operator(), "bt2390");
+        assert!((s.sdr_white_nits() - 203.0).abs() < 1e-4);
+
+        for op in ["bt2390", "aces", "hable", "reinhard", "none"] {
+            s.set_tonemap_operator(op);
+            let parsed = Settings::parse(&s.to_text());
+            assert_eq!(parsed.tonemap_operator(), op);
+        }
+
+        s.set_tonemap_operator("  ACES ");
+        assert_eq!(s.tonemap_operator(), "aces");
+        s.set_tonemap_operator("invalid_op");
+        assert_eq!(s.tonemap_operator(), "bt2390");
+
+        s.set_sdr_white_nits(315.4);
+        let parsed = Settings::parse(&s.to_text());
+        assert!((parsed.sdr_white_nits() - 315.4).abs() < 0.15);
+
+        s.set_sdr_white_nits(10.0);
+        assert!((s.sdr_white_nits() - 80.0).abs() < 1e-4);
+        s.set_sdr_white_nits(999.0);
+        assert!((s.sdr_white_nits() - 400.0).abs() < 1e-4);
+        s.set_sdr_white_nits(f32::NAN);
+        assert!((s.sdr_white_nits() - 203.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn media_profile_store_atomic_tsv_roundtrip_and_lru_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "sv_ud_profiles_{}_{}",
+            std::process::id(),
+            TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("media_profiles.tsv");
+
+        let mut store = MediaProfileStore::new();
+        store.put(
+            "100-aaaa-bbbb\tdirty\nkey",
+            MediaProfile {
+                audio_track_index: Some(2),
+                subtitle_track_index: Some(0),
+                audio_delay_ms: -150,
+                subtitle_delay_ms: 250,
+                speed: 1.5,
+                aspect_mode: "21:9 wide".to_string(),
+                updated_epoch_secs: 1_700_000_123,
+            },
+        );
+        store.put("200-cccc-dddd", MediaProfile::default());
+        store.save(&path).unwrap();
+
+        let loaded = MediaProfileStore::load(&path);
+        assert_eq!(loaded.len(), 2);
+        let p = loaded.get("100-aaaa-bbbbdirtykey").unwrap();
+        assert_eq!(p.audio_track_index, Some(2));
+        assert_eq!(p.subtitle_track_index, Some(0));
+        assert_eq!(p.audio_delay_ms, -150);
+        assert_eq!(p.subtitle_delay_ms, 250);
+        assert!((p.speed - 1.5).abs() < 1e-3);
+        assert_eq!(p.aspect_mode, "21:9_wide");
+        assert_eq!(p.updated_epoch_secs, 1_700_000_123);
+
+        // Enforce bounded LRU capacity (MEDIA_PROFILE_CAPACITY = 512).
+        let mut lru = MediaProfileStore::new();
+        for i in 0..(MEDIA_PROFILE_CAPACITY + 25) {
+            lru.put(
+                format!("key-{i}"),
+                MediaProfile {
+                    updated_epoch_secs: i as u64,
+                    ..MediaProfile::default()
+                },
+            );
+        }
+        assert_eq!(lru.len(), MEDIA_PROFILE_CAPACITY);
+        assert!(lru.get("key-0").is_none());
+        assert!(lru.get(&format!("key-{}", MEDIA_PROFILE_CAPACITY + 24)).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirs_syncverse_config_override_and_portable_detection() {
+        let d = UserDirs::from_lookup(|k| match k {
+            "SYNCVERSE_CONFIG_DIR" => Some("/custom/isolated".into()),
+            "XDG_CONFIG_HOME" => Some("/xdg/c".into()),
+            "XDG_STATE_HOME" => Some("/xdg/s".into()),
+            "HOME" => Some("/h".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(d.config, PathBuf::from("/custom/isolated/config"));
+        assert_eq!(d.state, PathBuf::from("/custom/isolated/state"));
+        assert_eq!(
+            d.media_profiles_path(),
+            PathBuf::from("/custom/isolated/state/media_profiles.tsv")
+        );
+
+        let portable = UserDirs::portable_at(PathBuf::from("/usb/portable"));
+        assert_eq!(portable.config, PathBuf::from("/usb/portable/config"));
+        assert_eq!(portable.state, PathBuf::from("/usb/portable/state"));
+
+        // Portable detection rules.
+        let dir = std::env::temp_dir().join(format!(
+            "sv_ud_portable_{}_{}",
+            std::process::id(),
+            TMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(UserDirs::detect_portable_dir(None, false), None);
+        assert_eq!(UserDirs::detect_portable_dir(None, true), None);
+        assert_eq!(UserDirs::detect_portable_dir(Some(&dir), false), None);
+        assert_eq!(
+            UserDirs::detect_portable_dir(Some(&dir), true),
+            Some(dir.join("portable"))
+        );
+
+        fs::write(dir.join(".syncverse-portable"), b"").unwrap();
+        assert_eq!(
+            UserDirs::detect_portable_dir(Some(&dir), false),
+            Some(dir.join("portable"))
+        );
+        fs::remove_file(dir.join(".syncverse-portable")).unwrap();
+        assert_eq!(UserDirs::detect_portable_dir(Some(&dir), false), None);
+
+        fs::create_dir_all(dir.join("portable")).unwrap();
+        assert_eq!(
+            UserDirs::detect_portable_dir(Some(&dir), false),
+            Some(dir.join("portable"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

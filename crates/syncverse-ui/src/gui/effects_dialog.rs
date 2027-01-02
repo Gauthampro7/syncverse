@@ -163,6 +163,12 @@ pub struct EffectsDialog {
     pub cube_lut_label: Option<String>,
     /// 3D Cube LUT blend intensity in `[0.0, 1.0]` (`1.0` = 100%).
     pub cube_lut_intensity: f32,
+    /// Selected HDR tone-mapping operator ID (`"bt2390"`, `"aces"`, `"hable"`, `"reinhard"`, `"none"`).
+    pub tonemap_operator: String,
+    /// Target SDR white luminance in nits (`80.0..=400.0`, default `203.0`).
+    pub sdr_white_nits: f32,
+    /// Dirty flag set when HDR tone-mapping operator or SDR white nits changed in the UI.
+    hdr_tonemap_dirty: bool,
     /// Whether any EQ band slider has been manually edited since the last preset selection.
     pub is_custom_preset: bool,
     /// Transient deadline for displaying `"✓ Auto-enabled"` next to the EQ toggle.
@@ -200,6 +206,9 @@ impl Default for EffectsDialog {
             active_cube_lut: None,
             cube_lut_label: None,
             cube_lut_intensity: 1.0,
+            tonemap_operator: "bt2390".to_string(),
+            sdr_white_nits: 203.0,
+            hdr_tonemap_dirty: false,
             is_custom_preset: false,
             eq_auto_enabled_until: None,
             compressor_auto_enabled_until: None,
@@ -228,6 +237,37 @@ pub fn format_audio_format_badge(sample_rate: u32, channels: u16) -> String {
         n => format!("{n}ch"),
     };
     format!("{sr_label} • {ch_label}")
+}
+
+/// Ordered list of supported HDR tone-mapping operators as `(id, display_label)`.
+pub const TONEMAP_OPERATORS: [(&str, &str); 5] = [
+    ("bt2390", "BT.2390 (Broadcast)"),
+    ("aces", "ACES Filmic"),
+    ("hable", "Hable (Uncharted 2)"),
+    ("reinhard", "Reinhard"),
+    ("none", "None (Clip)"),
+];
+
+/// Normalizes an HDR tone-mapping operator identifier, falling back to `"bt2390"`.
+pub fn normalize_tonemap_operator(op: &str) -> &'static str {
+    match op.trim().to_ascii_lowercase().as_str() {
+        "aces" => "aces",
+        "hable" => "hable",
+        "reinhard" => "reinhard",
+        "none" => "none",
+        _ => "bt2390",
+    }
+}
+
+/// Returns the user-facing display label for an HDR tone-mapping operator ID.
+pub fn tonemap_operator_label(op: &str) -> &'static str {
+    match normalize_tonemap_operator(op) {
+        "aces" => "ACES Filmic",
+        "hable" => "Hable (Uncharted 2)",
+        "reinhard" => "Reinhard",
+        "none" => "None (Clip)",
+        _ => "BT.2390 (Broadcast)",
+    }
 }
 
 /// Human-readable display label for an [`AudioOutputMode`].
@@ -369,6 +409,41 @@ impl EffectsDialog {
             lut: None,
             intensity: 0.0,
             label: None,
+        }
+    }
+
+    /// Sets the HDR tone-mapping operator (`"bt2390"`, `"aces"`, `"hable"`, `"reinhard"`, `"none"`).
+    /// Marks the HDR tone-mapping state dirty for downstream wiring to `VideoViewport` and `Settings`.
+    pub fn set_tonemap_operator(&mut self, operator: &str) {
+        let normalized = normalize_tonemap_operator(operator);
+        if self.tonemap_operator != normalized {
+            self.tonemap_operator = normalized.to_string();
+            self.hdr_tonemap_dirty = true;
+        }
+    }
+
+    /// Sets the target SDR white luminance in nits (clamped to `80.0..=400.0`, default `203.0`).
+    /// Marks the HDR tone-mapping state dirty when changed.
+    pub fn set_sdr_white_nits(&mut self, nits: f32) {
+        let clamped = if nits.is_finite() {
+            nits.clamp(80.0, 400.0)
+        } else {
+            203.0
+        };
+        if (self.sdr_white_nits - clamped).abs() > f32::EPSILON {
+            self.sdr_white_nits = clamped;
+            self.hdr_tonemap_dirty = true;
+        }
+    }
+
+    /// Consumes and returns the pending `(tonemap_operator, sdr_white_nits)` update if modified
+    /// since the last poll. Designed for non-breaking wiring by the UI shell.
+    pub fn take_hdr_tonemap_change(&mut self) -> Option<(String, f32)> {
+        if self.hdr_tonemap_dirty {
+            self.hdr_tonemap_dirty = false;
+            Some((self.tonemap_operator.clone(), self.sdr_white_nits))
+        } else {
+            None
         }
     }
 
@@ -1381,6 +1456,59 @@ impl EffectsDialog {
                                             }
                                         }
                                     });
+                            });
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("HDR Tone Mapping")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(156, 163, 175)),
+                            );
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Operator:")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let current_label = tonemap_operator_label(&self.tonemap_operator);
+                                ComboBox::from_id_salt("effects_video_tonemap_operator")
+                                    .selected_text(current_label)
+                                    .show_ui(ui, |ui| {
+                                        for (id, label) in TONEMAP_OPERATORS {
+                                            let selected =
+                                                normalize_tonemap_operator(&self.tonemap_operator)
+                                                    == id;
+                                            if ui.selectable_label(selected, label).clicked()
+                                                && !selected
+                                            {
+                                                self.set_tonemap_operator(id);
+                                            }
+                                        }
+                                    });
+                            });
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Target SDR White (nits):")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                let resp = ui
+                                    .add(
+                                        Slider::new(&mut self.sdr_white_nits, 80.0..=400.0)
+                                            .step_by(1.0)
+                                            .suffix(" nits")
+                                            .text_color(Color32::WHITE),
+                                    )
+                                    .on_hover_text(
+                                        "Target diffuse white luminance for HDR-to-SDR tone mapping (ITU-R BT.2408 default: 203 nits).",
+                                    );
+                                if resp.changed() {
+                                    self.sdr_white_nits = self.sdr_white_nits.clamp(80.0, 400.0);
+                                    self.hdr_tonemap_dirty = true;
+                                }
                             });
 
                             ui.separator();

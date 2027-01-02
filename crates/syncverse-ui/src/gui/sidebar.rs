@@ -954,14 +954,15 @@ impl SidebarState {
         }
 
         let query_trimmed = self.search_query.trim();
-        let display_records: Vec<&ChatRecord> = if self.show_search && !query_trimmed.is_empty() {
+        let is_filtering = self.show_search && !query_trimmed.is_empty();
+        let (display_records, hidden_older_count): (Vec<&ChatRecord>, usize) = if is_filtering {
             let fts_hits = self.chat_index.search(query_trimmed);
             if !fts_hits.is_empty() {
-                fts_hits
+                (fts_hits, 0)
             } else {
                 // Immediate prefix/substring fallback while typing partial tokens
                 let needle = query_trimmed.to_lowercase();
-                chat_records
+                let matches: Vec<&ChatRecord> = chat_records
                     .iter()
                     .filter(|r| {
                         r.sender_name.to_lowercase().contains(&needle)
@@ -969,13 +970,21 @@ impl SidebarState {
                                 .to_lowercase()
                                 .contains(&needle)
                     })
-                    .collect()
+                    .collect();
+                (matches, 0)
             }
         } else {
-            chat_records.iter().collect()
+            const MAX_CHAT_RENDER_WINDOW: usize = 250;
+            let total = chat_records.len();
+            if total > MAX_CHAT_RENDER_WINDOW {
+                let start = total - MAX_CHAT_RENDER_WINDOW;
+                (chat_records[start..].iter().collect(), start)
+            } else {
+                (chat_records.iter().collect(), 0)
+            }
         };
 
-        if self.show_search && !query_trimmed.is_empty() {
+        if is_filtering {
             ui.label(
                 egui::RichText::new(format!("Found {} result(s)", display_records.len()))
                     .small()
@@ -991,12 +1000,12 @@ impl SidebarState {
             .max_height(remaining_height)
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
-            .stick_to_bottom(self.autoscroll && (!self.show_search || query_trimmed.is_empty()))
+            .stick_to_bottom(self.autoscroll && !is_filtering)
             .show(ui, |ui| {
                 if display_records.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(8.0);
-                        if self.show_search && !query_trimmed.is_empty() {
+                        if is_filtering {
                             ui.label(
                                 egui::RichText::new("No matching messages found.")
                                     .italics()
@@ -1008,6 +1017,19 @@ impl SidebarState {
                         }
                     });
                 } else {
+                    if hidden_older_count > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Showing latest {} of {} messages — use 🔍 Search to find older history.",
+                                display_records.len(),
+                                chat_records.len()
+                            ))
+                            .small()
+                            .italics()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                        ui.add_space(4.0);
+                    }
                     for record in display_records {
                         if let Some(target_ms) = self.render_chat_message(ui, record, command_tx) {
                             clicked_seek_ms = Some(target_ms);
@@ -1204,7 +1226,7 @@ impl SidebarState {
                         );
                     });
                 });
-            ui.ctx().request_repaint();
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
 
         // 2. Buffering peers pill: "⏳ Buffering: <names>"

@@ -42,5 +42,7 @@ pub use subtitles::{
 };
 pub use time::{MediaTime, WallTime};
 pub use userdata::{
-    atomic_write, FileKey, ResumeEntry, ResumeStore, Settings, UserDataError, UserDirs,
+    atomic_write, FileKey, MediaProfile, MediaProfileStore, ResumeEntry, ResumeStore, Settings,
+    UserDataError, UserDirs, DEFAULT_SDR_WHITE_NITS, DEFAULT_TONEMAP_OPERATOR,
+    MEDIA_PROFILE_CAPACITY,
 };
