@@ -266,6 +266,8 @@ pub enum VideoColorPrimaries {
     Bt601Pal,
     /// ITU-R BT.2020 / BT.2100 wide color gamut primaries.
     Bt2020,
+    /// Display P3 (SMPTE EG 432-1 / DCI-P3 D65) wide color gamut primaries.
+    DisplayP3,
     /// Unspecified by bitstream/container.
     #[default]
     Unspecified,

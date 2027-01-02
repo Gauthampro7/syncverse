@@ -137,6 +137,9 @@ pub struct UniversalVideoDecoder {
     rgba_scaler: Option<(RgbaScalerKey, ScalerContext)>,
     /// Intermediate frame buffer for YUV420P format conversion.
     intermediate_frame: ffmpeg::util::frame::Video,
+    /// Persistent reusable system-memory staging frame for hardware-to-CPU readback fallback,
+    /// avoiding per-frame `av_frame_alloc` / `mmap` / `munmap` churn.
+    sw_transfer_frame: Option<ffmpeg::util::frame::Video>,
     /// Active color standard (BT.601 / BT.709).
     color_standard: ColorStandard,
     /// Stream time base configured by `from_stream` (defaults to `1/1000` ms).
@@ -202,6 +205,7 @@ impl UniversalVideoDecoder {
             last_scaler_height: 0,
             rgba_scaler: None,
             intermediate_frame: ffmpeg::util::frame::Video::empty(),
+            sw_transfer_frame: Some(ffmpeg::util::frame::Video::empty()),
             color_standard: standard,
             stream_time_base,
             active_pts_time_base: stream_time_base,
@@ -817,17 +821,33 @@ impl UniversalVideoDecoder {
         total
     }
 
-    /// Downloads a hardware surface frame to system memory and records transfer latency/bytes.
-    fn transfer_hw_frame(
+    /// Downloads a hardware surface frame into the persistent reusable staging frame
+    /// (`self.sw_transfer_frame`) and records transfer latency/bytes.
+    ///
+    /// Returns the populated staging frame to the caller, which MUST restore it to
+    /// `self.sw_transfer_frame = Some(sw)` after mapping/scaling so its allocations are reused.
+    fn transfer_hw_into_staging(
         &mut self,
         hw_frame: &ffmpeg::util::frame::Video,
     ) -> Result<ffmpeg::util::frame::Video, i32> {
+        let mut sw = self
+            .sw_transfer_frame
+            .take()
+            .unwrap_or_else(ffmpeg::util::frame::Video::empty);
         let start = std::time::Instant::now();
-        let sw = hwaccel::transfer_to_system(hw_frame)?;
-        let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        let bytes = Self::estimate_frame_transfer_bytes(&sw);
-        self.hw_transfer_stats.record_download(elapsed_us, bytes);
-        Ok(sw)
+        let res = hwaccel::transfer_to_system_reusable(hw_frame, &mut sw);
+        match res {
+            Ok(()) => {
+                let elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                let bytes = Self::estimate_frame_transfer_bytes(&sw);
+                self.hw_transfer_stats.record_download(elapsed_us, bytes);
+                Ok(sw)
+            }
+            Err(code) => {
+                self.sw_transfer_frame = Some(sw);
+                Err(code)
+            }
+        }
     }
 
     /// Human-readable decoder description for media info, e.g. `"h264 (VA-API)"` or `"h264 (software)"`.
@@ -877,6 +897,7 @@ impl UniversalVideoDecoder {
                         self.last_scaler_height = 0;
                         self.rgba_scaler = None;
                         self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                        self.sw_transfer_frame = Some(ffmpeg::util::frame::Video::empty());
                         self.backend = next_hw.device.to_decoder_backend();
                         self.hw = Some(next_hw);
                         self.fallback_reason = None;
@@ -909,6 +930,7 @@ impl UniversalVideoDecoder {
                 self.last_scaler_height = 0;
                 self.rgba_scaler = None;
                 self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+                self.sw_transfer_frame = Some(ffmpeg::util::frame::Video::empty());
                 self.backend = next_hw.device.to_decoder_backend();
                 self.hw = Some(next_hw);
                 self.fallback_reason = None;
@@ -932,6 +954,7 @@ impl UniversalVideoDecoder {
         self.last_scaler_height = 0;
         self.rgba_scaler = None;
         self.intermediate_frame = ffmpeg::util::frame::Video::empty();
+        self.sw_transfer_frame = Some(ffmpeg::util::frame::Video::empty());
         self.hw = None;
         self.backend = DecoderBackend::Software;
         self.fallback_reason = Some(reason);
@@ -1039,15 +1062,13 @@ impl UniversalVideoDecoder {
         result
     }
 
-    /// `Video::receive_frame` with hardware handling: VA-API surfaces are transferred to system
-    /// memory (NV12 / P010) with timestamps preserved, so downstream conversion is unchanged.
-    ///
-    /// When `skip_before_ms` is set and the surface is older than the target, the (costly) transfer
-    /// is skipped and the still-hardware frame is returned for the caller to discard by PTS.
-    fn receive_decoded(
+    /// Receives the next raw decoded frame from FFmpeg (which may be a hardware surface
+    /// such as VA-API/D3D11/Vulkan/CUDA or a software surface), updating hardware probation and
+    /// consecutive-error accounting without performing CPU readback yet so callers can skip
+    /// preroll frames or transfer directly into a pooled [`VideoFramePlanar`].
+    fn receive_raw_decoded(
         &mut self,
         decoded: &mut ffmpeg::util::frame::Video,
-        skip_before_ms: Option<u64>,
     ) -> Result<(), ffmpeg::Error> {
         let mut res = self.decoder.receive_frame(decoded);
         if let Err(ref e) = res {
@@ -1072,31 +1093,7 @@ impl UniversalVideoDecoder {
                 hw.probation_active = false;
                 hw.probation.clear();
                 hw.frames += 1;
-                if let Some(min_pts) = skip_before_ms {
-                    // Only skip the costly GPU->CPU readback when the frame carries a valid,
-                    // non-AV_NOPTS_VALUE timestamp strictly before the preroll window. Otherwise
-                    // `extract_frame_pts_ms` might synthesize a timestamp >= `min_pts`, which
-                    // would send an un-transferred hardware surface into `swscale`!
-                    let raw = decoded
-                        .timestamp()
-                        .filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE)
-                        .or_else(|| decoded.pts().filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE));
-                    if let Some(raw) = raw {
-                        if self.raw_pts_to_ms(raw) + 15 < min_pts {
-                            return Ok(());
-                        }
-                    }
-                }
-                match self.transfer_hw_frame(decoded) {
-                    Ok(sw) => {
-                        *decoded = sw;
-                        Ok(())
-                    }
-                    Err(code) => {
-                        let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
-                        Err(Self::eagain())
-                    }
-                }
+                Ok(())
             }
             Err(ref e) if Self::is_eagain(e) || matches!(e, ffmpeg::Error::Eof) => res,
             Err(e) => {
@@ -1376,12 +1373,26 @@ impl UniversalVideoDecoder {
     /// Receives the next decoded video frame mapped into memory-aligned `VideoFrameYUV420p`.
     pub fn receive_frame(&mut self) -> Result<Option<VideoFrameYUV420p>, CodecError> {
         let mut decoded = ffmpeg::util::frame::Video::empty();
-        match self.receive_decoded(&mut decoded, None) {
+        match self.receive_raw_decoded(&mut decoded) {
             Ok(()) => {
                 let pts_ms = self.extract_frame_pts_ms(&decoded);
                 self.last_pts_ms = pts_ms;
-                let frame = self.map_frame_to_yuv420p(&decoded, pts_ms)?;
-                Ok(Some(frame))
+                if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
+                    match self.transfer_hw_into_staging(&decoded) {
+                        Ok(sw) => {
+                            let res = self.map_frame_to_yuv420p(&sw, pts_ms);
+                            self.sw_transfer_frame = Some(sw);
+                            Ok(Some(res?))
+                        }
+                        Err(code) => {
+                            let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
+                            Ok(None)
+                        }
+                    }
+                } else {
+                    let frame = self.map_frame_to_yuv420p(&decoded, pts_ms)?;
+                    Ok(Some(frame))
+                }
             }
             Err(ref e) if Self::is_eagain(e) => Ok(None),
             Err(ffmpeg::Error::Eof) => Ok(None),
@@ -1432,23 +1443,26 @@ impl UniversalVideoDecoder {
     ) -> Result<Option<VideoFrameRGBA>, CodecError> {
         let mut decoded = ffmpeg::util::frame::Video::empty();
         loop {
-            match self.receive_decoded(&mut decoded, min_pts_ms) {
+            match self.receive_raw_decoded(&mut decoded) {
                 Ok(()) => {
                     let pts_ms = self.extract_frame_pts_ms(&decoded);
                     self.last_pts_ms = pts_ms;
                     if let Some(min_pts) = min_pts_ms {
                         if pts_ms + 15 < min_pts {
-                            // Frame is before seek target: skip expensive pixel scaling/color conversion and keep draining
+                            // Frame is before seek target: skip expensive GPU readback and pixel conversion.
                             continue;
                         }
                     }
-                    // Defense-in-depth: never pass an un-transferred hardware surface into swscale.
                     if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
-                        match self.transfer_hw_frame(&decoded) {
-                            Ok(sw) => decoded = sw,
+                        match self.transfer_hw_into_staging(&decoded) {
+                            Ok(sw) => {
+                                let res = self.scale_frame_to_rgba(&sw, pts_ms, pool, generation);
+                                self.sw_transfer_frame = Some(sw);
+                                return Ok(Some(res?));
+                            }
                             Err(code) => {
                                 let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
-                                continue;
+                                return Ok(None);
                             }
                         }
                     }
@@ -1899,6 +1913,17 @@ impl UniversalVideoDecoder {
     /// Designed for Wave 2 GPU YUV-to-RGB + HDR tone-mapping shaders so color space, quantization
     /// range, transfer function (SDR/PQ/HLG), primaries, and bit depth travel with each frame.
     pub fn extract_colorimetry(&self, frame: &ffmpeg::util::frame::Video) -> VideoColorimetry {
+        self.extract_colorimetry_for_format(frame, frame.format())
+    }
+
+    /// Extracts complete colorimetry and HDR metadata from `frame`, resolving bit depth and
+    /// full-range JPEG-YUV heuristics using `effective_fmt` (allowing hardware frames to inspect
+    /// their target software transfer format such as `NV12` / `P010LE`).
+    fn extract_colorimetry_for_format(
+        &self,
+        frame: &ffmpeg::util::frame::Video,
+        effective_fmt: ffmpeg::format::Pixel,
+    ) -> VideoColorimetry {
         let color_space = match frame.color_space() {
             ffmpeg::color::Space::BT709 => VideoColorSpace::Bt709,
             ffmpeg::color::Space::BT2020NCL => VideoColorSpace::Bt2020Ncl,
@@ -1912,13 +1937,12 @@ impl UniversalVideoDecoder {
             },
         };
 
-        let src_fmt = frame.format();
         let color_range = match frame.color_range() {
             ffmpeg::color::Range::JPEG => VideoColorRange::Full,
             ffmpeg::color::Range::MPEG => VideoColorRange::Limited,
             _ => {
                 if matches!(
-                    src_fmt,
+                    effective_fmt,
                     ffmpeg::format::Pixel::YUVJ420P
                         | ffmpeg::format::Pixel::YUVJ422P
                         | ffmpeg::format::Pixel::YUVJ444P
@@ -1959,9 +1983,10 @@ impl UniversalVideoDecoder {
                     VideoColorPrimaries::Bt601Ntsc
                 }
                 ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_BT2020 => VideoColorPrimaries::Bt2020,
+                ffmpeg::ffi::AVColorPrimaries::AVCOL_PRI_SMPTE432 => VideoColorPrimaries::DisplayP3,
                 _ => VideoColorPrimaries::Unspecified,
             };
-            let desc = ffmpeg::ffi::av_pix_fmt_desc_get(src_fmt.into());
+            let desc = ffmpeg::ffi::av_pix_fmt_desc_get(effective_fmt.into());
             let depth = if !desc.is_null() && (*desc).nb_components > 0 && (*desc).comp[0].depth > 0
             {
                 (*desc).comp[0].depth.clamp(8, 16) as u8
@@ -2429,6 +2454,12 @@ impl UniversalVideoDecoder {
     }
 
     /// Shared drain/preroll/planar mapping loop.
+    ///
+    /// For hardware-decoded surfaces whose driver transfer format is `NV12` or `P010LE`,
+    /// attempts direct `av_hwframe_transfer_data` into a 64-byte aligned [`VideoFramePlanar`]
+    /// acquired from `pool` (eliminating staging allocation and extra CPU memcpy), automatically
+    /// falling back to the persistent reusable `sw_transfer_frame` if the driver rejects custom
+    /// destination strides.
     fn receive_planar_internal(
         &mut self,
         min_pts_ms: Option<u64>,
@@ -2437,7 +2468,7 @@ impl UniversalVideoDecoder {
     ) -> Result<Option<VideoFramePlanar>, CodecError> {
         let mut decoded = ffmpeg::util::frame::Video::empty();
         loop {
-            match self.receive_decoded(&mut decoded, min_pts_ms) {
+            match self.receive_raw_decoded(&mut decoded) {
                 Ok(()) => {
                     let pts_ms = self.extract_frame_pts_ms(&decoded);
                     self.last_pts_ms = pts_ms;
@@ -2446,13 +2477,77 @@ impl UniversalVideoDecoder {
                             continue;
                         }
                     }
-                    // Defense-in-depth: never pass an un-transferred hardware surface into planar mapping/swscale.
                     if hwaccel::is_hw_surface_pixel_format(decoded.format()) {
-                        match self.transfer_hw_frame(&decoded) {
-                            Ok(sw) => decoded = sw,
+                        let width = decoded.width();
+                        let height = decoded.height();
+                        // Fast path: direct HW-to-PlanarFramePool transfer for NV12 / P010LE.
+                        if width > 0 && height > 0 {
+                            if let Some((planar_fmt, av_sw_fmt)) =
+                                hwaccel::query_hw_transfer_planar_format(&decoded)
+                            {
+                                let colorimetry = self.extract_colorimetry_for_format(
+                                    &decoded,
+                                    ffmpeg::format::Pixel::from(av_sw_fmt),
+                                );
+                                let mut planar = match pool {
+                                    Some(p) => p.acquire(
+                                        width,
+                                        height,
+                                        pts_ms,
+                                        generation,
+                                        planar_fmt,
+                                        colorimetry,
+                                    ),
+                                    None => VideoFramePlanar::new(
+                                        width,
+                                        height,
+                                        pts_ms,
+                                        generation,
+                                        planar_fmt,
+                                        colorimetry,
+                                    ),
+                                };
+                                let start = std::time::Instant::now();
+                                if hwaccel::transfer_hw_to_planar_direct(
+                                    &decoded,
+                                    av_sw_fmt,
+                                    &mut planar,
+                                )
+                                .is_ok()
+                                {
+                                    let elapsed_us =
+                                        start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+                                    let bytes =
+                                        (planar.y_plane.len() + planar.uv_plane.len()) as u64;
+                                    self.hw_transfer_stats.record_download(elapsed_us, bytes);
+                                    // Zero +16B SIMD tail padding on each active plane.
+                                    let y_len = planar.y_plane.len();
+                                    if y_len >= 16 {
+                                        planar.y_plane.as_mut_slice()[y_len - 16..y_len].fill(0);
+                                    }
+                                    let uv_len = planar.uv_plane.len();
+                                    if uv_len >= 16 {
+                                        planar.uv_plane.as_mut_slice()[uv_len - 16..uv_len].fill(0);
+                                    }
+                                    return Ok(Some(planar));
+                                }
+                                // Driver rejected custom strides: drop `planar` (recycles to pool)
+                                // and fall through to persistent reusable staging frame fallback.
+                                drop(planar);
+                            }
+                        }
+
+                        // Persistent reusable staging fallback (no per-frame mmap/munmap churn).
+                        match self.transfer_hw_into_staging(&decoded) {
+                            Ok(sw) => {
+                                let res =
+                                    self.map_frame_to_planar_internal(&sw, pts_ms, generation, pool);
+                                self.sw_transfer_frame = Some(sw);
+                                return Ok(Some(res?));
+                            }
                             Err(code) => {
                                 let _ = self.fall_back(HwFallbackReason::TransferFailed { code });
-                                continue;
+                                return Ok(None);
                             }
                         }
                     }

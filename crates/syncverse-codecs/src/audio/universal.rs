@@ -10,6 +10,7 @@ use ffmpeg_next::codec::{decoder, Context as CodecContext, Id, Parameters};
 use ffmpeg_next::format::sample::Type;
 use ffmpeg_next::format::Sample;
 use ffmpeg_next::frame::Audio as AudioFrame;
+use ffmpeg_next::packet::Ref as _;
 use ffmpeg_next::software::resampling::Context as ResamplerContext;
 use ffmpeg_next::{ChannelLayout, Error as FfmpegError, Packet, Rational};
 
@@ -145,6 +146,9 @@ fn effective_layout(frame: &AudioFrame, decoder: &ffmpeg_next::decoder::Audio) -
 pub struct UniversalAudioDecoder {
     decoder: ffmpeg_next::decoder::Audio,
     resampler: Option<ResamplerContext>,
+    /// Persistent reusable decoded raw audio frame (reused across packets via `av_frame_unref`
+    /// to eliminate per-packet `av_frame_alloc`/`av_frame_free` churn).
+    raw_frame: AudioFrame,
     time_base: Option<Rational>,
     anchored: bool,
     base_pts_us: i64,
@@ -170,6 +174,67 @@ pub struct UniversalAudioDecoder {
     pending_discard_padding: u64,
 }
 
+/// Disjoint-field borrow view over [`UniversalAudioDecoder`] (excluding `raw_frame`), allowing
+/// `process_and_resample` to borrow `self.raw_frame` mutably without temporary allocations.
+struct ResampleStateMut<'a> {
+    decoder: &'a ffmpeg_next::decoder::Audio,
+    resampler: &'a mut Option<ResamplerContext>,
+    anchored: &'a mut bool,
+    base_pts_us: &'a mut i64,
+    samples_since_anchor: &'a mut u64,
+    last_in_format: &'a mut Option<Sample>,
+    last_in_layout: &'a mut Option<ChannelLayout>,
+    last_in_channels: &'a mut Option<u16>,
+    last_in_rate: &'a mut Option<u32>,
+    last_out_layout: &'a mut Option<ChannelLayout>,
+    last_out_channels: &'a mut Option<u16>,
+    last_out_rate: &'a mut Option<u32>,
+    output_mode: AudioOutputMode,
+    target_sample_rate: Option<u32>,
+    center_mix_level: f64,
+    pending_skip_samples: &'a mut u64,
+    pending_discard_padding: &'a mut u64,
+}
+
+impl ResampleStateMut<'_> {
+    #[inline]
+    fn effective_output_rate(&self, in_rate: u32) -> u32 {
+        match self.target_sample_rate {
+            Some(r) => r.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE),
+            None => in_rate.clamp(MIN_AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLE_RATE),
+        }
+    }
+
+    #[inline]
+    fn active_output_rate(&self) -> u32 {
+        if let Some(r) = *self.last_out_rate {
+            return r.max(MIN_AUDIO_SAMPLE_RATE);
+        }
+        let fallback_in = self
+            .last_in_rate
+            .unwrap_or_else(|| self.decoder.rate())
+            .max(MIN_AUDIO_SAMPLE_RATE);
+        self.effective_output_rate(fallback_in)
+    }
+
+    #[inline]
+    fn effective_center_mix_level(&self) -> f64 {
+        match self.output_mode {
+            AudioOutputMode::StereoDialogueBoost => {
+                (self.center_mix_level * std::f64::consts::SQRT_2).min(MAX_CENTER_MIX_LEVEL)
+            }
+            _ => self.center_mix_level,
+        }
+    }
+
+    #[inline]
+    fn expected_pts_us(&self) -> i64 {
+        let rate = self.active_output_rate() as i128;
+        let delta_us = ((*self.samples_since_anchor as i128 * 1_000_000) / rate) as i64;
+        self.base_pts_us.saturating_add(delta_us)
+    }
+}
+
 impl UniversalAudioDecoder {
     /// Constructs a `UniversalAudioDecoder` from demuxer track parameters.
     pub fn from_parameters(
@@ -190,6 +255,7 @@ impl UniversalAudioDecoder {
         Ok(Self {
             decoder,
             resampler: None,
+            raw_frame: AudioFrame::empty(),
             time_base: rational_tb,
             anchored: false,
             base_pts_us: 0,
@@ -272,6 +338,7 @@ impl UniversalAudioDecoder {
         Ok(Self {
             decoder,
             resampler: None,
+            raw_frame: AudioFrame::empty(),
             time_base: rational_tb,
             anchored: false,
             base_pts_us: 0,
@@ -331,6 +398,15 @@ impl UniversalAudioDecoder {
     #[inline]
     pub fn codec_id(&self) -> Id {
         self.decoder.id()
+    }
+
+    /// Returns the memory address of the persistent reusable `AVFrame` backing decoded audio
+    /// frames, allowing diagnostics and tests to verify zero per-packet `AVFrame` churn.
+    #[inline]
+    pub fn persistent_raw_frame_addr(&self) -> usize {
+        // SAFETY: `self.raw_frame` owns a valid allocated `AVFrame`; we only inspect its address
+        // as an integer without dereferencing or aliasing it.
+        unsafe { self.raw_frame.as_ptr() as usize }
     }
 
     /// Sets or updates the stream timescale (numerator, denominator).
@@ -442,17 +518,6 @@ impl UniversalAudioDecoder {
         self.effective_output_rate(fallback_in)
     }
 
-    /// Returns the effective `center_mix_level` for the current [`AudioOutputMode`].
-    #[inline]
-    fn effective_center_mix_level(&self) -> f64 {
-        match self.output_mode {
-            AudioOutputMode::StereoDialogueBoost => {
-                (self.center_mix_level * std::f64::consts::SQRT_2).min(MAX_CENTER_MIX_LEVEL)
-            }
-            _ => self.center_mix_level,
-        }
-    }
-
     /// Maximum tolerated drift (in microseconds) before re-anchoring the continuous sample clock.
     const CONTINUITY_REANCHOR_THRESHOLD_US: i64 = 2_000;
 
@@ -462,6 +527,92 @@ impl UniversalAudioDecoder {
         let rate = self.active_output_rate() as i128;
         let delta_us = ((self.samples_since_anchor as i128 * 1_000_000) / rate) as i64;
         self.base_pts_us.saturating_add(delta_us)
+    }
+
+    /// Drains all currently available decoded audio frames from `self.decoder` using the
+    /// persistent `self.raw_frame` buffer (reused via `av_frame_unref`), resampling and
+    /// appending them to `output_frames`.
+    fn receive_frames_into(
+        &mut self,
+        fallback_pts_us: Option<i64>,
+        output_frames: &mut Vec<AudioFramePCM>,
+    ) -> Result<(), UniversalAudioError> {
+        loop {
+            // SAFETY: `self.raw_frame.as_mut_ptr()` points to a valid `AVFrame` owned by `self`.
+            // Unreferencing before `receive_frame` clears stale buffers/side-data while retaining
+            // the persistent `AVFrame` struct itself across packets.
+            unsafe {
+                ffmpeg_next::ffi::av_frame_unref(self.raw_frame.as_mut_ptr());
+            }
+            if self.decoder.receive_frame(&mut self.raw_frame).is_err() {
+                break;
+            }
+            let mut state = ResampleStateMut {
+                decoder: &self.decoder,
+                resampler: &mut self.resampler,
+                anchored: &mut self.anchored,
+                base_pts_us: &mut self.base_pts_us,
+                samples_since_anchor: &mut self.samples_since_anchor,
+                last_in_format: &mut self.last_in_format,
+                last_in_layout: &mut self.last_in_layout,
+                last_in_channels: &mut self.last_in_channels,
+                last_in_rate: &mut self.last_in_rate,
+                last_out_layout: &mut self.last_out_layout,
+                last_out_channels: &mut self.last_out_channels,
+                last_out_rate: &mut self.last_out_rate,
+                output_mode: self.output_mode,
+                target_sample_rate: self.target_sample_rate,
+                center_mix_level: self.center_mix_level,
+                pending_skip_samples: &mut self.pending_skip_samples,
+                pending_discard_padding: &mut self.pending_discard_padding,
+            };
+            if let Some(pcm_frame) =
+                Self::process_and_resample_with_state(&mut state, &mut self.raw_frame, fallback_pts_us)?
+            {
+                output_frames.push(pcm_frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends an `AVPacket` pointer to `self.decoder` (handling `EAGAIN` backpressure) and drains
+    /// all decoded, resampled, and gapless-trimmed [`AudioFramePCM`] chunks.
+    ///
+    /// # Safety
+    /// `av_pkt` must be a valid non-null pointer to an `AVPacket` whose buffer remains live for
+    /// the duration of this call.
+    // SAFETY: Caller must provide a valid non-null `AVPacket` pointer outliving `avcodec_send_packet`.
+    unsafe fn send_av_packet_and_drain(
+        &mut self,
+        av_pkt: *const ffmpeg_next::ffi::AVPacket,
+        valid_pts_us: Option<i64>,
+    ) -> Result<Vec<AudioFramePCM>, UniversalAudioError> {
+        let mut output_frames = Vec::new();
+        // SAFETY: Caller guarantees `av_pkt` is a valid `AVPacket` pointer; `self.decoder.as_mut_ptr()`
+        // is a valid opened `AVCodecContext`. `avcodec_send_packet` does not free `av_pkt`.
+        let send_ret = unsafe { ffmpeg_next::ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), av_pkt) };
+        if send_ret < 0 {
+            let err = FfmpegError::from(send_ret);
+            if matches!(
+                err,
+                FfmpegError::Other { errno }
+                    if errno == ffmpeg_next::ffi::EAGAIN || errno == ffmpeg_next::ffi::EWOULDBLOCK
+            ) {
+                self.receive_frames_into(valid_pts_us, &mut output_frames)?;
+                // SAFETY: Same invariants as the initial `avcodec_send_packet` call above.
+                let retry_ret = unsafe {
+                    ffmpeg_next::ffi::avcodec_send_packet(self.decoder.as_mut_ptr(), av_pkt)
+                };
+                if retry_ret < 0 {
+                    return Err(FfmpegError::from(retry_ret).into());
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
+
+        self.receive_frames_into(valid_pts_us, &mut output_frames)?;
+        Ok(output_frames)
     }
 
     /// Decodes raw compressed audio packet bytes with an optional presentation timestamp in
@@ -487,34 +638,8 @@ impl UniversalAudioDecoder {
             pkt.set_pts(Some(ts));
         }
 
-        let mut output_frames = Vec::new();
-        let mut raw_frame = AudioFrame::empty();
-
-        if let Err(err) = self.decoder.send_packet(&pkt) {
-            if matches!(
-                err,
-                FfmpegError::Other { errno }
-                    if errno == ffmpeg_next::ffi::EAGAIN || errno == ffmpeg_next::ffi::EWOULDBLOCK
-            ) {
-                while self.decoder.receive_frame(&mut raw_frame).is_ok() {
-                    if let Some(pcm_frame) = self.process_and_resample(&mut raw_frame, valid_pts_us)?
-                    {
-                        output_frames.push(pcm_frame);
-                    }
-                }
-                self.decoder.send_packet(&pkt)?;
-            } else {
-                return Err(err.into());
-            }
-        }
-
-        while self.decoder.receive_frame(&mut raw_frame).is_ok() {
-            if let Some(pcm_frame) = self.process_and_resample(&mut raw_frame, valid_pts_us)? {
-                output_frames.push(pcm_frame);
-            }
-        }
-
-        Ok(output_frames)
+        // SAFETY: `pkt` owns a valid `AVPacket` for the entire duration of `send_av_packet_and_drain`.
+        unsafe { self.send_av_packet_and_drain(pkt.as_ptr(), valid_pts_us) }
     }
 
     /// Decodes raw compressed audio packet bytes with explicit presentation timestamp in microseconds.
@@ -567,9 +692,103 @@ impl UniversalAudioDecoder {
         self.decode_packet_optional_pts_us(data, pts_us)
     }
 
+    /// Decodes a raw FFmpeg [`Packet`] directly without copying its compressed payload bytes into
+    /// a Rust `Vec<u8>`, applying optional presentation timestamp (`pts_ms` in milliseconds) and
+    /// Opus/AAC gapless trim counts (`skip_samples`, `discard_padding`).
+    ///
+    /// Shares the persistent `raw_frame`, resampler, sample clock, and gapless trimming pipeline
+    /// with [`Self::decode_packet_with_gapless`].
+    pub fn decode_raw_packet_with_gapless(
+        &mut self,
+        pkt: &Packet,
+        pts_ms: Option<i64>,
+        skip_samples: u32,
+        discard_padding: u32,
+    ) -> Result<Vec<AudioFramePCM>, CodecError> {
+        let pts_us = pts_ms
+            .filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE)
+            .map(|ms| ms.saturating_mul(1000));
+        self.decode_raw_packet_us_with_gapless(pkt, pts_us, skip_samples, discard_padding)
+    }
+
+    /// Like [`Self::decode_raw_packet_with_gapless`], accepting sub-millisecond `pts_us` directly.
+    pub fn decode_raw_packet_us_with_gapless(
+        &mut self,
+        pkt: &Packet,
+        pts_us: Option<i64>,
+        skip_samples: u32,
+        discard_padding: u32,
+    ) -> Result<Vec<AudioFramePCM>, CodecError> {
+        if pkt.size() == 0 || pkt.data().is_none_or(|d| d.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let valid_pts_us = pts_us.filter(|&t| t != ffmpeg_next::ffi::AV_NOPTS_VALUE);
+
+        // Build a shallow stack view of `*pkt.as_ptr()` so normalized microsecond timestamps can
+        // be supplied without mutating `pkt` or copying its compressed payload buffer.
+        // `avcodec_send_packet` takes `const AVPacket *` and calls `av_packet_ref` (atomic
+        // refcount increment, zero payload copy); `shallow` is never passed to `av_packet_unref`.
+        // SAFETY: `pkt.as_ptr()` points to a valid `AVPacket` owned by `pkt` for the duration of
+        // this call. Side-data pointer and length are validated before reading 8 bytes.
+        let (shallow, eff_skip, eff_discard) = unsafe {
+            let raw_ptr = pkt.as_ptr();
+            let mut copy: ffmpeg_next::ffi::AVPacket = *raw_ptr;
+            copy.pts = valid_pts_us.unwrap_or(ffmpeg_next::ffi::AV_NOPTS_VALUE);
+            copy.dts = ffmpeg_next::ffi::AV_NOPTS_VALUE;
+
+            // Avoid double-trimming `AV_PKT_DATA_SKIP_SAMPLES`:
+            // When `AV_PKT_DATA_SKIP_SAMPLES` is the sole side-data entry, hide it from `shallow`
+            // so our post-resample trimmer handles it bit-identically to `decode_packet_with_gapless`.
+            // When additional side-data entries coexist, subtract the packet's own skip/discard
+            // counts so FFmpeg trims once and Rust does not trim a second time.
+            let mut eff_skip = skip_samples;
+            let mut eff_discard = discard_padding;
+            let mut sd_size: usize = 0;
+            let sd_ptr = ffmpeg_next::ffi::av_packet_get_side_data(
+                raw_ptr,
+                ffmpeg_next::ffi::AVPacketSideDataType::AV_PKT_DATA_SKIP_SAMPLES,
+                &mut sd_size,
+            );
+            if !sd_ptr.is_null() && sd_size >= 8 {
+                if copy.side_data_elems == 1 {
+                    copy.side_data = std::ptr::null_mut();
+                    copy.side_data_elems = 0;
+                } else {
+                    let bytes = std::slice::from_raw_parts(sd_ptr, 8);
+                    let pkt_skip = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    let pkt_discard = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+                    eff_skip = eff_skip.saturating_sub(pkt_skip);
+                    eff_discard = eff_discard.saturating_sub(pkt_discard);
+                }
+            }
+            (copy, eff_skip, eff_discard)
+        };
+
+        if eff_skip > 0 {
+            self.pending_skip_samples = self
+                .pending_skip_samples
+                .saturating_add(u64::from(eff_skip));
+        }
+        if eff_discard > 0 {
+            self.pending_discard_padding = self
+                .pending_discard_padding
+                .saturating_add(u64::from(eff_discard));
+        }
+
+        // SAFETY: `&shallow` points to a valid stack `AVPacket` whose backing `AVBufferRef` is
+        // kept alive by `pkt` for the entire `send_av_packet_and_drain` call.
+        let res = unsafe { self.send_av_packet_and_drain(&shallow, valid_pts_us) };
+        res.map_err(CodecError::from)
+    }
+
     /// Resets internal decoder buffers and resampler state (for random-access seek).
     pub fn flush_buffers(&mut self) {
         self.decoder.flush();
+        // SAFETY: `self.raw_frame.as_mut_ptr()` is a valid `AVFrame` owned by `self`.
+        unsafe {
+            ffmpeg_next::ffi::av_frame_unref(self.raw_frame.as_mut_ptr());
+        }
         self.resampler = None;
         self.last_in_format = None;
         self.last_in_layout = None;
@@ -592,11 +811,37 @@ impl UniversalAudioDecoder {
         let _ = self.decoder.send_eof();
 
         let mut output_frames = Vec::new();
-        let mut raw_frame = AudioFrame::empty();
-
-        while self.decoder.receive_frame(&mut raw_frame).is_ok() {
+        loop {
+            // SAFETY: `self.raw_frame.as_mut_ptr()` points to a valid `AVFrame` owned by `self`.
+            unsafe {
+                ffmpeg_next::ffi::av_frame_unref(self.raw_frame.as_mut_ptr());
+            }
+            if self.decoder.receive_frame(&mut self.raw_frame).is_err() {
+                break;
+            }
             let fallback_us = Some(self.expected_pts_us());
-            if let Ok(Some(pcm_frame)) = self.process_and_resample(&mut raw_frame, fallback_us) {
+            let mut state = ResampleStateMut {
+                decoder: &self.decoder,
+                resampler: &mut self.resampler,
+                anchored: &mut self.anchored,
+                base_pts_us: &mut self.base_pts_us,
+                samples_since_anchor: &mut self.samples_since_anchor,
+                last_in_format: &mut self.last_in_format,
+                last_in_layout: &mut self.last_in_layout,
+                last_in_channels: &mut self.last_in_channels,
+                last_in_rate: &mut self.last_in_rate,
+                last_out_layout: &mut self.last_out_layout,
+                last_out_channels: &mut self.last_out_channels,
+                last_out_rate: &mut self.last_out_rate,
+                output_mode: self.output_mode,
+                target_sample_rate: self.target_sample_rate,
+                center_mix_level: self.center_mix_level,
+                pending_skip_samples: &mut self.pending_skip_samples,
+                pending_discard_padding: &mut self.pending_discard_padding,
+            };
+            if let Ok(Some(pcm_frame)) =
+                Self::process_and_resample_with_state(&mut state, &mut self.raw_frame, fallback_us)
+            {
                 output_frames.push(pcm_frame);
             }
         }
@@ -654,8 +899,38 @@ impl UniversalAudioDecoder {
     /// format, sample rate, channel layout, or channel count changes mid-stream.
     /// Returns `Ok(None)` when the input frame has zero samples or the resampler buffers a small
     /// priming frame without emitting output samples yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn process_and_resample(
         &mut self,
+        raw_frame: &mut AudioFrame,
+        fallback_pts_us: Option<i64>,
+    ) -> Result<Option<AudioFramePCM>, UniversalAudioError> {
+        let mut state = ResampleStateMut {
+            decoder: &self.decoder,
+            resampler: &mut self.resampler,
+            anchored: &mut self.anchored,
+            base_pts_us: &mut self.base_pts_us,
+            samples_since_anchor: &mut self.samples_since_anchor,
+            last_in_format: &mut self.last_in_format,
+            last_in_layout: &mut self.last_in_layout,
+            last_in_channels: &mut self.last_in_channels,
+            last_in_rate: &mut self.last_in_rate,
+            last_out_layout: &mut self.last_out_layout,
+            last_out_channels: &mut self.last_out_channels,
+            last_out_rate: &mut self.last_out_rate,
+            output_mode: self.output_mode,
+            target_sample_rate: self.target_sample_rate,
+            center_mix_level: self.center_mix_level,
+            pending_skip_samples: &mut self.pending_skip_samples,
+            pending_discard_padding: &mut self.pending_discard_padding,
+        };
+        Self::process_and_resample_with_state(&mut state, raw_frame, fallback_pts_us)
+    }
+
+    /// Core resampler + continuous sample clock + gapless trim implementation operating on
+    /// disjoint mutable field borrows so `self.raw_frame` can be reused with zero allocation.
+    fn process_and_resample_with_state(
+        state: &mut ResampleStateMut<'_>,
         raw_frame: &mut AudioFrame,
         fallback_pts_us: Option<i64>,
     ) -> Result<Option<AudioFramePCM>, UniversalAudioError> {
@@ -675,27 +950,27 @@ impl UniversalAudioDecoder {
 
         match frame_in_pts_us {
             Some(in_pts) => {
-                let expected_us = self.expected_pts_us();
-                if !self.anchored
+                let expected_us = state.expected_pts_us();
+                if !*state.anchored
                     || in_pts.abs_diff(expected_us) > Self::CONTINUITY_REANCHOR_THRESHOLD_US as u64
                 {
-                    self.base_pts_us = in_pts;
-                    self.samples_since_anchor = 0;
-                    self.anchored = true;
+                    *state.base_pts_us = in_pts;
+                    *state.samples_since_anchor = 0;
+                    *state.anchored = true;
                 }
             }
             None => {
                 // Missing / AV_NOPTS_VALUE timestamp: keep continuous sample clock monotonic.
-                if !self.anchored {
-                    self.base_pts_us = 0;
-                    self.samples_since_anchor = 0;
-                    self.anchored = true;
+                if !*state.anchored {
+                    *state.base_pts_us = 0;
+                    *state.samples_since_anchor = 0;
+                    *state.anchored = true;
                 }
             }
         }
 
         let in_format = match raw_frame.format() {
-            Sample::None => match self.decoder.format() {
+            Sample::None => match state.decoder.format() {
                 Sample::None => {
                     return Err(UniversalAudioError::InvalidConfig(
                         "decoded audio frame has Sample::None format".into(),
@@ -709,7 +984,7 @@ impl UniversalAudioDecoder {
             fmt => fmt,
         };
 
-        let in_layout = effective_layout(raw_frame, &self.decoder);
+        let in_layout = effective_layout(raw_frame, state.decoder);
         if raw_frame.channel_layout() != in_layout {
             raw_frame.set_channel_layout(in_layout);
         }
@@ -717,37 +992,37 @@ impl UniversalAudioDecoder {
 
         let in_rate = if raw_frame.rate() > 0 {
             raw_frame.rate()
-        } else if self.decoder.rate() > 0 {
-            self.decoder.rate()
+        } else if state.decoder.rate() > 0 {
+            state.decoder.rate()
         } else {
-            self.last_in_rate.unwrap_or(TARGET_AUDIO_SAMPLE_RATE)
+            state.last_in_rate.unwrap_or(TARGET_AUDIO_SAMPLE_RATE)
         };
         if raw_frame.rate() != in_rate {
             raw_frame.set_rate(in_rate);
         }
 
         let dst_format = Sample::F32(Type::Packed);
-        let (dst_layout, dst_channels) = resolve_output_layout(self.output_mode, in_layout);
-        let dst_rate = self.effective_output_rate(in_rate);
+        let (dst_layout, dst_channels) = resolve_output_layout(state.output_mode, in_layout);
+        let dst_rate = state.effective_output_rate(in_rate);
 
         // Preserve continuous sample-clock PTS if the effective output rate changes mid-stream.
-        if let Some(prev_out_rate) = self.last_out_rate {
-            if prev_out_rate != dst_rate && self.anchored {
-                self.base_pts_us = self.expected_pts_us();
-                self.samples_since_anchor = 0;
+        if let Some(prev_out_rate) = *state.last_out_rate {
+            if prev_out_rate != dst_rate && *state.anchored {
+                *state.base_pts_us = state.expected_pts_us();
+                *state.samples_since_anchor = 0;
             }
         }
 
         // Reconfigure resampler if input or output format, layout, channel count, or rate changed
         let needs_new_resampler = match (
-            &self.resampler,
-            self.last_in_format,
-            self.last_in_layout,
-            self.last_in_channels,
-            self.last_in_rate,
-            self.last_out_layout,
-            self.last_out_channels,
-            self.last_out_rate,
+            &*state.resampler,
+            *state.last_in_format,
+            *state.last_in_layout,
+            *state.last_in_channels,
+            *state.last_in_rate,
+            *state.last_out_layout,
+            *state.last_out_channels,
+            *state.last_out_rate,
         ) {
             (Some(_), Some(f), Some(l), Some(c), Some(r), Some(ol), Some(oc), Some(or_)) => {
                 f != in_format
@@ -762,7 +1037,7 @@ impl UniversalAudioDecoder {
         };
 
         if needs_new_resampler {
-            self.resampler = None;
+            *state.resampler = None;
             let mut swr = ResamplerContext::get(
                 in_format,
                 in_layout,
@@ -772,11 +1047,11 @@ impl UniversalAudioDecoder {
                 dst_rate,
             )?;
             let apply_downmix_matrix = matches!(
-                self.output_mode,
+                state.output_mode,
                 AudioOutputMode::Stereo | AudioOutputMode::StereoDialogueBoost
             ) || (in_channels > dst_channels && dst_channels <= 2);
             if apply_downmix_matrix {
-                let effective_center = self.effective_center_mix_level();
+                let effective_center = state.effective_center_mix_level();
                 // Configure ITU-R BS.775 / dialogue-boosted downmix matrix with clipping guard
                 // (`rematrix_maxval = 1.0`, `center_mix_level = effective_center`) and re-init
                 // SwrContext so 5.1/7.1 -> 2.0/1.0 downmixes preserve dialogue clarity without clipping.
@@ -806,17 +1081,17 @@ impl UniversalAudioDecoder {
                     }
                 }
             }
-            self.resampler = Some(swr);
-            self.last_in_format = Some(in_format);
-            self.last_in_layout = Some(in_layout);
-            self.last_in_channels = Some(in_channels);
-            self.last_in_rate = Some(in_rate);
-            self.last_out_layout = Some(dst_layout);
-            self.last_out_channels = Some(dst_channels);
-            self.last_out_rate = Some(dst_rate);
+            *state.resampler = Some(swr);
+            *state.last_in_format = Some(in_format);
+            *state.last_in_layout = Some(in_layout);
+            *state.last_in_channels = Some(in_channels);
+            *state.last_in_rate = Some(in_rate);
+            *state.last_out_layout = Some(dst_layout);
+            *state.last_out_channels = Some(dst_channels);
+            *state.last_out_rate = Some(dst_rate);
         }
 
-        let resampler = self.resampler.as_mut().expect("resampler initialized");
+        let resampler = state.resampler.as_mut().expect("resampler initialized");
         let mut out_frame = AudioFrame::empty();
         let _ = resampler.run(raw_frame, &mut out_frame)?;
 
@@ -837,11 +1112,11 @@ impl UniversalAudioDecoder {
         let mut trimmed_leading_frames: u64 = 0;
 
         // Apply Opus/AAC gapless leading sample trim (`skip_samples` scaled from `in_rate` to `dst_rate`).
-        if self.pending_skip_samples > 0 && remaining_frames > 0 {
+        if *state.pending_skip_samples > 0 && remaining_frames > 0 {
             let skip_out_total = if in_rate == dst_rate {
-                self.pending_skip_samples
+                *state.pending_skip_samples
             } else {
-                ((self.pending_skip_samples as u128 * dst_rate as u128 + (in_rate as u128 / 2))
+                ((*state.pending_skip_samples as u128 * dst_rate as u128 + (in_rate as u128 / 2))
                     / in_rate.max(1) as u128) as u64
             };
             let to_skip = (skip_out_total as usize).min(remaining_frames);
@@ -855,16 +1130,17 @@ impl UniversalAudioDecoder {
                     ((to_skip as u128 * in_rate as u128 + (dst_rate as u128 / 2))
                         / dst_rate as u128) as u64
                 };
-                self.pending_skip_samples = self.pending_skip_samples.saturating_sub(consumed_in);
+                *state.pending_skip_samples =
+                    state.pending_skip_samples.saturating_sub(consumed_in);
             }
         }
 
         // Apply Opus/AAC gapless trailing sample discard (`discard_padding` scaled to `dst_rate`).
-        if self.pending_discard_padding > 0 && remaining_frames > 0 {
+        if *state.pending_discard_padding > 0 && remaining_frames > 0 {
             let discard_out_total = if in_rate == dst_rate {
-                self.pending_discard_padding
+                *state.pending_discard_padding
             } else {
-                ((self.pending_discard_padding as u128 * dst_rate as u128
+                ((*state.pending_discard_padding as u128 * dst_rate as u128
                     + (in_rate as u128 / 2))
                     / in_rate.max(1) as u128) as u64
             };
@@ -878,20 +1154,20 @@ impl UniversalAudioDecoder {
                     ((to_discard as u128 * in_rate as u128 + (dst_rate as u128 / 2))
                         / dst_rate as u128) as u64
                 };
-                self.pending_discard_padding =
-                    self.pending_discard_padding.saturating_sub(consumed_in);
+                *state.pending_discard_padding =
+                    state.pending_discard_padding.saturating_sub(consumed_in);
             }
         }
 
         if remaining_frames == 0 {
-            self.samples_since_anchor += out_samples_count as u64;
+            *state.samples_since_anchor += out_samples_count as u64;
             return Ok(None);
         }
 
-        self.samples_since_anchor += trimmed_leading_frames;
-        let frame_pts_us = self.expected_pts_us();
+        *state.samples_since_anchor += trimmed_leading_frames;
+        let frame_pts_us = state.expected_pts_us();
         let frame_pts_ms = (frame_pts_us.max(0) / 1000) as u64;
-        self.samples_since_anchor += remaining_frames as u64;
+        *state.samples_since_anchor += remaining_frames as u64;
 
         AudioFramePCM::new(dst_rate, dst_channels, frame_pts_ms, samples)
             .map(Some)
