@@ -2,15 +2,17 @@
 //! pure-Rust packet parsing fallbacks for MP4 `mov_text`/`tx3g`, Matroska ASS/SSA,
 //! SubRip, WebVTT, and rasterized RGBA bitmap conversion for DVD/PGS/DVB subtitles.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Arc;
 
 use ffmpeg_next as ffmpeg;
 use syncverse_common::subtitles::{SubtitleBitmap, SubtitleCue};
 use syncverse_common::time::MediaTime;
+use syncverse_demux::subtitles::ass::parse_ass_document;
 use syncverse_demux::subtitles::style::{
-    parse_ass_styled_text, parse_markup_styled_text, parse_srt_styled_text, parse_vtt_styled_text,
-    StyledSubtitleText,
+    parse_ass_styled_text, parse_ass_styled_text_with_defaults, parse_markup_styled_text,
+    parse_srt_styled_text, parse_vtt_styled_text, AssStyleDefaults, StyledSubtitleText,
 };
 
 use crate::error::CodecError;
@@ -113,13 +115,27 @@ pub struct UniversalSubtitleDecoder {
     canvas_width: u32,
     canvas_height: u32,
     ass_play_res: (u32, u32),
+    ass_styles: HashMap<String, AssStyleDefaults>,
 }
 
-/// Parses `PlayResX` / `PlayResY` from an embedded ASS/SSA extradata header, defaulting to `(384, 288)`.
-fn parse_ass_play_res_from_extradata(extradata: &[u8]) -> (u32, u32) {
+/// Parses `PlayResX` / `PlayResY` and `[V4+ Styles]` / `[V4 Styles]` definitions from an
+/// embedded ASS/SSA extradata header, defaulting `PlayRes` to `(384, 288)`.
+fn parse_ass_header_from_extradata(
+    extradata: &[u8],
+) -> ((u32, u32), HashMap<String, AssStyleDefaults>) {
+    let text = String::from_utf8_lossy(extradata);
+    if let Ok(doc) = parse_ass_document(&text) {
+        let play_res = doc.script_info.effective_play_res();
+        let styles = doc
+            .styles
+            .into_iter()
+            .map(|(name, style)| (name, style.to_defaults()))
+            .collect();
+        return (play_res, styles);
+    }
+
     let mut rx = 384u32;
     let mut ry = 288u32;
-    let text = String::from_utf8_lossy(extradata);
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some((key, val)) = trimmed.split_once(':') {
@@ -140,7 +156,44 @@ fn parse_ass_play_res_from_extradata(extradata: &[u8]) -> (u32, u32) {
             }
         }
     }
-    (rx, ry)
+    ((rx, ry), HashMap::new())
+}
+
+/// Resolves an ASS event's `Style` name against parsed `[V4+ Styles]` defaults, with
+/// leading-`*` stripping, ASCII case-insensitive matching, and fallback to `"Default"`.
+fn lookup_ass_style(
+    ass_styles: &HashMap<String, AssStyleDefaults>,
+    style_name: &str,
+) -> AssStyleDefaults {
+    if ass_styles.is_empty() {
+        return AssStyleDefaults::default();
+    }
+    let trimmed = style_name.trim();
+    let stripped = trimmed.strip_prefix('*').unwrap_or(trimmed);
+
+    if let Some(&defaults) = ass_styles
+        .get(trimmed)
+        .or_else(|| ass_styles.get(stripped))
+        .or_else(|| {
+            ass_styles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(stripped))
+                .map(|(_, v)| v)
+        })
+    {
+        return defaults;
+    }
+
+    ass_styles
+        .get("Default")
+        .or_else(|| {
+            ass_styles
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("Default"))
+                .map(|(_, v)| v)
+        })
+        .copied()
+        .unwrap_or_default()
 }
 
 impl UniversalSubtitleDecoder {
@@ -170,17 +223,17 @@ impl UniversalSubtitleDecoder {
             ffmpeg::Rational(1, 1000)
         };
 
-        // Extract ASS PlayResX/PlayResY from extradata when present (defaults to 384x288).
+        // Extract ASS PlayResX/PlayResY and `[V4+ Styles]` from extradata when present.
         // SAFETY: `params.as_ptr()` returns a valid non-null `AVCodecParameters` pointer; we check
         // `extradata` non-null and `extradata_size > 0` before slicing.
-        let ass_play_res = unsafe {
+        let (ass_play_res, ass_styles) = unsafe {
             let raw = params.as_ptr();
             if !raw.is_null() && !(*raw).extradata.is_null() && (*raw).extradata_size > 0 {
                 let slice =
                     std::slice::from_raw_parts((*raw).extradata, (*raw).extradata_size as usize);
-                parse_ass_play_res_from_extradata(slice)
+                parse_ass_header_from_extradata(slice)
             } else {
-                (384, 288)
+                ((384, 288), HashMap::new())
             }
         };
 
@@ -213,6 +266,7 @@ impl UniversalSubtitleDecoder {
                     canvas_width,
                     canvas_height,
                     ass_play_res,
+                    ass_styles,
                 })
             }
             Err(e) => {
@@ -224,6 +278,7 @@ impl UniversalSubtitleDecoder {
                         canvas_width: 0,
                         canvas_height: 0,
                         ass_play_res,
+                        ass_styles,
                     })
                 } else {
                     Err(CodecError::Decoder(format!(
@@ -278,7 +333,24 @@ impl UniversalSubtitleDecoder {
             canvas_width,
             canvas_height,
             ass_play_res: (384, 288),
+            ass_styles: HashMap::new(),
         }
+    }
+
+    /// Loads ASS/SSA header extradata (`[Script Info]` and `[V4+ Styles]` / `[V4 Styles]`)
+    /// into this decoder so subsequent ASS packets resolve named style defaults (`Fontsize`,
+    /// `Alignment`, `PrimaryColour`, `Bold`, `Italic`, `Underline`) and `PlayRes`.
+    pub fn with_ass_extradata(mut self, extradata: &[u8]) -> Self {
+        let (play_res, styles) = parse_ass_header_from_extradata(extradata);
+        self.ass_play_res = play_res;
+        self.ass_styles = styles;
+        self
+    }
+
+    /// Returns the number of parsed ASS `[V4+ Styles]` entries currently loaded from extradata.
+    #[inline]
+    pub fn ass_style_count(&self) -> usize {
+        self.ass_styles.len()
     }
 
     /// Decodes a single demuxed subtitle packet into zero or more [`DecodedSubtitleEvent`]s.
@@ -325,6 +397,7 @@ impl UniversalSubtitleDecoder {
                         self.canvas_width,
                         self.canvas_height,
                         self.ass_play_res,
+                        &self.ass_styles,
                     ));
                 }
                 Ok(false) => {
@@ -357,6 +430,7 @@ impl UniversalSubtitleDecoder {
             pts_ms,
             duration_ms,
             self.ass_play_res,
+            &self.ass_styles,
         ))
     }
 
@@ -450,6 +524,7 @@ fn decode_text_packet_fallback(
     pts_ms: u64,
     duration_ms: Option<u64>,
     play_res: (u32, u32),
+    ass_styles: &HashMap<String, AssStyleDefaults>,
 ) -> Vec<DecodedSubtitleEvent> {
     if data.is_empty() {
         return Vec::new();
@@ -461,7 +536,7 @@ fn decode_text_packet_fallback(
     };
 
     let styled = match kind {
-        SubtitleCodecKind::Ass => match parse_ass_event_styled(&raw) {
+        SubtitleCodecKind::Ass => match parse_ass_event_styled(&raw, ass_styles) {
             Some(Some(s)) => s,
             Some(None) => return Vec::new(),
             None => parse_ass_styled_text(&raw),
@@ -495,6 +570,7 @@ fn extract_events_from_avsubtitle(
     canvas_width: u32,
     canvas_height: u32,
     play_res: (u32, u32),
+    ass_styles: &HashMap<String, AssStyleDefaults>,
 ) -> Vec<DecodedSubtitleEvent> {
     let start_ms = pts_ms.saturating_add(sub.start() as u64);
     let rects = sub.rects();
@@ -557,7 +633,7 @@ fn extract_events_from_avsubtitle(
                     }
                 };
                 if let Some(raw) = raw_ass {
-                    let styled_opt = match parse_ass_event_styled(&raw) {
+                    let styled_opt = match parse_ass_event_styled(&raw, ass_styles) {
                         Some(maybe_styled) => maybe_styled,
                         None => {
                             let s = parse_ass_styled_text(&raw);
@@ -689,7 +765,10 @@ fn decode_pal8_bitmap(
 /// - `Some(Some(styled))` if `raw` is a valid ASS event with non-empty styled text.
 /// - `Some(None)` if `raw` is a valid ASS event whose styled text is empty (e.g., `\p1` drawing).
 /// - `None` if `raw` does not match an ASS `Dialogue:` or 8-comma Matroska packet header.
-fn parse_ass_event_styled(raw: &str) -> Option<Option<StyledSubtitleText>> {
+fn parse_ass_event_styled(
+    raw: &str,
+    ass_styles: &HashMap<String, AssStyleDefaults>,
+) -> Option<Option<StyledSubtitleText>> {
     let trimmed = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
     if trimmed.is_empty() {
         return Some(None);
@@ -698,7 +777,8 @@ fn parse_ass_event_styled(raw: &str) -> Option<Option<StyledSubtitleText>> {
     if let Some(after_prefix) = trimmed.strip_prefix("Dialogue:") {
         let parts: Vec<&str> = after_prefix.trim_start().splitn(10, ',').collect();
         if parts.len() == 10 {
-            let styled = parse_ass_styled_text(parts[9]);
+            let defaults = lookup_ass_style(ass_styles, parts[3]);
+            let styled = parse_ass_styled_text_with_defaults(parts[9], defaults);
             return Some(if styled.is_empty() {
                 None
             } else {
@@ -713,7 +793,8 @@ fn parse_ass_event_styled(raw: &str) -> Option<Option<StyledSubtitleText>> {
         && parts[0].trim().parse::<i64>().is_ok()
         && parts[1].trim().parse::<i64>().is_ok()
     {
-        let styled = parse_ass_styled_text(parts[8]);
+        let defaults = lookup_ass_style(ass_styles, parts[2]);
+        let styled = parse_ass_styled_text_with_defaults(parts[8], defaults);
         return Some(if styled.is_empty() {
             None
         } else {
@@ -820,12 +901,14 @@ mod tests {
         }
 
         // SubRip / WebVTT fallback path populates style_spans & alignment
+        let empty_styles = HashMap::new();
         let vtt_events = decode_text_packet_fallback(
             SubtitleCodecKind::WebVtt,
             b"<c.yellow><b>Alert</b></c> normal",
             3_000,
             Some(1_500),
             (384, 288),
+            &empty_styles,
         );
         assert_eq!(vtt_events.len(), 1);
         match &vtt_events[0] {
@@ -929,7 +1012,16 @@ mod tests {
     #[test]
     fn test_avsubtitle_zero_rect_emits_clear_active() {
         let sub = ffmpeg::Subtitle::new();
-        let events = extract_events_from_avsubtitle(&sub, 7_500, None, 1920, 1080, (1920, 1080));
+        let empty_styles = HashMap::new();
+        let events = extract_events_from_avsubtitle(
+            &sub,
+            7_500,
+            None,
+            1920,
+            1080,
+            (1920, 1080),
+            &empty_styles,
+        );
         assert_eq!(
             events,
             vec![DecodedSubtitleEvent::ClearActive { at_ms: 7_500 }]

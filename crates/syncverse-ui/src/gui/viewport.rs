@@ -15,8 +15,7 @@ use syncverse_codecs::{
 use crate::gui::aspect_ratio::{AspectRatioOverride, IntoDimension, ZoomMode};
 use crate::gui::cube_lut::CubeLut3D;
 use crate::gui::gpu_video::{
-    convert_planar_frame_cpu, normalize_rotation_degrees, paint_transformed_texture,
-    GpuVideoPresenter, ToneMapOperator,
+    normalize_rotation_degrees, paint_transformed_texture, GpuVideoPresenter, ToneMapOperator,
 };
 use crate::gui::video_effects::VideoColorAdjustments;
 use crate::overlay::TransportGlyph;
@@ -772,6 +771,26 @@ impl VideoViewport {
         self.gpu_presenter.tonemap_operator()
     }
 
+    /// Sets the SDR reference diffuse white luminance in nits (`80.0..=400.0`, default `203.0`).
+    pub fn set_sdr_white_nits(&mut self, nits: f32) {
+        self.gpu_presenter.set_sdr_white_nits(nits);
+    }
+
+    /// Returns the active SDR reference diffuse white luminance in nits.
+    pub fn sdr_white_nits(&self) -> f32 {
+        self.gpu_presenter.sdr_white_nits()
+    }
+
+    /// Sets an optional 2-bit primaries gamut override tag (`0=BT.709`, `1=BT.2020`, `2=DisplayP3`).
+    pub fn set_primaries_override(&mut self, primaries: Option<u32>) {
+        self.gpu_presenter.set_primaries_override(primaries);
+    }
+
+    /// Returns the active optional 2-bit primaries gamut override tag, if any.
+    pub fn primaries_override(&self) -> Option<u32> {
+        self.gpu_presenter.primaries_override()
+    }
+
     /// Returns the active planar frame currently bound for GPU/fallback presentation, if any.
     pub fn current_planar_frame(&self) -> Option<&Arc<VideoFramePlanar>> {
         self.planar_frame.as_ref()
@@ -1327,10 +1346,12 @@ impl VideoViewport {
             }
         } else {
             self.planar_frame.as_ref().map(|planar| {
-                convert_planar_frame_cpu(
+                super::gpu_video::convert_planar_frame_cpu_with_options(
                     planar,
                     &self.video_adjustments,
                     self.gpu_presenter.tonemap_operator(),
+                    self.gpu_presenter.sdr_white_nits(),
+                    self.gpu_presenter.primaries_override(),
                 )
             })?
         };
@@ -1700,11 +1721,12 @@ impl VideoViewport {
         if has_frame {
             if let Some(v_rect) = video_rect {
                 if let Some(ref planar) = self.planar_frame {
-                    self.gpu_presenter.paint_planar_rotated(
+                    self.gpu_presenter.paint_planar_rotated_with_seq(
                         ui,
                         rect,
                         v_rect,
                         planar,
+                        self.frame_seq,
                         self.video_adjustments,
                         self.rotation_degrees,
                     );

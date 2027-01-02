@@ -1,9 +1,23 @@
 //! Synchronized subtitle overlay rendering, proportional typography, and binary search cue lookup.
 
+use std::cell::{Cell, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use egui::{
-    pos2, vec2, Color32, CornerRadius, FontId, Painter, Rect, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Color32, CornerRadius, FontId, Galley, Painter, Rect, Stroke, StrokeKind, Ui, Vec2,
 };
 pub use syncverse_common::subtitles::{SubtitleMove, SubtitleStyleSpan};
+
+use crate::event::SubtitleBitmapCue;
+
+/// Maximum number of simultaneously cached GPU bitmap subtitle textures (4-slot LRU ring).
+const BITMAP_TEXTURE_RING_CAPACITY: usize = 4;
+
+/// Maximum number of cached static subtitle text `Galley` layouts (8-entry LRU cache).
+const GALLEY_CACHE_CAPACITY: usize = 8;
 
 /// Canonical bit pattern helper for `f32` comparisons so `SubtitleCue` satisfies `Eq`.
 #[inline]
@@ -53,7 +67,7 @@ fn blend_karaoke_color(base: Color32, progress: f32) -> Color32 {
 }
 
 /// Inline styling attributes for a contiguous substring of a [`SubtitleCue`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct StyledSpan {
     /// Text slice belonging to this span.
     pub text: String,
@@ -649,14 +663,24 @@ impl BitmapSubtitleOverlay {
 #[derive(Default)]
 pub struct SubtitleOverlay {
     config: SubtitleOverlayConfig,
-    bitmap_cache: std::cell::RefCell<Option<(u64, u32, u32, egui::TextureHandle)>>,
+    /// 4-slot LRU texture ring for simultaneous multi-rect bitmap subtitles (PGS, DVB, VobSub).
+    bitmap_cache: RefCell<VecDeque<(u64, u32, u32, egui::TextureHandle)>>,
+    /// Total number of bitmap texture GPU uploads performed (for deterministic testing).
+    bitmap_upload_count: Cell<u64>,
+    /// 8-entry LRU cache for static subtitle `Galley` text layouts (bypassed for `\fad`/karaoke).
+    galley_cache: RefCell<VecDeque<(u64, Arc<Galley>)>>,
+    /// Total number of `Galley` text layout operations performed (for deterministic testing).
+    galley_layout_count: Cell<u64>,
 }
 
 impl Clone for SubtitleOverlay {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
-            bitmap_cache: std::cell::RefCell::new(None),
+            bitmap_cache: RefCell::new(VecDeque::new()),
+            bitmap_upload_count: Cell::new(0),
+            galley_cache: RefCell::new(VecDeque::new()),
+            galley_layout_count: Cell::new(0),
         }
     }
 }
@@ -665,7 +689,8 @@ impl std::fmt::Debug for SubtitleOverlay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubtitleOverlay")
             .field("config", &self.config)
-            .field("has_bitmap_cache", &self.bitmap_cache.borrow().is_some())
+            .field("bitmap_cache_len", &self.bitmap_cache.borrow().len())
+            .field("galley_cache_len", &self.galley_cache.borrow().len())
             .finish()
     }
 }
@@ -675,7 +700,10 @@ impl SubtitleOverlay {
     pub fn new() -> Self {
         Self {
             config: SubtitleOverlayConfig::default(),
-            bitmap_cache: std::cell::RefCell::new(None),
+            bitmap_cache: RefCell::new(VecDeque::with_capacity(BITMAP_TEXTURE_RING_CAPACITY)),
+            bitmap_upload_count: Cell::new(0),
+            galley_cache: RefCell::new(VecDeque::with_capacity(GALLEY_CACHE_CAPACITY)),
+            galley_layout_count: Cell::new(0),
         }
     }
 
@@ -683,8 +711,66 @@ impl SubtitleOverlay {
     pub fn with_config(config: SubtitleOverlayConfig) -> Self {
         Self {
             config,
-            bitmap_cache: std::cell::RefCell::new(None),
+            bitmap_cache: RefCell::new(VecDeque::with_capacity(BITMAP_TEXTURE_RING_CAPACITY)),
+            bitmap_upload_count: Cell::new(0),
+            galley_cache: RefCell::new(VecDeque::with_capacity(GALLEY_CACHE_CAPACITY)),
+            galley_layout_count: Cell::new(0),
         }
+    }
+
+    /// Returns the cumulative number of `Galley` text layout operations performed by this overlay.
+    #[inline]
+    pub fn galley_layout_count(&self) -> u64 {
+        self.galley_layout_count.get()
+    }
+
+    /// Returns the number of currently cached static subtitle `Galley` entries (up to 8).
+    #[inline]
+    pub fn galley_cache_len(&self) -> usize {
+        self.galley_cache.borrow().len()
+    }
+
+    /// Returns the cumulative number of bitmap subtitle GPU texture uploads performed.
+    #[inline]
+    pub fn bitmap_upload_count(&self) -> u64 {
+        self.bitmap_upload_count.get()
+    }
+
+    /// Returns the number of currently cached bitmap subtitle textures in the 4-slot LRU ring.
+    #[inline]
+    pub fn bitmap_cache_len(&self) -> usize {
+        self.bitmap_cache.borrow().len()
+    }
+
+    /// Looks up a cached `Galley` by `cache_key` (if `Some`), or computes and caches it on miss.
+    fn get_or_layout_galley(
+        &self,
+        cache_key: Option<u64>,
+        build: impl FnOnce() -> Arc<Galley>,
+    ) -> Arc<Galley> {
+        if let Some(key) = cache_key {
+            let mut cache = self.galley_cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                let entry = cache.remove(pos).expect("position verified");
+                let galley = Arc::clone(&entry.1);
+                cache.push_back(entry);
+                return galley;
+            }
+        }
+
+        let galley = build();
+        self.galley_layout_count
+            .set(self.galley_layout_count.get().saturating_add(1));
+
+        if let Some(key) = cache_key {
+            let mut cache = self.galley_cache.borrow_mut();
+            if cache.len() >= GALLEY_CACHE_CAPACITY {
+                cache.pop_front();
+            }
+            cache.push_back((key, Arc::clone(&galley)));
+        }
+
+        galley
     }
 
     /// Returns a shared reference to the current configuration.
@@ -719,11 +805,66 @@ impl SubtitleOverlay {
 
     /// Renders an RGBA8888 bitmap subtitle cue (PGS, VobSub, DVB) proportionally inside `video_rect`.
     ///
-    /// Caches the uploaded GPU texture internally by `(cache_key, width, height)` so repeated frames
-    /// reuse the existing `egui::TextureHandle` without redundant texture uploads.
+    /// Caches uploaded GPU textures in a 4-slot LRU ring keyed by `(cache_key, width, height)` so
+    /// repeated frames reuse existing `egui::TextureHandle`s with zero redundant uploads.
     pub fn render_bitmap(
         &self,
         ui: &mut Ui,
+        video_rect: Rect,
+        bitmap: SubtitleBitmapView<'_>,
+    ) -> Option<Rect> {
+        let clipped = ui.painter_at(video_rect);
+        self.render_bitmap_with_ctx_and_painter(ui.ctx(), &clipped, video_rect, bitmap)
+    }
+
+    /// Renders multiple simultaneous RGBA8888 bitmap subtitle cues (e.g., Blu-ray PGS or DVB
+    /// multi-object composition rects) inside `video_rect` using the 4-slot LRU texture ring,
+    /// returning the rendered screen rect for each valid bitmap.
+    pub fn render_bitmaps(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &Painter,
+        video_rect: Rect,
+        active_bitmaps: &[(u64, &SubtitleBitmapCue)],
+    ) -> Vec<Rect> {
+        let mut rects = Vec::with_capacity(active_bitmaps.len());
+        if active_bitmaps.is_empty() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return rects;
+        }
+        let clipped = painter.with_clip_rect(video_rect);
+        for &(cache_key, bmp) in active_bitmaps {
+            let norm_x = if bmp.canvas_width > 0 {
+                Some((bmp.x as f32 / bmp.canvas_width as f32).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let norm_y = if bmp.canvas_height > 0 {
+                Some((bmp.y as f32 / bmp.canvas_height as f32).clamp(0.0, 1.0))
+            } else {
+                None
+            };
+            let view = SubtitleBitmapView {
+                rgba: &bmp.rgba,
+                width: bmp.width,
+                height: bmp.height,
+                norm_x,
+                norm_y,
+                canvas_width: (bmp.canvas_width > 0).then_some(bmp.canvas_width),
+                canvas_height: (bmp.canvas_height > 0).then_some(bmp.canvas_height),
+                cache_key,
+            };
+            if let Some(r) = self.render_bitmap_with_ctx_and_painter(ctx, &clipped, video_rect, view) {
+                rects.push(r);
+            }
+        }
+        rects
+    }
+
+    /// Internal bitmap renderer backed by the 4-slot LRU texture ring.
+    fn render_bitmap_with_ctx_and_painter(
+        &self,
+        ctx: &egui::Context,
+        painter: &Painter,
         video_rect: Rect,
         bitmap: SubtitleBitmapView<'_>,
     ) -> Option<Rect> {
@@ -744,26 +885,33 @@ impl SubtitleOverlay {
 
         let tex_id = {
             let mut cache = self.bitmap_cache.borrow_mut();
-            let hit = cache.as_ref().is_some_and(|(k, w, h, _)| {
+            if let Some(pos) = cache.iter().position(|(k, w, h, _)| {
                 *k == bitmap.cache_key && *w == bitmap.width && *h == bitmap.height
-            });
-            if hit {
-                cache.as_ref().map(|(_, _, _, handle)| handle.id())
+            }) {
+                let entry = cache.remove(pos).expect("position verified");
+                let id = entry.3.id();
+                cache.push_back(entry);
+                id
             } else {
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [bitmap.width as usize, bitmap.height as usize],
                     &bitmap.rgba[..expected_len],
                 );
-                let handle = ui.ctx().load_texture(
-                    "syncverse_subtitle_bitmap",
+                let handle = ctx.load_texture(
+                    format!("syncverse_subtitle_bitmap_{}", bitmap.cache_key),
                     image,
                     egui::TextureOptions::LINEAR,
                 );
                 let id = handle.id();
-                *cache = Some((bitmap.cache_key, bitmap.width, bitmap.height, handle));
-                Some(id)
+                if cache.len() >= BITMAP_TEXTURE_RING_CAPACITY {
+                    cache.pop_front();
+                }
+                cache.push_back((bitmap.cache_key, bitmap.width, bitmap.height, handle));
+                self.bitmap_upload_count
+                    .set(self.bitmap_upload_count.get().saturating_add(1));
+                id
             }
-        }?;
+        };
 
         let (mut draw_w, mut draw_h) = match (bitmap.canvas_width, bitmap.canvas_height) {
             (Some(cw), Some(ch)) if cw > 0 && ch > 0 => {
@@ -807,7 +955,8 @@ impl SubtitleOverlay {
         }
 
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-        ui.painter_at(video_rect)
+        painter
+            .with_clip_rect(video_rect)
             .image(tex_id, dest_rect, uv, Color32::WHITE);
 
         Some(dest_rect)
@@ -841,13 +990,23 @@ impl SubtitleOverlay {
             - self.config.pill_padding.x * 2.0)
             .max(40.0);
 
-        // 3. Lay out text into galley to determine exact multiline dimensions
-        let galley = painter.layout(
-            trimmed.to_string(),
-            font_id,
-            self.config.text_color,
-            max_wrap_width,
-        );
+        // 3. Lay out text into galley (using 8-entry LRU cache for static cues)
+        let mut hasher = DefaultHasher::new();
+        0u8.hash(&mut hasher);
+        trimmed.hash(&mut hasher);
+        canonical_f32_bits(font_size).hash(&mut hasher);
+        canonical_f32_bits(max_wrap_width).hash(&mut hasher);
+        self.config.text_color.to_array().hash(&mut hasher);
+        let cache_key = hasher.finish();
+
+        let galley = self.get_or_layout_galley(Some(cache_key), || {
+            painter.layout(
+                trimmed.to_string(),
+                font_id,
+                self.config.text_color,
+                max_wrap_width,
+            )
+        });
 
         let text_size = galley.size();
         let pill_size = text_size + self.config.pill_padding * 2.0;
@@ -925,7 +1084,7 @@ impl SubtitleOverlay {
                 vec2(1.5, 1.5),
             ];
             for offset in OUTLINE_OFFSETS {
-                clipped_painter.galley(
+                clipped_painter.galley_with_override_text_color(
                     text_pos + offset,
                     galley.clone(),
                     self.config.text_shadow_color,
@@ -1049,6 +1208,12 @@ impl SubtitleOverlay {
         job.wrap.max_width = max_wrap_width;
 
         let mut has_visible_text = false;
+        let mut span_outline_colors: Vec<Option<Color32>> = Vec::new();
+        let mut has_per_span_outline_variation = false;
+        let mut first_custom_outline: Option<Color32> = None;
+        let mut border_width_override: Option<f32> = None;
+        let mut shadow_depth_override: Option<f32> = None;
+
         if !cue.rich_spans.is_empty() {
             for span in &cue.rich_spans {
                 if span.text.is_empty() {
@@ -1068,6 +1233,26 @@ impl SubtitleOverlay {
                 let span_alpha = span.alpha.map(|a| a as f32 / 255.0).unwrap_or(1.0);
                 let span_color = scale_color_alpha(karaoke_color, span_alpha * fade_alpha);
 
+                let outline_col = span
+                    .outline_color_rgba
+                    .map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a));
+                if first_custom_outline.is_none() {
+                    first_custom_outline = outline_col;
+                } else if outline_col != first_custom_outline {
+                    has_per_span_outline_variation = true;
+                }
+                if span.alpha.is_some() {
+                    has_per_span_outline_variation = true;
+                }
+                span_outline_colors.push(outline_col);
+
+                if border_width_override.is_none() {
+                    border_width_override = span.border_width;
+                }
+                if shadow_depth_override.is_none() {
+                    shadow_depth_override = span.shadow_depth;
+                }
+
                 let scale = span.font_size_scale.unwrap_or(1.0).clamp(0.25, 4.0);
                 let bold_mul = if span.bold { 1.04 } else { 1.0 };
                 let span_font_size =
@@ -1081,6 +1266,11 @@ impl SubtitleOverlay {
                         color: span_color,
                         italics: span.italic,
                         underline: if span.underline {
+                            Stroke::new(1.0, span_color)
+                        } else {
+                            Stroke::NONE
+                        },
+                        strikethrough: if span.strikeout {
                             Stroke::new(1.0, span_color)
                         } else {
                             Stroke::NONE
@@ -1144,7 +1334,27 @@ impl SubtitleOverlay {
             return None;
         }
 
-        let galley = painter.layout_job(job.clone());
+        // Bypass the static Galley cache for time-varying \fad or karaoke cues.
+        let is_time_varying_style = cue.fade_ms.is_some()
+            || cue
+                .rich_spans
+                .iter()
+                .any(|s| s.karaoke_start_ms.is_some() && s.karaoke_duration_ms.is_some());
+        let galley_cache_key = if is_time_varying_style {
+            None
+        } else {
+            let mut hasher = DefaultHasher::new();
+            1u8.hash(&mut hasher);
+            cue.text.hash(&mut hasher);
+            cue.style_spans.hash(&mut hasher);
+            cue.rich_spans.hash(&mut hasher);
+            canonical_f32_bits(font_size).hash(&mut hasher);
+            canonical_f32_bits(max_wrap_width).hash(&mut hasher);
+            self.config.text_color.to_array().hash(&mut hasher);
+            Some(hasher.finish())
+        };
+
+        let galley = self.get_or_layout_galley(galley_cache_key, || painter.layout_job(job.clone()));
         let text_size = galley.size();
         let pill_size = text_size + self.config.pill_padding * 2.0;
 
@@ -1284,24 +1494,61 @@ impl SubtitleOverlay {
                 .round(),
         );
 
-        let shadow_color = scale_color_alpha(self.config.text_shadow_color, fade_alpha);
-        if self.config.enable_shadow {
-            let mut shadow_job = job;
-            for section in &mut shadow_job.sections {
-                let sec_alpha = section.format.color.a() as f32 / 255.0;
-                section.format.color = scale_color_alpha(self.config.text_shadow_color, sec_alpha);
-                section.format.underline = Stroke::NONE;
+        let base_outline_color = first_custom_outline.unwrap_or(self.config.text_shadow_color);
+        let shadow_color = scale_color_alpha(base_outline_color, fade_alpha);
+        let effective_border_w = border_width_override.unwrap_or(1.0).clamp(0.0, 8.0);
+        let effective_shadow_d = shadow_depth_override.unwrap_or(1.5).clamp(0.0, 12.0);
+        let has_ass_outline_override = border_width_override.is_some()
+            || shadow_depth_override.is_some()
+            || first_custom_outline.is_some();
+
+        if (self.config.enable_shadow || has_ass_outline_override)
+            && (effective_border_w > 0.01 || effective_shadow_d > 0.01)
+        {
+            let mut offsets: Vec<Vec2> = Vec::with_capacity(9);
+            if effective_border_w > 0.01 {
+                let bw = effective_border_w;
+                offsets.push(vec2(-bw, 0.0));
+                offsets.push(vec2(bw, 0.0));
+                offsets.push(vec2(0.0, -bw));
+                offsets.push(vec2(0.0, bw));
+                if bw >= 2.0 {
+                    let diag = bw * std::f32::consts::FRAC_1_SQRT_2;
+                    offsets.push(vec2(-diag, -diag));
+                    offsets.push(vec2(diag, -diag));
+                    offsets.push(vec2(-diag, diag));
+                    offsets.push(vec2(diag, diag));
+                }
             }
-            let shadow_galley = clipped_painter.layout_job(shadow_job);
-            const OUTLINE_OFFSETS: [Vec2; 5] = [
-                vec2(-1.0, 0.0),
-                vec2(1.0, 0.0),
-                vec2(0.0, -1.0),
-                vec2(0.0, 1.0),
-                vec2(1.5, 1.5),
-            ];
-            for offset in OUTLINE_OFFSETS {
-                clipped_painter.galley(text_pos + offset, shadow_galley.clone(), shadow_color);
+            if effective_shadow_d > 0.01 {
+                offsets.push(vec2(effective_shadow_d, effective_shadow_d));
+            }
+
+            if has_per_span_outline_variation {
+                let mut shadow_job = job;
+                for (idx, section) in shadow_job.sections.iter_mut().enumerate() {
+                    let sec_alpha = section.format.color.a() as f32 / 255.0;
+                    let sec_outline = span_outline_colors
+                        .get(idx)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(self.config.text_shadow_color);
+                    section.format.color = scale_color_alpha(sec_outline, sec_alpha);
+                    section.format.underline = Stroke::NONE;
+                    section.format.strikethrough = Stroke::NONE;
+                }
+                let shadow_galley = clipped_painter.layout_job(shadow_job);
+                for offset in offsets {
+                    clipped_painter.galley(text_pos + offset, shadow_galley.clone(), shadow_color);
+                }
+            } else {
+                for offset in offsets {
+                    clipped_painter.galley_with_override_text_color(
+                        text_pos + offset,
+                        galley.clone(),
+                        shadow_color,
+                    );
+                }
             }
         }
 
@@ -1481,7 +1728,11 @@ impl SubtitleOverlay {
                 vec2(1.2, 1.2),
             ];
             for offset in OUTLINE_OFFSETS {
-                clipped_painter.galley(text_pos + offset, galley.clone(), shadow);
+                clipped_painter.galley_with_override_text_color(
+                    text_pos + offset,
+                    galley.clone(),
+                    shadow,
+                );
             }
         }
         clipped_painter.galley(text_pos, galley, secondary_text_color);

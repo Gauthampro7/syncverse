@@ -148,7 +148,7 @@ impl Hash for SubtitleMove {
 }
 
 /// A contiguous run of subtitle text sharing uniform inline formatting, typography,
-/// transparency, and karaoke timing attributes.
+/// transparency, outline/shadow styling, and karaoke timing attributes.
 #[derive(Debug, Clone, Default)]
 pub struct SubtitleStyleSpan {
     /// Display text payload for this styled run.
@@ -159,8 +159,16 @@ pub struct SubtitleStyleSpan {
     pub italic: bool,
     /// Whether underline decoration is active (`{\u1}` or `<u>`).
     pub underline: bool,
+    /// Whether strikeout decoration is active (`{\s1}` or `<s>`).
+    pub strikeout: bool,
     /// Optional foreground RGBA color (`[r, g, b, a]`), where `a = 255` is fully opaque.
     pub color_rgba: Option<[u8; 4]>,
+    /// Optional outline RGBA color (`[r, g, b, a]`) from ASS `\3c&HBBGGRR&`.
+    pub outline_color_rgba: Option<[u8; 4]>,
+    /// Optional outline border width in points/pixels from ASS `\bord<N>`.
+    pub border_width: Option<f32>,
+    /// Optional drop-shadow depth in points/pixels from ASS `\shad<N>`.
+    pub shadow_depth: Option<f32>,
     /// Optional relative font size multiplier vs the style base font size (clamped to `[0.25, 4.0]`).
     pub font_size_scale: Option<f32>,
     /// Optional per-span primary opacity (`0` = fully transparent, `255` = fully opaque).
@@ -228,7 +236,13 @@ impl PartialEq for SubtitleStyleSpan {
             && self.bold == other.bold
             && self.italic == other.italic
             && self.underline == other.underline
+            && self.strikeout == other.strikeout
             && self.color_rgba == other.color_rgba
+            && self.outline_color_rgba == other.outline_color_rgba
+            && self.border_width.map(canonical_f32_bits)
+                == other.border_width.map(canonical_f32_bits)
+            && self.shadow_depth.map(canonical_f32_bits)
+                == other.shadow_depth.map(canonical_f32_bits)
             && self.font_size_scale.map(canonical_f32_bits)
                 == other.font_size_scale.map(canonical_f32_bits)
             && self.alpha == other.alpha
@@ -246,7 +260,11 @@ impl Hash for SubtitleStyleSpan {
         self.bold.hash(state);
         self.italic.hash(state);
         self.underline.hash(state);
+        self.strikeout.hash(state);
         self.color_rgba.hash(state);
+        self.outline_color_rgba.hash(state);
+        self.border_width.map(canonical_f32_bits).hash(state);
+        self.shadow_depth.map(canonical_f32_bits).hash(state);
         self.font_size_scale.map(canonical_f32_bits).hash(state);
         self.alpha.hash(state);
         self.karaoke_start_ms.hash(state);
