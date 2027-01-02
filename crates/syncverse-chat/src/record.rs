@@ -13,6 +13,10 @@ pub const HEADER_VERSION: u16 = 1;
 /// 2-byte record synchronization word.
 pub const SYNC_WORD: [u8; 2] = [0xAA, 0x55];
 
+/// Maximum permitted single framed record size in bytes (64 KiB) to prevent O(N^2) CRC stalls
+/// and unbounded allocation spikes on corrupt or hostile logs.
+pub const MAX_RECORD_LEN: usize = 65_536;
+
 /// Sentinel value for media timestamp indicating an unanchored lobby message.
 pub const UNANCHORED_MEDIA_PTS: u64 = u64::MAX;
 
@@ -168,40 +172,62 @@ impl ChatRecord {
         Some(String::from_utf8_lossy(label_bytes).into_owned())
     }
 
-    /// Serializes the record into framed binary wire bytes with `0xAA55` and CRC32.
-    ///
-    /// Total record size = `2 (sync) + 4 (len) + len(body) + 4 (crc) = len(body) + 10 >= 48 bytes`.
-    pub fn serialize_record(&self) -> Vec<u8> {
+    /// Serializes the record into framed binary wire bytes with `0xAA55` and CRC32,
+    /// rejecting any record whose total framed size exceeds [`MAX_RECORD_LEN`] (64 KiB).
+    pub fn try_serialize_record(&self) -> Result<Vec<u8>, ChatError> {
         // Truncate sender_name to <= 64 bytes on a valid UTF-8 char boundary
         let mut end = self.sender_name.len().min(64);
         while end > 0 && !self.sender_name.is_char_boundary(end) {
             end -= 1;
         }
         let name_bytes = &self.sender_name.as_bytes()[..end];
-        let name_len = name_bytes.len() as u8;
+        let name_len = name_bytes.len();
+
+        // Total size = 2 (sync) + 4 (len) + 35 (fixed header) + name_len + 4 (payload_len) + payload + 4 (crc)
+        let total_len_usize = 49usize
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(self.payload.len()))
+            .ok_or_else(|| ChatError::MalformedRecord("record length overflow".to_string()))?;
+        if total_len_usize > MAX_RECORD_LEN {
+            return Err(ChatError::MalformedRecord(format!(
+                "record length {total_len_usize} exceeds MAX_RECORD_LEN ({MAX_RECORD_LEN})"
+            )));
+        }
 
         // Construct record body
-        let mut body = Vec::with_capacity(35 + (name_len as usize) + 4 + self.payload.len());
+        let mut body = Vec::with_capacity(35 + name_len + 4 + self.payload.len());
         body.push(self.record_type);
         body.push(self.flags);
         body.extend_from_slice(&self.wall_timestamp_utc_ms.to_le_bytes());
         body.extend_from_slice(&self.media_timestamp_ms.to_le_bytes());
         body.extend_from_slice(&self.sender_id);
-        body.push(name_len);
+        body.push(name_len as u8);
         body.extend_from_slice(name_bytes);
         body.extend_from_slice(&(self.payload.len() as u32).to_le_bytes());
         body.extend_from_slice(&self.payload);
 
         let body_crc = Crc32::digest(&body);
-        let total_len = (2 + 4 + body.len() + 4) as u32;
+        let total_len = total_len_usize as u32;
 
-        let mut record_bytes = Vec::with_capacity(total_len as usize);
+        let mut record_bytes = Vec::with_capacity(total_len_usize);
         record_bytes.extend_from_slice(&SYNC_WORD);
         record_bytes.extend_from_slice(&total_len.to_le_bytes());
         record_bytes.extend_from_slice(&body);
         record_bytes.extend_from_slice(&body_crc.to_le_bytes());
 
-        record_bytes
+        Ok(record_bytes)
+    }
+
+    /// Serializes the record into framed binary wire bytes with `0xAA55` and CRC32.
+    ///
+    /// Total record size = `2 (sync) + 4 (len) + len(body) + 4 (crc) = len(body) + 10 >= 48 bytes`.
+    ///
+    /// # Panics
+    /// Panics if the serialized record exceeds [`MAX_RECORD_LEN`] (64 KiB); prefer
+    /// [`Self::try_serialize_record`] for untrusted or unbounded payloads.
+    pub fn serialize_record(&self) -> Vec<u8> {
+        self.try_serialize_record()
+            .expect("chat record exceeds MAX_RECORD_LEN (65536 bytes)")
     }
 
     /// Deserializes a single framed binary record (`0xAA55` sync word, length, body, CRC32).

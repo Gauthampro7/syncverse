@@ -31,6 +31,9 @@ pub const ROOM_STATE_FLAG_PAUSED: u8 = 0x01;
 /// Bit 1 of [`RoomStatePayload::paused`]: DJ / host-only playback control lock is active.
 pub const ROOM_STATE_FLAG_HOST_LOCKED: u8 = 0x02;
 
+/// Bit 2 of [`RoomStatePayload::paused`]: a two-phase barrier unpause prepare is in progress.
+pub const ROOM_STATE_FLAG_BARRIER_PREPARING: u8 = 0x04;
+
 /// Binary wire packet types for network synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -59,6 +62,8 @@ pub enum PacketType {
     HostHandoff = 0x0C,
     /// 0x0D: Bidirectional Peer Playback Control / Sync Snapshot Request (17 bytes big-endian)
     PeerControl = 0x0D,
+    /// 0x0E: Compact 8-byte Control Acknowledgement (`acked_type: u8`, `reserved: [u8; 3]`, `sequence: u32`)
+    ControlAck = 0x0E,
     /// 0x0F: Synchronized Shared Playlist Queue (`version`, `active_index`, bounded item list)
     PlaylistState = 0x0F,
     /// 0x10: Join handshake request (`version`, `nonce`, `requested_client_id`, `username`)
@@ -96,6 +101,7 @@ impl TryFrom<u8> for PacketType {
             0x0B => Ok(Self::PollState),
             0x0C => Ok(Self::HostHandoff),
             0x0D => Ok(Self::PeerControl),
+            0x0E => Ok(Self::ControlAck),
             0x0F => Ok(Self::PlaylistState),
             0x10 => Ok(Self::Hello),
             0x11 => Ok(Self::HelloAck),
@@ -306,6 +312,41 @@ pub struct HeartbeatPayload {
     pub is_reply: bool,
 }
 
+/// Compact 8-byte acknowledgement for critical control packets (`0x0E`).
+///
+/// Wire layout: `[acked_type:1][reserved:3][sequence:4]` (8 bytes exact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlAckPayload {
+    /// Wire `PacketType` byte being acknowledged (e.g. `0x08` `ChatMessage`, `0x0B` `PollState`,
+    /// `0x0F` `PlaylistState`, `0x14` `ModerationNotice`).
+    pub acked_type: u8,
+    /// Sequence number or deterministic packet ID matching the acknowledged control message.
+    pub sequence: u32,
+}
+
+/// Computes the deterministic `(acked_type, sequence)` identity for critical control packets
+/// covered by [`PacketType::ControlAck`] (`0x0E`).
+///
+/// Returns `None` for high-frequency/stateless packets (`NtpProbe*`, `RoomStateBroadcast`,
+/// `Heartbeat`, etc.) so they incur zero acknowledgement overhead.
+pub fn control_ack_id(payload: &PacketPayload) -> Option<(u8, u32)> {
+    match payload {
+        PacketPayload::ChatMessage(c) => Some((PacketType::ChatMessage as u8, c.sequence)),
+        PacketPayload::PollState(p) => Some((PacketType::PollState as u8, p.poll_id)),
+        PacketPayload::PlaylistState(pl) => {
+            Some((PacketType::PlaylistState as u8, pl.version as u32))
+        }
+        PacketPayload::ModerationNotice(m) => {
+            let mut key = Vec::with_capacity(5 + m.reason.len());
+            key.push(m.action as u8);
+            key.extend_from_slice(&m.target_client_id.to_le_bytes());
+            key.extend_from_slice(m.reason.as_bytes());
+            Some((PacketType::ModerationNotice as u8, Crc32::digest(&key)))
+        }
+        _ => None,
+    }
+}
+
 /// Payload for `0x0D` Bidirectional Peer Playback Control (17 bytes, big-endian).
 ///
 /// Wire layout: `[peer_id:4][action:1][media_pts_ms:8][rate_q16:4]`.
@@ -369,9 +410,21 @@ impl RoomStatePayload {
     /// Packs `paused` (bit 0) and `host_locked` (bit 1) into the wire `paused` flags byte.
     #[inline]
     pub const fn pack_flags(paused: bool, host_locked: bool) -> u8 {
+        Self::pack_flags_ext(paused, host_locked, false)
+    }
+
+    /// Packs `paused` (bit 0), `host_locked` (bit 1), and `barrier_preparing` (bit 2) into the
+    /// existing 1-byte `paused` field (0 extra wire bytes).
+    #[inline]
+    pub const fn pack_flags_ext(paused: bool, host_locked: bool, barrier_preparing: bool) -> u8 {
         (if paused { ROOM_STATE_FLAG_PAUSED } else { 0 })
             | (if host_locked {
                 ROOM_STATE_FLAG_HOST_LOCKED
+            } else {
+                0
+            })
+            | (if barrier_preparing {
+                ROOM_STATE_FLAG_BARRIER_PREPARING
             } else {
                 0
             })
@@ -387,6 +440,12 @@ impl RoomStatePayload {
     #[inline]
     pub const fn host_locked(&self) -> bool {
         (self.paused & ROOM_STATE_FLAG_HOST_LOCKED) != 0
+    }
+
+    /// Returns `true` if a barrier unpause prepare is currently active on the host (bit 2 of [`Self::paused`]).
+    #[inline]
+    pub const fn barrier_preparing(&self) -> bool {
+        (self.paused & ROOM_STATE_FLAG_BARRIER_PREPARING) != 0
     }
 }
 
@@ -619,6 +678,49 @@ pub struct PollStatePayload {
     pub is_closed: bool,
 }
 
+impl PollStatePayload {
+    /// Computes the exact serialized wire byte length of this poll payload.
+    pub fn encoded_wire_len(&self) -> usize {
+        let q_len = self.question.len().min(u16::MAX as usize);
+        let opt_count = self.options.len().min(u16::MAX as usize);
+        let mut total = 9usize.saturating_add(q_len);
+        for opt in self.options.iter().take(opt_count) {
+            total = total.saturating_add(2 + opt.len().min(u16::MAX as usize) + 4);
+        }
+        total
+    }
+
+    /// Returns a clone truncated cleanly on UTF-8 char boundaries so its serialized wire payload
+    /// never exceeds `max_wire_bytes` (typically [`MAX_PLAYLIST_UDP_WIRE_BYTES`] = 1280 bytes).
+    pub fn truncated_to_wire_budget(&self, max_wire_bytes: usize) -> Self {
+        let header_budget = 9usize;
+        let max_q = max_wire_bytes
+            .saturating_sub(header_budget)
+            .min(u16::MAX as usize);
+        let question = truncate_utf8_bytes(&self.question, max_q).to_string();
+        let mut used = header_budget.saturating_add(question.len());
+        let mut options = Vec::new();
+        let mut votes = Vec::new();
+        for (idx, opt) in self.options.iter().take(u16::MAX as usize).enumerate() {
+            let opt_str = truncate_utf8_bytes(opt, u16::MAX as usize);
+            let item_bytes = 6usize.saturating_add(opt_str.len());
+            if used.saturating_add(item_bytes) > max_wire_bytes {
+                break;
+            }
+            used += item_bytes;
+            options.push(opt_str.to_string());
+            votes.push(self.votes.get(idx).copied().unwrap_or(0));
+        }
+        Self {
+            poll_id: self.poll_id,
+            question,
+            options,
+            votes,
+            is_closed: self.is_closed,
+        }
+    }
+}
+
 /// Payload for `0x0C` Voluntary Host Handoff notification.
 ///
 /// Wire layout (little-endian):
@@ -647,10 +749,10 @@ pub const MAX_PLAYLIST_ITEMS: usize = 256;
 /// Maximum UTF-8 byte length permitted for a [`SharedPlaylistItem::title`] on the wire.
 pub const MAX_PLAYLIST_TITLE_BYTES: usize = 256;
 
-/// Safe maximum serialized payload length in bytes for a `PlaylistState` UDP datagram so the
-/// complete frame (SPNT header + AEAD counter/tag + SVREL2 relay header) fits cleanly inside
-/// 4096-byte UDP receive buffers.
-pub const MAX_PLAYLIST_UDP_WIRE_BYTES: usize = 3800;
+/// MTU-safe maximum serialized payload length in bytes for `PlaylistState` / `PollState` UDP
+/// datagrams so the complete frame (SPNT header + AEAD counter/tag + SVREL2 relay header) fits
+/// inside a single non-fragmented UDP packet (`1280 + 12 + 24 + 31 = 1347 <= 1400`).
+pub const MAX_PLAYLIST_UDP_WIRE_BYTES: usize = 1280;
 
 /// Truncates `s` on a valid UTF-8 character boundary to at most `max_bytes` bytes.
 #[inline]
@@ -758,6 +860,8 @@ pub enum PacketPayload {
     HostHandoff(HostHandoffPayload),
     /// Bidirectional Peer Control
     PeerControl(PeerControlPayload),
+    /// Compact 8-byte Control Acknowledgement
+    ControlAck(ControlAckPayload),
     /// Synchronized Shared Playlist Queue
     PlaylistState(PlaylistStatePayload),
     /// Join handshake request
@@ -949,6 +1053,13 @@ impl PacketPayload {
                 buf.extend_from_slice(&p.rate_q16.to_be_bytes());
                 buf
             }
+            Self::ControlAck(p) => {
+                let mut buf = Vec::with_capacity(8);
+                buf.push(p.acked_type);
+                buf.extend_from_slice(&[0u8; 3]);
+                buf.extend_from_slice(&p.sequence.to_le_bytes());
+                buf
+            }
             Self::PlaylistState(p) => {
                 let item_count = p.items.len().min(MAX_PLAYLIST_ITEMS);
                 let mut buf = Vec::with_capacity(14 + item_count * 48);
@@ -1028,6 +1139,7 @@ impl PacketPayload {
             Self::PollState(_) => PacketType::PollState,
             Self::HostHandoff(_) => PacketType::HostHandoff,
             Self::PeerControl(_) => PacketType::PeerControl,
+            Self::ControlAck(_) => PacketType::ControlAck,
             Self::PlaylistState(_) => PacketType::PlaylistState,
             Self::Hello(_) => PacketType::Hello,
             Self::HelloAck(_) => PacketType::HelloAck,
@@ -1118,6 +1230,29 @@ impl WirePacket {
         paused: bool,
         host_locked: bool,
     ) -> Self {
+        Self::room_state_with_flags(
+            sequence,
+            ref_media_pts_ms,
+            target_speed_q16,
+            ref_server_wall_ms,
+            paused,
+            host_locked,
+            false,
+        )
+    }
+
+    /// Constructs a Room State Broadcast packet (`0x03`) packing `paused` (bit 0),
+    /// `host_locked` (bit 1), and `barrier_preparing` (bit 2) into the existing 1-byte flags
+    /// field (0 extra wire bytes).
+    pub fn room_state_with_flags(
+        sequence: u64,
+        ref_media_pts_ms: u64,
+        target_speed_q16: u32,
+        ref_server_wall_ms: u64,
+        paused: bool,
+        host_locked: bool,
+        barrier_preparing: bool,
+    ) -> Self {
         Self {
             packet_type: PacketType::RoomStateBroadcast,
             flags: FLAG_NONE,
@@ -1126,9 +1261,17 @@ impl WirePacket {
                 ref_media_pts_ms,
                 target_speed_q16,
                 ref_server_wall_ms,
-                paused: RoomStatePayload::pack_flags(paused, host_locked),
+                paused: RoomStatePayload::pack_flags_ext(paused, host_locked, barrier_preparing),
             }),
         }
+    }
+
+    /// Constructs a compact 8-byte `ControlAck` (`0x0E`) packet.
+    pub fn control_ack(acked_type: u8, sequence: u32) -> Self {
+        Self::plain(PacketPayload::ControlAck(ControlAckPayload {
+            acked_type,
+            sequence,
+        }))
     }
 
     /// Constructs an authoritative Room Poll State packet (`0x0B`).
@@ -1378,10 +1521,9 @@ impl WirePacket {
             && (self.flags & FLAG_ENCRYPTED) == 0
     }
 
-    /// Serializes this packet into a binary byte vector with header framing and CRC32.
-    ///
-    /// Returns `Err(SyncError::MalformedPayload)` if the serialized payload exceeds `u16::MAX` bytes.
-    pub fn try_to_bytes(&self) -> Result<Vec<u8>, SyncError> {
+    /// Serializes this packet into caller-provided `out`, clearing it first and avoiding
+    /// heap allocations when `out` has sufficient capacity.
+    pub fn try_to_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), SyncError> {
         let payload_bytes = self.payload.serialize();
         let payload_len = u16::try_from(payload_bytes.len()).map_err(|_| {
             SyncError::MalformedPayload(format!(
@@ -1391,13 +1533,23 @@ impl WirePacket {
         })?;
         let crc = Crc32::digest(&payload_bytes);
 
-        let mut buf = Vec::with_capacity(HEADER_LEN + payload_bytes.len());
-        buf.extend_from_slice(&WIRE_MAGIC);
-        buf.push(self.packet_type as u8);
-        buf.push(self.flags);
-        buf.extend_from_slice(&payload_len.to_le_bytes());
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&payload_bytes);
+        out.clear();
+        out.reserve(HEADER_LEN + payload_bytes.len());
+        out.extend_from_slice(&WIRE_MAGIC);
+        out.push(self.packet_type as u8);
+        out.push(self.flags);
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&payload_bytes);
+        Ok(())
+    }
+
+    /// Serializes this packet into a binary byte vector with header framing and CRC32.
+    ///
+    /// Returns `Err(SyncError::MalformedPayload)` if the serialized payload exceeds `u16::MAX` bytes.
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, SyncError> {
+        let mut buf = Vec::new();
+        self.try_to_bytes_into(&mut buf)?;
         Ok(buf)
     }
 
@@ -1411,8 +1563,14 @@ impl WirePacket {
             .expect("wire packet payload exceeds u16::MAX (65535 bytes)")
     }
 
-    /// Serializes this packet into an encrypted binary byte vector using the provided room crypto session.
-    pub fn to_bytes_encrypted(&self, crypto: &RoomCryptoSession) -> Result<Vec<u8>, SyncError> {
+    /// Serializes and encrypts this packet directly into caller-provided `out`, reusing `scratch`
+    /// for the ChaCha20-Poly1305 AEAD seal so repeated sends avoid heap allocations.
+    pub fn to_bytes_encrypted_into(
+        &self,
+        crypto: &RoomCryptoSession,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), SyncError> {
         let payload_bytes = self.payload.serialize();
         let flags = self.flags | FLAG_ENCRYPTED;
 
@@ -1422,29 +1580,36 @@ impl WirePacket {
         aad[4] = self.packet_type as u8;
         aad[5] = flags;
 
-        let (counter, ciphertext) = crypto.encrypt(&payload_bytes, &aad)?;
+        let counter = crypto.encrypt_into(&payload_bytes, &aad, scratch)?;
 
-        // Encrypted body: counter (8B) + ciphertext_with_tag
-        let body_len_usize = 8usize.saturating_add(ciphertext.len());
+        let body_len_usize = 8usize.saturating_add(scratch.len());
         let body_len = u16::try_from(body_len_usize).map_err(|_| {
             SyncError::MalformedPayload(format!(
                 "encrypted wire packet body length {body_len_usize} exceeds u16::MAX"
             ))
         })?;
-        let mut body = Vec::with_capacity(body_len_usize);
-        body.extend_from_slice(&counter.to_le_bytes());
-        body.extend_from_slice(&ciphertext);
 
-        let crc = Crc32::digest(&body);
+        out.clear();
+        out.reserve(HEADER_LEN + body_len_usize);
+        out.extend_from_slice(&WIRE_MAGIC);
+        out.push(self.packet_type as u8);
+        out.push(flags);
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]); // CRC placeholder
+        out.extend_from_slice(&counter.to_le_bytes());
+        out.extend_from_slice(scratch);
 
-        let mut buf = Vec::with_capacity(HEADER_LEN + body.len());
-        buf.extend_from_slice(&WIRE_MAGIC);
-        buf.push(self.packet_type as u8);
-        buf.push(flags);
-        buf.extend_from_slice(&body_len.to_le_bytes());
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&body);
-        Ok(buf)
+        let crc = Crc32::digest(&out[HEADER_LEN..]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Serializes this packet into an encrypted binary byte vector using the provided room crypto session.
+    pub fn to_bytes_encrypted(&self, crypto: &RoomCryptoSession) -> Result<Vec<u8>, SyncError> {
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        self.to_bytes_encrypted_into(crypto, &mut out, &mut scratch)?;
+        Ok(out)
     }
 
     /// Alias for [`WirePacket::to_bytes_encrypted`].
@@ -1467,10 +1632,12 @@ impl WirePacket {
         Self::from_bytes_with_crypto(buf, crypto)
     }
 
-    /// Deserializes a binary byte buffer into a validated `WirePacket`, decrypting if encrypted.
-    pub fn from_bytes_with_crypto(
+    /// Deserializes a binary byte buffer into a validated `WirePacket`, decrypting with caller
+    /// scratch memory so repeated opens perform zero heap allocations.
+    pub fn from_encrypted_bytes_with_scratch(
         buf: &[u8],
         crypto: Option<&RoomCryptoSession>,
+        scratch: &mut Vec<u8>,
     ) -> Result<Self, SyncError> {
         if buf.len() < HEADER_LEN {
             return Err(SyncError::PacketTooShort(buf.len()));
@@ -1521,8 +1688,8 @@ impl WirePacket {
             aad[4] = packet_type_raw;
             aad[5] = flags;
 
-            let decrypted = crypto_sess.decrypt(counter, ciphertext, &aad)?;
-            let payload = PacketPayload::deserialize(packet_type, &decrypted)?;
+            let plain_len = crypto_sess.decrypt_into(counter, ciphertext, &aad, scratch)?;
+            let payload = PacketPayload::deserialize(packet_type, &scratch[..plain_len])?;
             Ok(WirePacket {
                 packet_type,
                 flags: flags & !FLAG_ENCRYPTED,
@@ -1539,6 +1706,15 @@ impl WirePacket {
                 payload,
             })
         }
+    }
+
+    /// Deserializes a binary byte buffer into a validated `WirePacket`, decrypting if encrypted.
+    pub fn from_bytes_with_crypto(
+        buf: &[u8],
+        crypto: Option<&RoomCryptoSession>,
+    ) -> Result<Self, SyncError> {
+        let mut scratch = Vec::new();
+        Self::from_encrypted_bytes_with_scratch(buf, crypto, &mut scratch)
     }
 }
 
@@ -2013,6 +2189,20 @@ impl PacketPayload {
                     action,
                     media_pts_ms,
                     rate_q16,
+                })
+            }
+            PacketType::ControlAck => {
+                if payload_slice.len() != 8 {
+                    return Err(SyncError::MalformedPayload(format!(
+                        "ControlAck expected 8 bytes, got {}",
+                        payload_slice.len()
+                    )));
+                }
+                let acked_type = payload_slice[0];
+                let sequence = u32::from_le_bytes(payload_slice[4..8].try_into().unwrap());
+                PacketPayload::ControlAck(ControlAckPayload {
+                    acked_type,
+                    sequence,
                 })
             }
             PacketType::PlaylistState => {

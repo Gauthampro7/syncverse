@@ -88,6 +88,45 @@ fn bench_room_crypto_aead() {
     );
 }
 
+fn bench_room_crypto_aead_zero_alloc() {
+    let crypto = RoomCryptoSession::from_password("bench-room", "correct-horse-battery-staple")
+        .expect("room crypto derivation must succeed");
+    let plaintext = [0x5Au8; 128];
+    let aad = b"SVSYNC1-bench-header";
+    let mut ct_scratch = Vec::with_capacity(256);
+    let mut pt_scratch = Vec::with_capacity(256);
+
+    // Warmup
+    for _ in 0..1_000 {
+        let nonce = crypto
+            .encrypt_into(black_box(&plaintext), black_box(aad), &mut ct_scratch)
+            .expect("encrypt_into must succeed");
+        let len = crypto
+            .decrypt_into(nonce, black_box(&ct_scratch), black_box(aad), &mut pt_scratch)
+            .expect("decrypt_into must succeed");
+        black_box(&pt_scratch[..len]);
+    }
+
+    let start = Instant::now();
+    for _ in 0..CRYPTO_ITERS {
+        let nonce = crypto
+            .encrypt_into(black_box(&plaintext), black_box(aad), &mut ct_scratch)
+            .expect("encrypt_into must succeed");
+        let len = crypto
+            .decrypt_into(nonce, black_box(&ct_scratch), black_box(aad), &mut pt_scratch)
+            .expect("decrypt_into must succeed");
+        black_box(&pt_scratch[..len]);
+    }
+    let elapsed = start.elapsed();
+    let ns_per_op = elapsed.as_nanos() as f64 / CRYPTO_ITERS as f64;
+    let kops = CRYPTO_ITERS as f64 / elapsed.as_secs_f64() / 1_000.0;
+
+    println!(
+        "RoomCryptoSession 0-alloc      : {:>8.2} ns/op | {:>8.2} Kops/s ({} iters, {:?})",
+        ns_per_op, kops, CRYPTO_ITERS, elapsed
+    );
+}
+
 fn bench_relay_frame_roundtrip() {
     let token = room_token_from_room("bench-relay-room");
     let frame = RelayFrame::new_data(token, vec![0xA5u8; 96]);
@@ -178,6 +217,7 @@ fn main() {
     println!("=== syncverse-sync pure-Rust microbenchmarks ===");
     bench_wire_packet_roundtrip();
     bench_room_crypto_aead();
+    bench_room_crypto_aead_zero_alloc();
     bench_relay_frame_roundtrip();
     bench_ntp_filter();
     bench_pll_step();

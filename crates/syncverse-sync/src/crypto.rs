@@ -188,17 +188,35 @@ impl RoomCryptoSession {
     ///
     /// Appends the 16-byte Poly1305 authentication tag and returns `(counter, ciphertext_with_tag)`.
     pub fn encrypt(&self, plaintext: &[u8], aad: &[u8]) -> Result<(u64, Vec<u8>), SyncError> {
+        let mut in_out = Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN);
+        let counter = self.encrypt_into(plaintext, aad, &mut in_out)?;
+        Ok((counter, in_out))
+    }
+
+    /// Encrypts and authenticates `plaintext` into caller-provided `scratch`, clearing it first
+    /// so repeated calls perform zero heap allocations once `scratch` is sized.
+    ///
+    /// Returns the monotonic nonce `counter` used for sealing; the ciphertext plus 16-byte
+    /// Poly1305 tag reside in `scratch[..plaintext.len() + AEAD_TAG_LEN]`.
+    pub fn encrypt_into(
+        &self,
+        plaintext: &[u8],
+        aad: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<u64, SyncError> {
         let counter = self.packet_counter.fetch_add(1, Ordering::Relaxed);
         let nonce_bytes = self.make_nonce(counter);
         let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
             .map_err(|_| SyncError::Crypto(CryptoErrorKind::NonceUniquenessFailed))?;
 
-        let mut in_out = plaintext.to_vec();
+        scratch.clear();
+        scratch.reserve(plaintext.len() + AEAD_TAG_LEN);
+        scratch.extend_from_slice(plaintext);
         self.sealing_key
-            .seal_in_place_append_tag(nonce, Aad::from(aad), &mut in_out)
+            .seal_in_place_append_tag(nonce, Aad::from(aad), scratch)
             .map_err(|_| SyncError::Crypto(CryptoErrorKind::EncryptionFailed))?;
 
-        Ok((counter, in_out))
+        Ok(counter)
     }
 
     /// Decrypts and authenticates a ciphertext buffer using the provided nonce counter and AAD.
@@ -212,6 +230,23 @@ impl RoomCryptoSession {
         ciphertext_and_tag: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, SyncError> {
+        let mut scratch = Vec::with_capacity(ciphertext_and_tag.len());
+        let plain_len = self.decrypt_into(counter, ciphertext_and_tag, aad, &mut scratch)?;
+        scratch.truncate(plain_len);
+        Ok(scratch)
+    }
+
+    /// Decrypts and authenticates `ciphertext_and_tag` using caller-provided `scratch`,
+    /// performing zero heap allocations on reuse once `scratch` has sufficient capacity.
+    ///
+    /// On success, returns the plaintext length `n` stored in `scratch[..n]`.
+    pub fn decrypt_into(
+        &self,
+        counter: u64,
+        ciphertext_and_tag: &[u8],
+        aad: &[u8],
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize, SyncError> {
         if ciphertext_and_tag.len() < AEAD_TAG_LEN {
             return Err(SyncError::Crypto(CryptoErrorKind::CiphertextTooShort));
         }
@@ -236,12 +271,13 @@ impl RoomCryptoSession {
         let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes)
             .map_err(|_| SyncError::Crypto(CryptoErrorKind::NonceUniquenessFailed))?;
 
-        let mut in_out = ciphertext_and_tag.to_vec();
-        let decrypted_slice = self
+        scratch.clear();
+        scratch.extend_from_slice(ciphertext_and_tag);
+        let decrypted_len = self
             .sealing_key
-            .open_in_place(nonce, Aad::from(aad), &mut in_out)
-            .map_err(|_| SyncError::Crypto(CryptoErrorKind::AuthenticationFailed))?;
-        let plaintext = decrypted_slice.to_vec();
+            .open_in_place(nonce, Aad::from(aad), scratch)
+            .map_err(|_| SyncError::Crypto(CryptoErrorKind::AuthenticationFailed))?
+            .len();
 
         // Commit counter to replay window only after AEAD verification succeeded
         {
@@ -272,7 +308,8 @@ impl RoomCryptoSession {
             }
         }
 
-        Ok(plaintext)
+        scratch.truncate(decrypted_len);
+        Ok(decrypted_len)
     }
 }
 
