@@ -27,6 +27,9 @@ jobs:
         with:
           components: clippy, rustfmt
 
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Dependency Invariant Audit
         run: ./scripts/audit_dependencies.sh
 
@@ -35,6 +38,9 @@ jobs:
 
       - name: Cargo Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo Bench Compile Check
+        run: cargo bench --no-run --workspace
 
       - name: Unit & Integration Tests
         run: cargo test --workspace -- --nocapture
@@ -59,6 +65,9 @@ jobs:
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Test Pure-Rust Crates (Windows)
         shell: bash

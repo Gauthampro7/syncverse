@@ -21,13 +21,20 @@ cargo build --release --workspace
 
 # 2. Install executable
 echo "[3/5] Installing binary to ~/.local/bin/syncverse..."
+INSTALL_BIN="$HOME/.local/bin/syncverse"
 mkdir -p ~/.local/bin
-install -m 755 target/release/syncverse ~/.local/bin/syncverse
+install -m 755 target/release/syncverse "$INSTALL_BIN"
 
 # Symlink to ~/.cargo/bin if present
 if [ -d "$HOME/.cargo/bin" ] && [ ! -f "$HOME/.cargo/bin/syncverse" ]; then
-    ln -sf "$HOME/.local/bin/syncverse" "$HOME/.cargo/bin/syncverse" || true
+    ln -sf "$INSTALL_BIN" "$HOME/.cargo/bin/syncverse" || true
 fi
+
+# Optional shell completions (degrades gracefully if subcommand not present)
+mkdir -p "$HOME/.local/share/bash-completion/completions" "$HOME/.local/share/zsh/site-functions" "$HOME/.config/fish/completions"
+"$INSTALL_BIN" completions bash > "$HOME/.local/share/bash-completion/completions/syncverse" 2>/dev/null || true
+"$INSTALL_BIN" completions zsh > "$HOME/.local/share/zsh/site-functions/_syncverse" 2>/dev/null || true
+"$INSTALL_BIN" completions fish > "$HOME/.config/fish/completions/syncverse.fish" 2>/dev/null || true
 
 # 3. Install icon and desktop file
 echo "[4/5] Installing desktop entry and scalable vector icon..."

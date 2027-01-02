@@ -507,6 +507,7 @@ mod windows_taskbar {
         found_hwnd: *mut c_void,
     }
 
+    // SAFETY: Callback invoked synchronously by `EnumWindows`; `l_param` must point to a valid `EnumWindowData`.
     #[allow(unsafe_code)]
     unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, l_param: isize) -> i32 {
         // SAFETY: `l_param` is a valid pointer to a stack-allocated `EnumWindowData`

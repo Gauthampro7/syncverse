@@ -2,10 +2,7 @@ name: Windows Release & Installer
 
 on:
   push:
-    branches: [ "main" ]
     tags: [ "v*" ]
-  pull_request:
-    branches: [ "main" ]
   workflow_dispatch:
 
 permissions:
@@ -108,7 +105,12 @@ jobs:
       - name: Compute SHA-256 Checksums
         shell: powershell
         run: |
-          Get-FileHash -Path target\windows-dist\*.exe -Algorithm SHA256 | Out-File -FilePath target\windows-dist\SHA256SUMS.txt
+          $lines = Get-ChildItem -Path target\windows-dist\*.exe | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path target\windows-dist) "SHA256SUMS.txt"), $lines, $utf8NoBom)
           Get-Content target\windows-dist\SHA256SUMS.txt
 
       - name: Upload Windows Installer Artifact

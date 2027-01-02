@@ -405,6 +405,7 @@ mod windows_media {
         static THREAD_CMD_TX: RefCell<Option<Sender<PlayerCommand>>> = const { RefCell::new(None) };
     }
 
+    // SAFETY: Win32 window procedure invoked on the owning message-loop thread for our registered class.
     #[allow(unsafe_code)]
     unsafe extern "system" fn wnd_proc(
         hwnd: *mut c_void,
@@ -456,6 +457,7 @@ mod windows_media {
         }
     }
 
+    // SAFETY: Caller must pass a valid message-only `hwnd` owned by the current thread.
     #[allow(unsafe_code)]
     unsafe fn sync_hotkeys(
         hwnd: *mut c_void,
