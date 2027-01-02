@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-chat"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "syncverse-common",
  "syncverse-sync",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-clock"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "syncverse-codecs",
  "thiserror 2.0.21",
@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-codecs"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ffmpeg-next",
  "syncverse-common",
@@ -3471,14 +3471,14 @@ dependencies = [
 
 [[package]]
 name = "syncverse-common"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "syncverse-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-demux"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ffmpeg-next",
  "syncverse-common",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-sync"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "ring",
  "socket2",
@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-ui"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "eframe",
  "egui",

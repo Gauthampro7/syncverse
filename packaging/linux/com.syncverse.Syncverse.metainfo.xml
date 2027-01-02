@@ -34,6 +34,15 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.1.1" date="2027-01-02">
+      <description>
+        <p>
+          Syncverse v2.1.1 clears AV_PKT_FLAG_DISCARD in zero-copy raw audio
+          packet decoding so FFmpeg 6.x MP4/AAC edit-list priming packets are
+          trimmed exactly once with bit-exact cross-version parity.
+        </p>
+      </description>
+    </release>
     <release version="2.1.0" date="2027-01-02">
       <description>
         <p>

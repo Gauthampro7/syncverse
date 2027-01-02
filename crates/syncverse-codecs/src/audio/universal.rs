@@ -736,6 +736,11 @@ impl UniversalAudioDecoder {
             let mut copy: ffmpeg_next::ffi::AVPacket = *raw_ptr;
             copy.pts = valid_pts_us.unwrap_or(ffmpeg_next::ffi::AV_NOPTS_VALUE);
             copy.dts = ffmpeg_next::ffi::AV_NOPTS_VALUE;
+            // Clear `AV_PKT_FLAG_DISCARD` so libavcodec (notably FFmpeg 6.x on MP4 AAC edit-list
+            // priming packets) never drops the priming frame before our post-resample gapless
+            // trimmer processes `skip_samples`/`discard_padding`, preventing double-trimming and
+            // preserving bit-exact parity with `decode_packet_with_gapless`.
+            copy.flags &= !ffmpeg_next::ffi::AV_PKT_FLAG_DISCARD;
 
             // Avoid double-trimming `AV_PKT_DATA_SKIP_SAMPLES`:
             // When `AV_PKT_DATA_SKIP_SAMPLES` is the sole side-data entry, hide it from `shallow`

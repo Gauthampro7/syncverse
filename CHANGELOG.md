@@ -4,6 +4,11 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [2.1.1] - 2027-01-02
+
+### Fixed
+- **Zero-Copy Raw Audio Decoding on FFmpeg 6.x**: Cleared `AV_PKT_FLAG_DISCARD` in `UniversalAudioDecoder::decode_raw_packet_us_with_gapless`'s shallow `AVPacket` view so MP4/AAC edit-list priming packets are trimmed exactly once by Syncverse's gapless trimmer rather than double-trimmed by FFmpeg 6.x `libavcodec`, guaranteeing bit-exact audio parity across FFmpeg 6.x, 7.x, and 8.x.
+
 ## [2.1.0] - 2027-01-02
 
 ### Added

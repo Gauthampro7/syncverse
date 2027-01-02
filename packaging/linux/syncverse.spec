@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        2.1.0
+Version:        2.1.1
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Sat Jan 02 2027 Gautham - 2.1.1-1
+- v2.1.1 patch release: clear AV_PKT_FLAG_DISCARD in zero-copy raw audio packet decoding to prevent FFmpeg 6.x AAC priming double-trimming
+
 * Sat Jan 02 2027 Gautham - 2.1.0-1
 - v2.1.0 release: direct HW-decode PlanarFramePool readback, zero-copy raw-packet demux/decode, gapless next-track pre-opening, paused GPU upload skip, BT.2100 HLG OOTF + ACES Filmic + Display-P3/BT.2020 gamut mapping, embedded MKV ASS styles & bounded multi-rect PGS bitmaps, WAN barrier race & SVREL2 relay cookie/MTU/0-alloc AEAD + ControlAck hardening, virtualized playlist & per-media profiles, Win11 dark titlebar/Discord RPC/IPC nonce, MPRIS2 live state, portable mode, and native shell completions
 
