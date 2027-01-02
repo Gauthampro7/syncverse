@@ -10,7 +10,7 @@ use crate::error::ChatError;
 use crate::export::{export_history_json, export_transcript_markdown};
 use crate::index::{tokenize_spec, InvertedIndexFts};
 use crate::record::{ChatRecord, FLAG_TOMBSTONE, UNANCHORED_MEDIA_PTS};
-use crate::storage::{ChatLogStorage, RecoveryStats};
+use crate::storage::{ChatLogStorage, CompactionPolicy, RecoveryStats};
 
 /// Persistent timeline bookmark entry recovered from `syncplay_chat.bin`.
 ///
@@ -69,6 +69,7 @@ pub struct ChatStore {
     index: InvertedIndexFts,
     dispatcher: SlashCommandDispatcher,
     recovery_stats: Option<RecoveryStats>,
+    auto_compacted_on_open: bool,
 }
 
 impl ChatStore {
@@ -78,13 +79,89 @@ impl ChatStore {
     }
 
     /// Opens or creates a binary log file at `path`, recovers all valid records,
-    /// indexes them into memory, and prepares the store for appending.
+    /// auto-compacts using [`CompactionPolicy::default`] when needed (always preserving live
+    /// bookmarks), indexes them into memory, and prepares the store for appending.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ChatError> {
+        Self::open_with_policy(path, CompactionPolicy::default())
+    }
+
+    /// Opens or creates a binary log file at `path`, evaluating `policy` to decide whether to
+    /// auto-compact on open.
+    ///
+    /// Auto-compaction runs when:
+    /// - `stats.corrupted_chunks + stats.torn_writes > 0`, or
+    /// - dead bytes exceed `policy.dead_ratio` of file size (with default `0.5`, i.e., `file_size > 2 * live_bytes`), or
+    /// - `policy.max_records > 0` and live record count exceeds `policy.max_records`, or
+    /// - `policy.max_file_bytes > 0` and file size exceeds `policy.max_file_bytes` with dead space present.
+    ///
+    /// Live `RECORD_TYPE_BOOKMARK` records are **always** preserved during auto-compaction.
+    pub fn open_with_policy(
+        path: impl AsRef<Path>,
+        policy: CompactionPolicy,
+    ) -> Result<Self, ChatError> {
         let mut storage = ChatLogStorage::open(path)?;
+        let file_size = storage.file_size_bytes()?;
         let (records, stats) = storage.recover()?;
 
+        let mut live_records: Vec<ChatRecord> = Vec::with_capacity(records.len());
+        let mut live_bytes: u64 = 16; // fixed SPCH file header
+        let mut has_tombstones = false;
+        for rec in &records {
+            if rec.is_tombstoned() {
+                has_tombstones = true;
+            } else {
+                if let Ok(encoded) = rec.try_serialize_record() {
+                    live_bytes = live_bytes.saturating_add(encoded.len() as u64);
+                }
+                live_records.push(rec.clone());
+            }
+        }
+
+        let dead_bytes = file_size.saturating_sub(live_bytes);
+        let corruption_detected = stats.corrupted_chunks.saturating_add(stats.torn_writes) > 0;
+        let dead_ratio_exceeded = file_size > 16
+            && (dead_bytes as f64) > (file_size as f64) * (policy.dead_ratio.clamp(0.0, 1.0) as f64);
+        let max_records_exceeded =
+            policy.max_records > 0 && live_records.len() > policy.max_records;
+        let max_bytes_exceeded =
+            policy.max_file_bytes > 0 && file_size > policy.max_file_bytes && dead_bytes > 0;
+
+        let should_compact = corruption_detected
+            || dead_ratio_exceeded
+            || max_records_exceeded
+            || max_bytes_exceeded;
+
+        let (final_records, auto_compacted_on_open) = if should_compact {
+            let compacted = if max_records_exceeded {
+                // Trim oldest non-bookmark records while ALWAYS preserving every live bookmark.
+                let bookmark_count = live_records.iter().filter(|r| r.is_bookmark()).count();
+                let non_bookmark_budget = policy.max_records.saturating_sub(bookmark_count);
+                let total_non_bookmarks = live_records.len().saturating_sub(bookmark_count);
+                let mut skip_non_bookmarks =
+                    total_non_bookmarks.saturating_sub(non_bookmark_budget);
+                let mut kept = Vec::with_capacity(live_records.len().min(policy.max_records.max(bookmark_count)));
+                for rec in live_records {
+                    if rec.is_bookmark() {
+                        kept.push(rec);
+                    } else if skip_non_bookmarks > 0 {
+                        skip_non_bookmarks -= 1;
+                    } else {
+                        kept.push(rec);
+                    }
+                }
+                kept
+            } else {
+                live_records
+            };
+            storage.rewrite(&compacted)?;
+            (compacted, true)
+        } else {
+            let _ = has_tombstones;
+            (records, false)
+        };
+
         let mut index = InvertedIndexFts::new();
-        for rec in records {
+        for rec in final_records {
             index.insert(rec);
         }
 
@@ -93,7 +170,27 @@ impl ChatStore {
             index,
             dispatcher: SlashCommandDispatcher::new(),
             recovery_stats: Some(stats),
+            auto_compacted_on_open,
         })
+    }
+
+    /// Returns `true` if opening this store triggered an automatic log compaction pass.
+    pub const fn auto_compacted_on_open(&self) -> bool {
+        self.auto_compacted_on_open
+    }
+
+    /// Returns the total number of `sync_data()` / `sync_all()` barriers issued by the backing
+    /// storage handle (`0` for in-memory stores).
+    pub fn storage_sync_count(&self) -> u64 {
+        self.storage.as_ref().map_or(0, ChatLogStorage::sync_count)
+    }
+
+    /// Flushes any pending coalesced `sync_data()` write to disk (`Ok(false)` if clean or in-memory).
+    pub fn flush_sync(&mut self) -> Result<bool, ChatError> {
+        match self.storage.as_mut() {
+            Some(storage) => storage.flush_sync(std::time::Instant::now()),
+            None => Ok(false),
+        }
     }
 
     /// Appends a new chat record to the persistent log (if open) and indexes it in memory.

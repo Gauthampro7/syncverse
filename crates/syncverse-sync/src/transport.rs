@@ -29,11 +29,184 @@ use crate::relay::{
 use crate::stun::{map_target_for_local, normalize_mapped_addr};
 use crate::timeline::RoomState;
 use crate::wire::{
-    ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload, ModerationAction,
-    ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
-    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload, WirePacket,
-    FLAG_BARRIER_COMMIT, FLAG_ENCRYPTED, HEADER_LEN, MAX_PLAYLIST_UDP_WIRE_BYTES,
+    control_ack_id, ByeReason, ChatMessagePayload, HelloPayload, HelloStatus, HostHandoffPayload,
+    ModerationAction, ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction,
+    PeerControlPayload, PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload,
+    WirePacket, FLAG_BARRIER_COMMIT, FLAG_ENCRYPTED, HEADER_LEN, MAX_PLAYLIST_UDP_WIRE_BYTES,
 };
+
+/// 2-byte sync word identifying framed `0xAA55` chat records inside `ChatMessage::payload`.
+const CHAT_SYNC_WORD: [u8; 2] = [0xAA, 0x55];
+
+/// Reserved system sender UUID (`[0u8; 16]`) matching `syncverse_chat::SYSTEM_SENDER_ID`.
+const SYSTEM_SENDER_ID: [u8; 16] = [0u8; 16];
+
+/// Bounded capacity of the unacked critical control packet retransmit ring.
+const CONTROL_ACK_RING_CAPACITY: usize = 16;
+
+/// Exponential retry backoff delays in milliseconds for unacked critical control packets.
+const CONTROL_ACK_BACKOFF_MS: [u64; 3] = [100, 200, 400];
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 character boundary.
+#[inline]
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Validates that a client-originated `0xAA55` framed `ChatMessage` payload does not spoof the
+/// reserved `SYSTEM_SENDER_ID` (`[0u8; 16]`) or impersonate a different username than the host's
+/// authoritative session username.
+///
+/// Raw unframed plaintext payloads (used by legacy tests) pass unchanged.
+fn validate_relayed_chat_sender(payload: &[u8], expected_username: &str) -> bool {
+    let record = if payload.len() >= 48 && payload[0..2] == CHAT_SYNC_WORD {
+        payload
+    } else if payload.len() >= 52 && payload[4..6] == CHAT_SYNC_WORD {
+        &payload[4..]
+    } else {
+        return true;
+    };
+
+    let total_len = u32::from_le_bytes([record[2], record[3], record[4], record[5]]) as usize;
+    if total_len < 48 || total_len > record.len() {
+        return false;
+    }
+    let body = &record[6..total_len - 4];
+    if body.len() < 39 {
+        return false;
+    }
+    if body[18..34] == SYSTEM_SENDER_ID {
+        return false;
+    }
+    let name_len = body[34] as usize;
+    if 35 + name_len + 4 > body.len() {
+        return false;
+    }
+    let Ok(sender_name) = std::str::from_utf8(&body[35..35 + name_len]) else {
+        return false;
+    };
+    if !expected_username.is_empty() {
+        let expected_truncated = truncate_utf8(expected_username, 64);
+        if sender_name != expected_truncated {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone)]
+struct PendingControlPacket {
+    target: SocketAddr,
+    acked_type: u8,
+    sequence: u32,
+    packet: WirePacket,
+    retries_done: u8,
+    next_retry_at: Instant,
+}
+
+/// Bounded 16-slot unacked retransmit ring (`100/200/400ms` backoff, max 3 retries) for critical
+/// control packets (`ChatMessage`, `PollState`, `PlaylistState`, `ModerationNotice`).
+#[derive(Debug)]
+struct ControlRetransmitRing {
+    entries: VecDeque<PendingControlPacket>,
+}
+
+impl Default for ControlRetransmitRing {
+    fn default() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(CONTROL_ACK_RING_CAPACITY),
+        }
+    }
+}
+
+impl ControlRetransmitRing {
+    fn track(&mut self, target: SocketAddr, packet: WirePacket, now: Instant) {
+        let Some((acked_type, sequence)) = control_ack_id(&packet.payload) else {
+            return;
+        };
+        // Deduplicate if the same (target, acked_type, sequence) is already tracked.
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.target == target && e.acked_type == acked_type && e.sequence == sequence)
+        {
+            existing.packet = packet;
+            existing.retries_done = 0;
+            existing.next_retry_at = now + Duration::from_millis(CONTROL_ACK_BACKOFF_MS[0]);
+            return;
+        }
+        if self.entries.len() >= CONTROL_ACK_RING_CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(PendingControlPacket {
+            target,
+            acked_type,
+            sequence,
+            packet,
+            retries_done: 0,
+            next_retry_at: now + Duration::from_millis(CONTROL_ACK_BACKOFF_MS[0]),
+        });
+    }
+
+    fn ack(&mut self, from: SocketAddr, acked_type: u8, sequence: u32) -> bool {
+        let from_norm = normalize_mapped_addr(from);
+        let before = self.entries.len();
+        self.entries.retain(|e| {
+            !(normalize_mapped_addr(e.target) == from_norm
+                && e.acked_type == acked_type
+                && e.sequence == sequence)
+        });
+        self.entries.len() != before
+    }
+
+    fn ack_any_target(&mut self, acked_type: u8, sequence: u32) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| !(e.acked_type == acked_type && e.sequence == sequence));
+        self.entries.len() != before
+    }
+
+    fn remove_target(&mut self, addr: SocketAddr) {
+        let norm = normalize_mapped_addr(addr);
+        self.entries
+            .retain(|e| normalize_mapped_addr(e.target) != norm);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn collect_due(&mut self, now: Instant) -> Vec<(SocketAddr, WirePacket)> {
+        let mut due = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if now >= self.entries[i].next_retry_at {
+                let target = self.entries[i].target;
+                let packet = self.entries[i].packet.clone();
+                let next_retry_idx = self.entries[i].retries_done as usize + 1;
+                due.push((target, packet));
+                if next_retry_idx >= CONTROL_ACK_BACKOFF_MS.len() {
+                    self.entries.remove(i);
+                    continue;
+                } else {
+                    self.entries[i].retries_done = next_retry_idx as u8;
+                    self.entries[i].next_retry_at =
+                        now + Duration::from_millis(CONTROL_ACK_BACKOFF_MS[next_retry_idx]);
+                }
+            }
+            i += 1;
+        }
+        due
+    }
+}
 
 /// How long a peer that said `Bye` is ignored by implicit (v0.4-style) registration, so
 /// in-flight datagrams cannot resurrect a session that was just closed.
@@ -130,6 +303,10 @@ pub struct UdpSyncTransport {
     auth_failed_datagrams: AtomicU64,
     pending_auth_rejects: Mutex<Vec<(SocketAddr, u32)>>,
     last_decode_error: Mutex<Option<SyncError>>,
+    tx_buf: Mutex<Vec<u8>>,
+    tx_scratch: Mutex<Vec<u8>>,
+    rx_buf: Mutex<Vec<u8>>,
+    rx_scratch: Mutex<Vec<u8>>,
 }
 
 impl UdpSyncTransport {
@@ -154,6 +331,10 @@ impl UdpSyncTransport {
             auth_failed_datagrams: AtomicU64::new(0),
             pending_auth_rejects: Mutex::new(Vec::new()),
             last_decode_error: Mutex::new(None),
+            tx_buf: Mutex::new(Vec::with_capacity(2048)),
+            tx_scratch: Mutex::new(Vec::with_capacity(2048)),
+            rx_buf: Mutex::new(vec![0u8; 4096]),
+            rx_scratch: Mutex::new(Vec::with_capacity(2048)),
         })
     }
 
@@ -331,10 +512,16 @@ impl UdpSyncTransport {
         Ok(self.socket.local_addr()?)
     }
 
-    fn serialize_for_udp(&self, packet: &WirePacket, encrypted: bool) -> Result<Vec<u8>, SyncError> {
-        // Ensure oversized PlaylistState payloads are truncated cleanly to fit inside 4 KiB
-        // UDP receive buffers even with SPNT + AEAD + SVREL2 framing overhead.
-        let bounded_playlist = match &packet.payload {
+    fn serialize_for_udp_into(
+        &self,
+        packet: &WirePacket,
+        encrypted: bool,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), SyncError> {
+        // Ensure oversized PlaylistState / PollState payloads are truncated cleanly to fit inside
+        // a single MTU-safe UDP datagram even with SPNT + AEAD + SVREL2 framing overhead.
+        let bounded = match &packet.payload {
             PacketPayload::PlaylistState(pl)
                 if pl.encoded_wire_len() > MAX_PLAYLIST_UDP_WIRE_BYTES =>
             {
@@ -342,21 +529,30 @@ impl UdpSyncTransport {
                     pl.truncated_to_wire_budget(MAX_PLAYLIST_UDP_WIRE_BYTES),
                 ))
             }
+            PacketPayload::PollState(poll)
+                if poll.encoded_wire_len() > MAX_PLAYLIST_UDP_WIRE_BYTES =>
+            {
+                Some(WirePacket::poll_state(
+                    poll.truncated_to_wire_budget(MAX_PLAYLIST_UDP_WIRE_BYTES),
+                ))
+            }
             _ => None,
         };
-        let effective = bounded_playlist.as_ref().unwrap_or(packet);
+        let effective = bounded.as_ref().unwrap_or(packet);
         if encrypted {
             if let Some(crypto) = &self.crypto {
-                return effective.to_encrypted_bytes(crypto);
+                return effective.to_bytes_encrypted_into(crypto, out, scratch);
             }
         }
-        effective.try_to_bytes()
+        effective.try_to_bytes_into(out)
     }
 
-    /// Sends a wire packet to the specified remote target address.
+    /// Sends a wire packet to the specified remote target address using reusable scratch buffers.
     pub fn send_packet(&self, packet: &WirePacket, target: SocketAddr) -> Result<usize, SyncError> {
-        let bytes = self.serialize_for_udp(packet, true)?;
-        self.send_raw_or_relay(&bytes, target)
+        let mut tx_buf = lock_ignore_poison(&self.tx_buf);
+        let mut tx_scratch = lock_ignore_poison(&self.tx_scratch);
+        self.serialize_for_udp_into(packet, true, &mut tx_buf, &mut tx_scratch)?;
+        self.send_raw_or_relay(&tx_buf, target)
     }
 
     /// Sends a wire packet and returns `(bytes_sent, encrypted_wire_crc)` so an encrypted
@@ -366,15 +562,17 @@ impl UdpSyncTransport {
         packet: &WirePacket,
         target: SocketAddr,
     ) -> Result<(usize, Option<u32>), SyncError> {
-        let bytes = self.serialize_for_udp(packet, true)?;
-        let wire_crc = if self.crypto.is_some() && bytes.len() >= HEADER_LEN {
+        let mut tx_buf = lock_ignore_poison(&self.tx_buf);
+        let mut tx_scratch = lock_ignore_poison(&self.tx_scratch);
+        self.serialize_for_udp_into(packet, true, &mut tx_buf, &mut tx_scratch)?;
+        let wire_crc = if self.crypto.is_some() && tx_buf.len() >= HEADER_LEN {
             Some(u32::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11],
+                tx_buf[8], tx_buf[9], tx_buf[10], tx_buf[11],
             ]))
         } else {
             None
         };
-        let sent = self.send_raw_or_relay(&bytes, target)?;
+        let sent = self.send_raw_or_relay(&tx_buf, target)?;
         Ok((sent, wire_crc))
     }
 
@@ -386,8 +584,10 @@ impl UdpSyncTransport {
         packet: &WirePacket,
         target: SocketAddr,
     ) -> Result<usize, SyncError> {
-        let bytes = self.serialize_for_udp(packet, false)?;
-        self.send_raw_or_relay(&bytes, target)
+        let mut tx_buf = lock_ignore_poison(&self.tx_buf);
+        let mut tx_scratch = lock_ignore_poison(&self.tx_scratch);
+        self.serialize_for_udp_into(packet, false, &mut tx_buf, &mut tx_scratch)?;
+        self.send_raw_or_relay(&tx_buf, target)
     }
 
     fn intercept(&self, data: &[u8], addr: SocketAddr) -> bool {
@@ -460,11 +660,12 @@ impl UdpSyncTransport {
     /// Returns `Ok(Some((packet, addr)))` if a valid packet arrived, `Ok(None)` if the queue
     /// is empty, or `Err(...)` on a genuine socket failure.
     pub fn poll_packet(&self) -> Result<Option<(WirePacket, SocketAddr)>, SyncError> {
-        let mut buf = [0u8; 4096];
+        let mut rx_buf = lock_ignore_poison(&self.rx_buf);
+        let mut rx_scratch = lock_ignore_poison(&self.rx_scratch);
         for _ in 0..MAX_DATAGRAMS_PER_POLL {
-            match self.socket.recv_from(&mut buf) {
+            match self.socket.recv_from(&mut rx_buf) {
                 Ok((n, addr)) => {
-                    let raw = &buf[..n];
+                    let raw = &rx_buf[..n];
                     let mut effective_data = raw;
                     let mut effective_addr = addr;
 
@@ -478,6 +679,22 @@ impl UdpSyncTransport {
                                 if let Ok((kind, token, sender_id, _dest_id, payload)) =
                                     RelayV2Frame::decode_slice(raw)
                                 {
+                                    if kind == RelayV2FrameKind::CookieChallenge
+                                        && token == route.room_token
+                                        && payload.len() == crate::relay::RELAY_COOKIE_LEN
+                                    {
+                                        let cookie = u32::from_be_bytes([
+                                            payload[0], payload[1], payload[2], payload[3],
+                                        ]);
+                                        let relay_target = self.map_target(route.relay_addr);
+                                        let client =
+                                            RelayClient::new(relay_target, route.room_token);
+                                        let _ = client.send_register_v2_with_cookie(
+                                            &self.socket,
+                                            cookie,
+                                        );
+                                        continue;
+                                    }
                                     if kind == RelayV2FrameKind::Data
                                         && token == route.room_token
                                         && sender_id != 0
@@ -518,7 +735,11 @@ impl UdpSyncTransport {
                         self.intercepted_datagrams.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    match WirePacket::from_encrypted_bytes(effective_data, self.crypto.as_deref()) {
+                    match WirePacket::from_encrypted_bytes_with_scratch(
+                        effective_data,
+                        self.crypto.as_deref(),
+                        &mut rx_scratch,
+                    ) {
                         Ok(packet) => return Ok(Some((packet, effective_addr))),
                         Err(err) => {
                             // A plaintext rejection (HelloAck with failure status) is the only
@@ -713,8 +934,9 @@ pub struct HostServer {
     barrier_commit_next_retransmit: Option<Instant>,
     scheduled_unpause_server_ms: Option<u64>,
     chat_messages: Vec<ChatMessagePayload>,
-    chat_replay_buffer: VecDeque<(Vec<u8>, u64)>,
+    chat_replay_buffer: VecDeque<(u32, u64, u64, Vec<u8>)>,
     next_chat_seq: u32,
+    control_retransmit: ControlRetransmitRing,
     reactions: Vec<ReactionPayload>,
     pending_probes: HashMap<u32, (SocketAddr, u64)>,
     next_probe_id: u32,
@@ -777,6 +999,7 @@ impl HostServer {
             chat_messages: Vec::new(),
             chat_replay_buffer: VecDeque::with_capacity(CHAT_REPLAY_BUFFER_CAPACITY),
             next_chat_seq: 1,
+            control_retransmit: ControlRetransmitRing::default(),
             reactions: Vec::new(),
             pending_probes: HashMap::new(),
             next_probe_id: 1,
@@ -1060,9 +1283,11 @@ impl HostServer {
             ModerationAction::RoomUnlocked
         };
         let packet = WirePacket::moderation_notice(action, 0, "");
+        let now = Instant::now();
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
         for addr in targets {
             let _ = self.transport.send_packet(&packet, addr);
+            self.control_retransmit.track(addr, packet.clone(), now);
         }
     }
 
@@ -1226,10 +1451,12 @@ impl HostServer {
             return Ok(0);
         };
         let packet = WirePacket::playlist_state(playlist);
+        let now = Instant::now();
         let mut sent_count = 0;
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
         for addr in targets {
             if self.transport.send_packet(&packet, addr).is_ok() {
+                self.control_retransmit.track(addr, packet.clone(), now);
                 sent_count += 1;
             }
         }
@@ -1241,14 +1468,35 @@ impl HostServer {
     pub fn broadcast_poll_state(&mut self, poll: PollStatePayload) -> Result<usize, SyncError> {
         self.active_poll = Some(poll.clone());
         let packet = WirePacket::poll_state(poll);
+        let now = Instant::now();
         let mut sent_count = 0;
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
         for addr in targets {
             if self.transport.send_packet(&packet, addr).is_ok() {
+                self.control_retransmit.track(addr, packet.clone(), now);
                 sent_count += 1;
             }
         }
         Ok(sent_count)
+    }
+
+    /// Drives scheduled exponential-backoff retransmissions (`100/200/400ms`, max 3 retries) for
+    /// unacknowledged critical control packets (`ChatMessage`, `PollState`, `PlaylistState`,
+    /// `ModerationNotice`). Called automatically from [`Self::poll_and_process`].
+    pub fn tick_control_retransmits(&mut self) {
+        self.tick_control_retransmits_at(Instant::now());
+    }
+
+    /// Advances unacked control packet retransmissions against explicit timestamp `now`.
+    pub fn tick_control_retransmits_at(&mut self, now: Instant) {
+        for (target, packet) in self.control_retransmit.collect_due(now) {
+            let _ = self.transport.send_packet(&packet, target);
+        }
+    }
+
+    /// Returns the number of unacknowledged critical control packets currently queued.
+    pub fn pending_control_acks(&self) -> usize {
+        self.control_retransmit.len()
     }
 
     /// Broadcasts a voluntary `HostHandoff` (`0x0C`) packet twice to every connected peer for
@@ -1293,6 +1541,7 @@ impl HostServer {
     /// Polls for incoming UDP datagrams, automatically handling NTP probes, barrier acks, and seeks.
     pub fn poll_and_process(&mut self) -> Result<Option<(WirePacket, SocketAddr)>, SyncError> {
         self.tick_barrier();
+        self.tick_control_retransmits();
         let res = self.transport.poll_packet()?;
         self.flush_auth_rejects();
         if let Some((ref packet, addr)) = res {
@@ -1311,6 +1560,14 @@ impl HostServer {
             match &packet.payload {
                 PacketPayload::Hello(hello) => {
                     self.handle_hello(addr, hello);
+                    return Ok(res);
+                }
+                PacketPayload::ControlAck(ack) => {
+                    if let Some(client) = self.clients.get_mut(&addr) {
+                        client.last_seen = now;
+                    }
+                    self.control_retransmit
+                        .ack(addr, ack.acked_type, ack.sequence);
                     return Ok(res);
                 }
                 PacketPayload::Heartbeat(hb) => {
@@ -1439,8 +1696,25 @@ impl HostServer {
                     }
                 }
                 PacketPayload::ChatMessage(chat) => {
+                    let sender_username = self
+                        .clients
+                        .get(&addr)
+                        .map(|c| c.username.as_str())
+                        .unwrap_or("");
+                    if !validate_relayed_chat_sender(&chat.payload, sender_username) {
+                        return Ok(None);
+                    }
+                    // Acknowledge receipt to the sending peer immediately (0x0E ControlAck).
+                    let ack = WirePacket::control_ack(PacketType::ChatMessage as u8, chat.sequence);
+                    let _ = self.transport.send_packet(&ack, addr);
+
                     push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
-                    self.record_chat_replay(chat.payload.clone(), chat.media_timestamp_ms);
+                    self.record_chat_replay(
+                        chat.sequence,
+                        chat.wall_timestamp_ms,
+                        chat.media_timestamp_ms,
+                        chat.payload.clone(),
+                    );
                     // Relay chat message to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -1450,6 +1724,7 @@ impl HostServer {
                         .collect();
                     for target in targets {
                         let _ = self.transport.send_packet(packet, target);
+                        self.control_retransmit.track(target, packet.clone(), now);
                     }
                 }
                 PacketPayload::PeerStatus(status) => {
@@ -1518,7 +1793,24 @@ impl HostServer {
                     }
                 }
                 PacketPayload::Reaction(reaction) => {
-                    push_bounded(&mut self.reactions, reaction.clone(), MAX_PENDING_EVENTS);
+                    let Some(client) = self.clients.get(&addr) else {
+                        return Ok(res);
+                    };
+                    // Stamp authoritative host-assigned client_id and immutable username so peers
+                    // cannot impersonate another participant via Reaction frames.
+                    let stamped = ReactionPayload::new(
+                        client.client_id,
+                        reaction.media_pts_ms,
+                        reaction.emoji.clone(),
+                        client.username.clone(),
+                    );
+                    push_bounded(&mut self.reactions, stamped.clone(), MAX_PENDING_EVENTS);
+                    let relayed_pkt = WirePacket::reaction(
+                        stamped.client_id,
+                        stamped.media_pts_ms,
+                        stamped.emoji,
+                        stamped.username,
+                    );
                     // Relay reaction to all other connected peers except sender
                     let targets: Vec<SocketAddr> = self
                         .clients
@@ -1527,7 +1819,7 @@ impl HostServer {
                         .copied()
                         .collect();
                     for target in targets {
-                        let _ = self.transport.send_packet(packet, target);
+                        let _ = self.transport.send_packet(&relayed_pkt, target);
                     }
                 }
                 _ => {}
@@ -1716,6 +2008,7 @@ impl HostServer {
         let client = self.clients.remove(&addr)?;
         self.newly_joined_peers.retain(|a| *a != addr);
         self.pending_probes.retain(|_, (a, _)| *a != addr);
+        self.control_retransmit.remove_target(addr);
         if matches!(
             reason,
             ByeReason::Leave | ByeReason::Kicked | ByeReason::Banned
@@ -1760,6 +2053,7 @@ impl HostServer {
         self.clients.clear();
         self.newly_joined_peers.clear();
         self.pending_probes.clear();
+        self.control_retransmit.clear();
     }
 
     /// Prunes peers silent for longer than `resilience().host_prune_timeout`.
@@ -1842,22 +2136,31 @@ impl HostServer {
             1.0
         };
         let speed_q16 = (clamped_speed * 65536.0).round() as u32;
-        WirePacket::room_state_with_lock(
+        let barrier_preparing = self.barrier_prepare_started_at.is_some()
+            && !matches!(self.barrier.phase(), BarrierPhase::Committed { .. });
+        WirePacket::room_state_with_flags(
             self.room_sequence,
             self.ref_media_pts_ms,
             speed_q16,
             wall_ms,
             self.is_paused,
             self.host_locked,
+            barrier_preparing,
         )
     }
 
-    fn record_chat_replay(&mut self, payload: Vec<u8>, media_timestamp_ms: u64) {
+    fn record_chat_replay(
+        &mut self,
+        sequence: u32,
+        wall_timestamp_ms: u64,
+        media_timestamp_ms: u64,
+        payload: Vec<u8>,
+    ) {
         if self.chat_replay_buffer.len() >= CHAT_REPLAY_BUFFER_CAPACITY {
             self.chat_replay_buffer.pop_front();
         }
         self.chat_replay_buffer
-            .push_back((payload, media_timestamp_ms));
+            .push_back((sequence, wall_timestamp_ms, media_timestamp_ms, payload));
     }
 
     /// Returns the number of recent chat messages currently buffered for welcome replay.
@@ -1889,7 +2192,7 @@ impl HostServer {
                 media_hash: client.media_hash,
                 is_buffering: client.is_buffering,
                 drift_ms: client.drift_ms,
-                observed_addr: Some(client.addr),
+                observed_addr: (!is_relay_virtual_addr(client.addr)).then_some(client.addr),
                 rtt_ms: client.rtt_ms.min(u16::MAX as u64) as u16,
                 nat_tier: client.nat_tier,
             });
@@ -1912,10 +2215,9 @@ impl HostServer {
         }
         self.resend_barrier_prepare_to(peer_addr);
 
-        let wall_ms = self.current_server_wall_ms();
-        for (idx, (payload, media_ms)) in self.chat_replay_buffer.iter().enumerate() {
+        for (seq, wall_ms, media_ms, payload) in self.chat_replay_buffer.iter() {
             let replay_pkt =
-                WirePacket::chat_message((idx as u32) + 1, wall_ms, *media_ms, payload.clone());
+                WirePacket::chat_message(*seq, *wall_ms, *media_ms, payload.clone());
             self.transport.send_packet(&replay_pkt, peer_addr)?;
             sent_packets += 1;
         }
@@ -1952,13 +2254,15 @@ impl HostServer {
         self.next_chat_seq = self.next_chat_seq.wrapping_add(1);
         let wall_ms = self.current_server_wall_ms();
         let media_ms = self.ref_media_pts_ms;
-        self.record_chat_replay(payload.to_vec(), media_ms);
+        self.record_chat_replay(seq, wall_ms, media_ms, payload.to_vec());
 
         let packet = WirePacket::chat_message(seq, wall_ms, media_ms, payload.to_vec());
+        let now = Instant::now();
         let mut sent_count = 0;
         let targets: Vec<SocketAddr> = self.clients.keys().copied().collect();
         for addr in targets {
             if self.transport.send_packet(&packet, addr).is_ok() {
+                self.control_retransmit.track(addr, packet.clone(), now);
                 sent_count += 1;
             }
         }
@@ -2143,7 +2447,7 @@ impl HostServer {
                 media_hash: c.media_hash,
                 is_buffering: c.is_buffering,
                 drift_ms: c.drift_ms,
-                observed_addr: Some(c.addr),
+                observed_addr: (!is_relay_virtual_addr(c.addr)).then_some(c.addr),
                 rtt_ms: c.rtt_ms.min(u16::MAX as u64) as u16,
                 nat_tier: c.nat_tier,
             })
@@ -2380,6 +2684,7 @@ pub struct ClientNode {
     /// Authenticated `SVREL2` `sender_id` of the room host, recorded on `HelloAck(Accepted)`.
     /// Relayed packets from any other `sender_id` are rejected to prevent peer-to-peer host spoofing.
     relayed_host_sender_id: Option<u32>,
+    control_retransmit: ControlRetransmitRing,
 }
 
 /// Last locally announced peer status, replayed to the host after a rejoin.
@@ -2465,6 +2770,7 @@ impl ClientNode {
             cached_status: None,
             departed_peers: Vec::new(),
             relayed_host_sender_id: None,
+            control_retransmit: ControlRetransmitRing::default(),
         })
     }
 
@@ -2569,6 +2875,19 @@ impl ClientNode {
         let actions = self.link.tick(now);
         self.run_link_actions(actions);
         self.tick_barrier_ready(now);
+        self.tick_control_retransmits_at(now);
+    }
+
+    /// Advances unacked control packet retransmissions against explicit timestamp `now`.
+    pub fn tick_control_retransmits_at(&mut self, now: Instant) {
+        for (target, packet) in self.control_retransmit.collect_due(now) {
+            let _ = self.transport.send_packet(&packet, target);
+        }
+    }
+
+    /// Returns the number of unacknowledged critical control packets currently queued.
+    pub fn pending_control_acks(&self) -> usize {
+        self.control_retransmit.len()
     }
 
     fn tick_barrier_ready(&mut self, now: Instant) {
@@ -3109,10 +3428,23 @@ impl ClientNode {
                             self.last_applied_room_state_server_ms =
                                 room_payload.ref_server_wall_ms;
                             self.latest_room_state = Some(room);
-                            // P1-8: Disarm any pending barrier countdown when the host pauses
-                            // or supersedes an uncommitted barrier with a newer room sequence.
-                            if room_payload.is_paused()
-                                || !matches!(self.barrier.phase(), BarrierPhase::Committed { .. })
+                            // P1-8 + P0-4: Disarm any pending barrier countdown when the host
+                            // genuinely pauses or supersedes an uncommitted barrier with a newer
+                            // room sequence. Do NOT self-cancel an active Preparing/Ready barrier
+                            // when the host explicitly flags `barrier_preparing = true` while
+                            // still waiting for peer commits.
+                            let active_barrier_preparing = room_payload.is_paused()
+                                && room_payload.barrier_preparing()
+                                && matches!(
+                                    self.barrier.phase(),
+                                    BarrierPhase::Preparing { .. } | BarrierPhase::Ready { .. }
+                                );
+                            if !active_barrier_preparing
+                                && (room_payload.is_paused()
+                                    || !matches!(
+                                        self.barrier.phase(),
+                                        BarrierPhase::Committed { .. }
+                                    ))
                             {
                                 self.disarm_barrier(true);
                             }
@@ -3226,7 +3558,14 @@ impl ClientNode {
                             self.pll.reset();
                         }
                     }
+                    PacketPayload::ControlAck(ack) => {
+                        let _ = addr;
+                        self.control_retransmit
+                            .ack_any_target(ack.acked_type, ack.sequence);
+                    }
                     PacketPayload::ChatMessage(chat) => {
+                        let ack = WirePacket::control_ack(PacketType::ChatMessage as u8, chat.sequence);
+                        let _ = self.transport.send_packet(&ack, self.host_addr);
                         push_bounded(&mut self.chat_messages, chat.clone(), MAX_PENDING_EVENTS);
                     }
                     PacketPayload::PeerStatus(status) => {
@@ -3248,6 +3587,8 @@ impl ClientNode {
                         push_bounded(&mut self.reactions, reaction.clone(), MAX_PENDING_EVENTS);
                     }
                     PacketPayload::PollState(poll) => {
+                        let ack = WirePacket::control_ack(PacketType::PollState as u8, poll.poll_id);
+                        let _ = self.transport.send_packet(&ack, self.host_addr);
                         push_bounded(
                             &mut self.pending_poll_states,
                             poll.clone(),
@@ -3255,6 +3596,11 @@ impl ClientNode {
                         );
                     }
                     PacketPayload::PlaylistState(playlist) => {
+                        let ack = WirePacket::control_ack(
+                            PacketType::PlaylistState as u8,
+                            playlist.version as u32,
+                        );
+                        let _ = self.transport.send_packet(&ack, self.host_addr);
                         let is_newer = self
                             .latest_shared_playlist
                             .as_ref()
@@ -3281,6 +3627,10 @@ impl ClientNode {
                         }
                     }
                     PacketPayload::ModerationNotice(notice) => {
+                        if let Some((acked_type, seq)) = control_ack_id(&packet.payload) {
+                            let ack = WirePacket::control_ack(acked_type, seq);
+                            let _ = self.transport.send_packet(&ack, self.host_addr);
+                        }
                         match notice.action {
                             ModerationAction::RoomLocked => self.room_locked = true,
                             ModerationAction::RoomUnlocked => self.room_locked = false,
@@ -3583,6 +3933,8 @@ impl ClientNode {
 
         let packet = WirePacket::chat_message(seq, wall_ms, media_ms, payload.to_vec());
         self.transport.send_packet(&packet, self.host_addr)?;
+        self.control_retransmit
+            .track(self.host_addr, packet, Instant::now());
         Ok(seq)
     }
 
@@ -3598,6 +3950,8 @@ impl ClientNode {
 
         let packet = WirePacket::chat_message(seq, wall_ms, media_pts_ms, payload.to_vec());
         self.transport.send_packet(&packet, self.host_addr)?;
+        self.control_retransmit
+            .track(self.host_addr, packet, Instant::now());
         Ok(seq)
     }
 
@@ -3667,6 +4021,11 @@ impl ClientNode {
         }
 
         Some(corr)
+    }
+
+    /// Returns the client's current two-phase barrier synchronization phase.
+    pub fn barrier_phase(&self) -> BarrierPhase {
+        self.barrier.phase()
     }
 
     /// Returns the scheduled unpause local timestamp in milliseconds, if armed.

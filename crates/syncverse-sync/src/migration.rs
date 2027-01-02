@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
 use crate::nat::NatMapping;
 use crate::transport::ClientSession;
@@ -307,6 +308,348 @@ pub enum HostMigrationEvent {
         /// Original reason migration was initiated.
         reason: HostMigrationReason,
     },
+}
+
+/// Default timeout before falling back from unresponsive direct paths to relay.
+pub const DEFAULT_DIRECT_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Default interval between background direct re-probes while operating over relay.
+pub const DEFAULT_RELAY_REPROBE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default consecutive probe misses before declaring an active direct path unhealthy.
+pub const DEFAULT_DIRECT_MISS_THRESHOLD: u8 = 3;
+
+/// Candidate transport path class tracked by [`DirectRelayRacer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathKind {
+    /// Direct IPv6 UDP path (highest preference when healthy).
+    DirectV6,
+    /// Direct IPv4 UDP path.
+    DirectV4,
+    /// Opaque-E2EE `SVREL2`/`SVREL1` UDP relay fallback path.
+    Relay,
+}
+
+/// Current selected path mode emitted by [`DirectRelayRacer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathState {
+    /// Traffic is routed directly over a peer-to-peer UDP candidate.
+    Direct(PathKind),
+    /// Traffic is routed over the configured UDP relay server.
+    Relayed,
+}
+
+/// Concrete transport steering action emitted by [`DirectRelayRacer::tick`] or
+/// [`DirectRelayRacer::record_rtt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RacerAction {
+    /// No path change or probe is required right now.
+    None,
+    /// Caller should transmit direct reachability probes on the indicated address families.
+    ProbeDirect {
+        /// Whether an IPv6 direct candidate should be probed.
+        include_v6: bool,
+        /// Whether an IPv4 direct candidate should be probed.
+        include_v4: bool,
+    },
+    /// Caller should promote traffic to the indicated healthy direct candidate.
+    UseDirect {
+        /// Direct path family selected.
+        kind: PathKind,
+        /// Endpoint address for the selected direct path.
+        addr: SocketAddr,
+    },
+    /// Caller should fail over traffic to the configured relay server.
+    FallbackToRelay,
+}
+
+/// Health and RTT tracking record for a single candidate path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathCandidate {
+    /// Candidate path family.
+    pub kind: PathKind,
+    /// Target socket address.
+    pub addr: SocketAddr,
+    /// Most recent smoothed RTT sample in milliseconds, if responsive.
+    pub rtt_ms: Option<u64>,
+    /// Timestamp of the most recent valid response.
+    pub last_pong: Option<Instant>,
+    /// Consecutive missed probes since the last valid response.
+    pub consecutive_misses: u8,
+}
+
+impl PathCandidate {
+    const fn new(kind: PathKind, addr: SocketAddr) -> Self {
+        Self {
+            kind,
+            addr,
+            rtt_ms: None,
+            last_pong: None,
+            consecutive_misses: 0,
+        }
+    }
+}
+
+/// Pure-Rust ICE-Lite path racer coordinating seamless failover and periodic direct upgrade
+/// across IPv6 direct, IPv4 direct, and relay fallback paths.
+///
+/// All time checks take explicit `Instant` arguments so callers and tests stay 100% deterministic.
+#[derive(Debug, Clone)]
+pub struct DirectRelayRacer {
+    direct_v6: Option<PathCandidate>,
+    direct_v4: Option<PathCandidate>,
+    relay: Option<PathCandidate>,
+    state: PathState,
+    direct_probe_timeout: Duration,
+    relay_reprobe_interval: Duration,
+    miss_threshold: u8,
+    probe_started_at: Option<Instant>,
+    last_reprobe_at: Option<Instant>,
+}
+
+impl DirectRelayRacer {
+    /// Creates a new [`DirectRelayRacer`] with the given optional IPv6, IPv4, and relay endpoints.
+    ///
+    /// Starts on [`PathState::Direct`] when at least one direct candidate is supplied (preferring
+    /// IPv6 over IPv4), otherwise starts on [`PathState::Relayed`].
+    pub fn new(
+        direct_v6: Option<SocketAddr>,
+        direct_v4: Option<SocketAddr>,
+        relay_addr: Option<SocketAddr>,
+    ) -> Self {
+        let initial_state = if direct_v6.is_some() {
+            PathState::Direct(PathKind::DirectV6)
+        } else if direct_v4.is_some() {
+            PathState::Direct(PathKind::DirectV4)
+        } else {
+            PathState::Relayed
+        };
+        Self {
+            direct_v6: direct_v6.map(|a| PathCandidate::new(PathKind::DirectV6, a)),
+            direct_v4: direct_v4.map(|a| PathCandidate::new(PathKind::DirectV4, a)),
+            relay: relay_addr.map(|a| PathCandidate::new(PathKind::Relay, a)),
+            state: initial_state,
+            direct_probe_timeout: DEFAULT_DIRECT_PROBE_TIMEOUT,
+            relay_reprobe_interval: DEFAULT_RELAY_REPROBE_INTERVAL,
+            miss_threshold: DEFAULT_DIRECT_MISS_THRESHOLD,
+            probe_started_at: None,
+            last_reprobe_at: None,
+        }
+    }
+
+    /// Overrides the timeout before unresponsive direct probing falls back to relay.
+    pub fn with_direct_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.direct_probe_timeout = timeout;
+        self
+    }
+
+    /// Overrides the interval between direct re-probes while operating in [`PathState::Relayed`].
+    pub fn with_relay_reprobe_interval(mut self, interval: Duration) -> Self {
+        self.relay_reprobe_interval = interval;
+        self
+    }
+
+    /// Overrides the consecutive miss threshold before abandoning an active direct path.
+    pub fn with_miss_threshold(mut self, threshold: u8) -> Self {
+        self.miss_threshold = threshold.max(1);
+        self
+    }
+
+    /// Replaces the direct IPv6 / IPv4 candidates while preserving relay state.
+    pub fn set_direct_candidates(
+        &mut self,
+        direct_v6: Option<SocketAddr>,
+        direct_v4: Option<SocketAddr>,
+    ) {
+        self.direct_v6 = direct_v6.map(|a| PathCandidate::new(PathKind::DirectV6, a));
+        self.direct_v4 = direct_v4.map(|a| PathCandidate::new(PathKind::DirectV4, a));
+        if direct_v6.is_none() && direct_v4.is_none() && self.relay.is_some() {
+            self.state = PathState::Relayed;
+        }
+    }
+
+    /// Updates or clears the relay fallback endpoint.
+    pub fn set_relay_addr(&mut self, relay_addr: Option<SocketAddr>) {
+        self.relay = relay_addr.map(|a| PathCandidate::new(PathKind::Relay, a));
+    }
+
+    /// Returns the currently active path mode.
+    #[inline]
+    pub const fn active_path(&self) -> PathState {
+        self.state
+    }
+
+    /// Returns the socket address associated with the currently active path, if configured.
+    pub fn active_addr(&self) -> Option<SocketAddr> {
+        match self.state {
+            PathState::Direct(PathKind::DirectV6) => self.direct_v6.map(|c| c.addr),
+            PathState::Direct(PathKind::DirectV4) => self.direct_v4.map(|c| c.addr),
+            PathState::Direct(PathKind::Relay) | PathState::Relayed => self.relay.map(|c| c.addr),
+        }
+    }
+
+    /// Returns the best observed RTT across direct candidates, if any.
+    pub fn best_direct_rtt_ms(&self) -> Option<u64> {
+        match (
+            self.direct_v6.and_then(|c| c.rtt_ms),
+            self.direct_v4.and_then(|c| c.rtt_ms),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns the observed RTT for the relay fallback candidate, if any.
+    pub fn relay_rtt_ms(&self) -> Option<u64> {
+        self.relay.and_then(|c| c.rtt_ms)
+    }
+
+    fn candidate_mut(&mut self, kind: PathKind) -> Option<&mut PathCandidate> {
+        match kind {
+            PathKind::DirectV6 => self.direct_v6.as_mut(),
+            PathKind::DirectV4 => self.direct_v4.as_mut(),
+            PathKind::Relay => self.relay.as_mut(),
+        }
+    }
+
+    fn candidate(&self, kind: PathKind) -> Option<&PathCandidate> {
+        match kind {
+            PathKind::DirectV6 => self.direct_v6.as_ref(),
+            PathKind::DirectV4 => self.direct_v4.as_ref(),
+            PathKind::Relay => self.relay.as_ref(),
+        }
+    }
+
+    /// Records a valid RTT measurement for `kind` at `now`, returning a [`RacerAction`] if the
+    /// racer should seamlessly promote/upgrade to this direct candidate.
+    pub fn record_rtt(&mut self, kind: PathKind, rtt_ms: u64, now: Instant) -> RacerAction {
+        let addr = match self.candidate_mut(kind) {
+            Some(c) => {
+                c.rtt_ms = Some(rtt_ms);
+                c.last_pong = Some(now);
+                c.consecutive_misses = 0;
+                c.addr
+            }
+            None => return RacerAction::None,
+        };
+
+        match kind {
+            PathKind::Relay => RacerAction::None,
+            PathKind::DirectV6 => {
+                self.probe_started_at = None;
+                if self.state != PathState::Direct(PathKind::DirectV6) {
+                    self.state = PathState::Direct(PathKind::DirectV6);
+                    RacerAction::UseDirect { kind, addr }
+                } else {
+                    RacerAction::None
+                }
+            }
+            PathKind::DirectV4 => {
+                self.probe_started_at = None;
+                match self.state {
+                    PathState::Relayed => {
+                        self.state = PathState::Direct(PathKind::DirectV4);
+                        RacerAction::UseDirect { kind, addr }
+                    }
+                    PathState::Direct(PathKind::DirectV6) => {
+                        let v6_healthy = self
+                            .direct_v6
+                            .is_some_and(|c| c.last_pong.is_some() && c.consecutive_misses < self.miss_threshold);
+                        if !v6_healthy {
+                            self.state = PathState::Direct(PathKind::DirectV4);
+                            RacerAction::UseDirect { kind, addr }
+                        } else {
+                            RacerAction::None
+                        }
+                    }
+                    PathState::Direct(PathKind::DirectV4) | PathState::Direct(PathKind::Relay) => {
+                        RacerAction::None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records a missed probe for `kind`, incrementing its consecutive miss counter.
+    pub fn record_miss(&mut self, kind: PathKind) {
+        if let Some(c) = self.candidate_mut(kind) {
+            c.consecutive_misses = c.consecutive_misses.saturating_add(1);
+        }
+    }
+
+    /// Advances racer timers at `now` and returns the next steering decision.
+    pub fn tick(&mut self, now: Instant) -> RacerAction {
+        let has_v6 = self.direct_v6.is_some();
+        let has_v4 = self.direct_v4.is_some();
+        let has_direct = has_v6 || has_v4;
+
+        match self.state {
+            PathState::Direct(active_kind) => {
+                if let Some(active) = self.candidate(active_kind) {
+                    if active.consecutive_misses >= self.miss_threshold {
+                        // Prefer failover to the alternate direct family before falling back to relay.
+                        let alt = match active_kind {
+                            PathKind::DirectV6 => self.direct_v4,
+                            PathKind::DirectV4 => self.direct_v6,
+                            PathKind::Relay => None,
+                        };
+                        if let Some(other) = alt {
+                            if other.last_pong.is_some()
+                                && other.consecutive_misses < self.miss_threshold
+                            {
+                                self.state = PathState::Direct(other.kind);
+                                return RacerAction::UseDirect {
+                                    kind: other.kind,
+                                    addr: other.addr,
+                                };
+                            }
+                        }
+                        if self.relay.is_some() {
+                            self.state = PathState::Relayed;
+                            self.last_reprobe_at = Some(now);
+                            self.probe_started_at = None;
+                            return RacerAction::FallbackToRelay;
+                        }
+                    }
+                    if active.last_pong.is_none() {
+                        let started = *self.probe_started_at.get_or_insert(now);
+                        if now.saturating_duration_since(started) >= self.direct_probe_timeout
+                            && self.relay.is_some()
+                        {
+                            self.state = PathState::Relayed;
+                            self.last_reprobe_at = Some(now);
+                            self.probe_started_at = None;
+                            return RacerAction::FallbackToRelay;
+                        }
+                    }
+                } else if self.relay.is_some() {
+                    self.state = PathState::Relayed;
+                    self.last_reprobe_at = Some(now);
+                    return RacerAction::FallbackToRelay;
+                }
+                RacerAction::None
+            }
+            PathState::Relayed => {
+                if !has_direct {
+                    return RacerAction::None;
+                }
+                let due = self.last_reprobe_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= self.relay_reprobe_interval
+                });
+                if due {
+                    self.last_reprobe_at = Some(now);
+                    self.probe_started_at = Some(now);
+                    RacerAction::ProbeDirect {
+                        include_v6: has_v6,
+                        include_v4: has_v4,
+                    }
+                } else {
+                    RacerAction::None
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

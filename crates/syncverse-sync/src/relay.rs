@@ -45,6 +45,21 @@ pub const RELAY_FLAG_DATA: u8 = 0x02;
 /// Flag value for `SVREL2` registration acknowledgement carrying the server-assigned peer ID.
 pub const RELAY_FLAG_REGISTER_ACK: u8 = 0x03;
 
+/// Flag value for `SVREL2` stateless anti-amplification cookie challenge carrying a 32-bit cookie.
+pub const RELAY_FLAG_COOKIE_CHALLENGE: u8 = 0x04;
+
+/// Length in bytes of the stateless 32-bit `SVREL2` registration cookie.
+pub const RELAY_COOKIE_LEN: usize = 4;
+
+/// MTU-safe maximum forwarded `Data` payload length in bytes (prevents UDP amplification & fragmentation).
+pub const MAX_RELAY_FORWARD_PAYLOAD: usize = 1400;
+
+/// Default maximum concurrent peer registrations permitted from a single canonical IP address.
+pub const DEFAULT_MAX_PEERS_PER_IP: usize = 16;
+
+/// Default multiplier applied to `max_pps_per_peer` to compute the per-IP rate cap.
+const DEFAULT_IP_PPS_MULTIPLIER: u32 = 8;
+
 /// Destination ID (`0`) instructing the relay to broadcast a `Data` frame to all other room peers.
 pub const RELAY_DEST_BROADCAST: u32 = 0;
 
@@ -182,6 +197,8 @@ pub enum RelayV2FrameKind {
     Data = RELAY_FLAG_DATA,
     /// Server reply to `Register` carrying the peer's assigned non-zero `peer_id` in `dest_id` (`0x03`).
     RegisterAck = RELAY_FLAG_REGISTER_ACK,
+    /// Server reply to unverified `Register` carrying a 4-byte stateless cookie challenge (`0x04`).
+    CookieChallenge = RELAY_FLAG_COOKIE_CHALLENGE,
 }
 
 impl RelayV2FrameKind {
@@ -192,6 +209,7 @@ impl RelayV2FrameKind {
             RELAY_FLAG_REGISTER => Ok(Self::Register),
             RELAY_FLAG_DATA => Ok(Self::Data),
             RELAY_FLAG_REGISTER_ACK => Ok(Self::RegisterAck),
+            RELAY_FLAG_COOKIE_CHALLENGE => Ok(Self::CookieChallenge),
             other => Err(RelayError::InvalidFlags(other)),
         }
     }
@@ -239,6 +257,28 @@ impl RelayV2Frame {
             sender_id: 0,
             dest_id: assigned_peer_id,
             payload: Vec::new(),
+        }
+    }
+
+    /// Constructs an `SVREL2` registration frame echoing a server-issued 32-bit cookie.
+    pub fn new_register_with_cookie(room_token: [u8; 16], cookie: u32) -> Self {
+        Self {
+            kind: RelayV2FrameKind::Register,
+            room_token,
+            sender_id: 0,
+            dest_id: RELAY_DEST_BROADCAST,
+            payload: cookie.to_be_bytes().to_vec(),
+        }
+    }
+
+    /// Constructs an `SVREL2` stateless cookie challenge frame carrying a 32-bit `cookie`.
+    pub fn new_cookie_challenge(room_token: [u8; 16], cookie: u32) -> Self {
+        Self {
+            kind: RelayV2FrameKind::CookieChallenge,
+            room_token,
+            sender_id: 0,
+            dest_id: RELAY_DEST_BROADCAST,
+            payload: cookie.to_be_bytes().to_vec(),
         }
     }
 
@@ -359,6 +399,39 @@ pub fn room_token_from_room(room_name: &str) -> [u8; 16] {
     token
 }
 
+/// Derives a domain-separated 16-byte room routing token mixing an optional room secret/password.
+///
+/// When `secret` is `Some(s)` and non-empty, hashes `"Syncverse-Relay-v2:" || room_name || ":" || s`
+/// with SHA-256 and returns the first 16 bytes so attackers knowing only the room name cannot
+/// hijack or join the relay room. When `secret` is `None` or empty, falls back cleanly to
+/// [`room_token_from_room`] for backward compatibility with passwordless rooms.
+pub fn room_token_from_room_with_secret(room_name: &str, secret: Option<&str>) -> [u8; 16] {
+    match secret.filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let mut input = Vec::with_capacity(19 + room_name.len() + 1 + s.len());
+            input.extend_from_slice(b"Syncverse-Relay-v2:");
+            input.extend_from_slice(room_name.as_bytes());
+            input.push(b':');
+            input.extend_from_slice(s.as_bytes());
+            let hash = digest(&SHA256, &input);
+            let mut token = [0u8; 16];
+            token.copy_from_slice(&hash.as_ref()[..16]);
+            token
+        }
+        None => room_token_from_room(room_name),
+    }
+}
+
+/// Canonicalizes an [`IpAddr`] so IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) share the
+/// exact same rate/capacity bucket as native IPv4 addresses.
+#[inline]
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    }
+}
+
 fn encode_frame_parts(kind: RelayFrameKind, room_token: &[u8; 16], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(RELAY_HEADER_LEN + payload.len());
     out.extend_from_slice(RELAY_MAGIC);
@@ -430,6 +503,17 @@ impl RelayClient {
             0,
             RELAY_DEST_BROADCAST,
             &[],
+        )
+    }
+
+    /// Encodes an `SVREL2` registration datagram echoing a server-issued 32-bit stateless cookie.
+    pub fn encode_register_v2_with_cookie(&self, cookie: u32) -> Vec<u8> {
+        encode_v2_frame_parts(
+            RelayV2FrameKind::Register,
+            &self.room_token,
+            0,
+            RELAY_DEST_BROADCAST,
+            &cookie.to_be_bytes(),
         )
     }
 
@@ -505,6 +589,16 @@ impl RelayClient {
     /// Sends an `SVREL2` registration / keep-alive frame to the relay over `socket`.
     pub fn send_register_v2(&self, socket: &UdpSocket) -> Result<usize, RelayError> {
         let frame = self.encode_register_v2();
+        Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
+    }
+
+    /// Sends an `SVREL2` registration frame echoing a server-issued 32-bit cookie over `socket`.
+    pub fn send_register_v2_with_cookie(
+        &self,
+        socket: &UdpSocket,
+        cookie: u32,
+    ) -> Result<usize, RelayError> {
+        let frame = self.encode_register_v2_with_cookie(cookie);
         Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
     }
 
@@ -628,6 +722,11 @@ pub struct RelayServer {
     config: RelayConfig,
     rooms: HashMap<[u8; 16], RoomEntry>,
     peer_buckets: HashMap<SocketAddr, TokenBucket>,
+    ip_buckets: HashMap<IpAddr, TokenBucket>,
+    max_peers_per_ip: usize,
+    max_pps_per_ip: u32,
+    require_register_cookie: bool,
+    cookie_secret: [u8; 32],
     next_peer_id: u32,
     stats: RelayStats,
 }
@@ -643,14 +742,106 @@ impl RelayServer {
     /// into non-blocking mode.
     pub fn from_socket(socket: UdpSocket, config: RelayConfig) -> Result<Self, RelayError> {
         socket.set_nonblocking(true)?;
+        let mut cookie_secret = [0u8; 32];
+        if let Err(e) = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut cookie_secret) {
+            return Err(RelayError::Io(io::Error::other(format!("CSPRNG failed: {e}"))));
+        }
+        let max_pps_per_ip = config
+            .max_pps_per_peer
+            .saturating_mul(DEFAULT_IP_PPS_MULTIPLIER)
+            .max(config.max_pps_per_peer);
         Ok(Self {
             socket,
             config,
             rooms: HashMap::new(),
             peer_buckets: HashMap::new(),
+            ip_buckets: HashMap::new(),
+            max_peers_per_ip: DEFAULT_MAX_PEERS_PER_IP,
+            max_pps_per_ip,
+            require_register_cookie: false,
+            cookie_secret,
             next_peer_id: 1,
             stats: RelayStats::default(),
         })
+    }
+
+    /// Sets the maximum number of concurrent peer registrations allowed per canonical IP address.
+    pub fn with_max_peers_per_ip(mut self, max_peers_per_ip: usize) -> Self {
+        self.max_peers_per_ip = max_peers_per_ip;
+        self
+    }
+
+    /// Updates the maximum number of concurrent peer registrations allowed per canonical IP address.
+    pub fn set_max_peers_per_ip(&mut self, max_peers_per_ip: usize) {
+        self.max_peers_per_ip = max_peers_per_ip;
+    }
+
+    /// Returns the active per-IP peer registration cap.
+    pub const fn max_peers_per_ip(&self) -> usize {
+        self.max_peers_per_ip
+    }
+
+    /// Sets the aggregate packet rate cap (packets/sec) enforced per canonical IP address.
+    pub fn with_max_pps_per_ip(mut self, max_pps_per_ip: u32) -> Self {
+        self.max_pps_per_ip = max_pps_per_ip;
+        self
+    }
+
+    /// Updates the aggregate packet rate cap (packets/sec) enforced per canonical IP address.
+    pub fn set_max_pps_per_ip(&mut self, max_pps_per_ip: u32) {
+        self.max_pps_per_ip = max_pps_per_ip;
+    }
+
+    /// Returns the active aggregate per-IP packet rate cap.
+    pub const fn max_pps_per_ip(&self) -> u32 {
+        self.max_pps_per_ip
+    }
+
+    /// Enables or disables mandatory stateless 32-bit cookie verification on `SVREL2` `Register`
+    /// before allocating room membership or forwarding `Data`.
+    pub fn with_require_register_cookie(mut self, require: bool) -> Self {
+        self.require_register_cookie = require;
+        self
+    }
+
+    /// Updates whether stateless 32-bit cookie verification is enforced on `SVREL2` `Register`.
+    pub fn set_require_register_cookie(&mut self, require: bool) {
+        self.require_register_cookie = require;
+    }
+
+    /// Returns whether stateless 32-bit cookie verification is enforced on `SVREL2` `Register`.
+    pub const fn require_register_cookie(&self) -> bool {
+        self.require_register_cookie
+    }
+
+    /// Computes the deterministic stateless 32-bit registration cookie for `(room_token, from)`.
+    pub fn compute_register_cookie(&self, room_token: &[u8; 16], from: SocketAddr) -> u32 {
+        let mut ctx = ring::digest::Context::new(&SHA256);
+        ctx.update(b"SVREL2-COOKIE-v1:");
+        ctx.update(&self.cookie_secret);
+        ctx.update(room_token);
+        match canonical_ip(from.ip()) {
+            IpAddr::V4(v4) => {
+                ctx.update(&[4]);
+                ctx.update(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                ctx.update(&[6]);
+                ctx.update(&v6.octets());
+            }
+        }
+        ctx.update(&from.port().to_be_bytes());
+        let d = ctx.finish();
+        let bytes = d.as_ref();
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    fn count_peers_for_ip(&self, ip: IpAddr) -> usize {
+        self.rooms
+            .values()
+            .flat_map(|r| r.peers.keys())
+            .filter(|addr| canonical_ip(addr.ip()) == ip)
+            .count()
     }
 
     fn alloc_peer_id(&mut self, room_token: &[u8; 16]) -> u32 {
@@ -720,6 +911,8 @@ impl RelayServer {
             !room.peers.is_empty()
         });
         self.peer_buckets
+            .retain(|_, bucket| now.saturating_duration_since(bucket.last_seen) < ttl);
+        self.ip_buckets
             .retain(|_, bucket| now.saturating_duration_since(bucket.last_seen) < ttl);
         self.stats.evicted_peers = self.stats.evicted_peers.saturating_add(evicted as u64);
         evicted
@@ -815,7 +1008,9 @@ impl RelayServer {
                 Ok((RelayV2FrameKind::Register, token, _, _, payload)) => {
                     (false, true, token, RELAY_DEST_BROADCAST, payload)
                 }
-                Ok((RelayV2FrameKind::RegisterAck, _, _, _, _)) | Err(_) => {
+                Ok((RelayV2FrameKind::RegisterAck, _, _, _, _))
+                | Ok((RelayV2FrameKind::CookieChallenge, _, _, _, _))
+                | Err(_) => {
                     self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
                     return;
                 }
@@ -835,13 +1030,36 @@ impl RelayServer {
             }
         };
 
-        // Enforce per-peer token-bucket rate limit before mutating room state or forwarding.
+        // Enforce MTU-safe forwarded payload cap before allocating buckets or relaying.
+        if kind_is_data && payload.len() > MAX_RELAY_FORWARD_PAYLOAD {
+            self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+            return;
+        }
+
+        let src_ip = canonical_ip(from.ip());
+        // Enforce canonical per-IP and per-peer token-bucket rate limits before mutating room state.
         let max_tracked_buckets = self
             .config
             .max_rooms
             .saturating_mul(self.config.max_peers_per_room)
             .saturating_mul(2)
             .max(64);
+        if !self.ip_buckets.contains_key(&src_ip) && self.ip_buckets.len() >= max_tracked_buckets {
+            self.evict_idle_at(now);
+            if self.ip_buckets.len() >= max_tracked_buckets {
+                self.stats.dropped_capacity = self.stats.dropped_capacity.saturating_add(1);
+                return;
+            }
+        }
+        let ip_bucket = self
+            .ip_buckets
+            .entry(src_ip)
+            .or_insert_with(|| TokenBucket::new(self.max_pps_per_ip, now));
+        if !ip_bucket.try_consume(self.max_pps_per_ip, now) {
+            self.stats.dropped_rate_limited = self.stats.dropped_rate_limited.saturating_add(1);
+            return;
+        }
+
         if !self.peer_buckets.contains_key(&from) && self.peer_buckets.len() >= max_tracked_buckets
         {
             self.evict_idle_at(now);
@@ -856,6 +1074,46 @@ impl RelayServer {
             .or_insert_with(|| TokenBucket::new(self.config.max_pps_per_peer, now));
         if !bucket.try_consume(self.config.max_pps_per_peer, now) {
             self.stats.dropped_rate_limited = self.stats.dropped_rate_limited.saturating_add(1);
+            return;
+        }
+
+        let already_in_room = self
+            .rooms
+            .get(&room_token)
+            .is_some_and(|r| r.peers.contains_key(&from));
+
+        // Optional stateless 32-bit cookie handshake on SVREL2 Register before allocating room
+        // membership or forwarding Data (prevents spoofed-source registration & amplification).
+        if self.require_register_cookie && is_v2 && !already_in_room {
+            if kind_is_register {
+                let expected_cookie = self.compute_register_cookie(&room_token, from);
+                let cookie_valid = payload.len() == RELAY_COOKIE_LEN
+                    && u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        == expected_cookie;
+                if !cookie_valid {
+                    let challenge = encode_v2_frame_parts(
+                        RelayV2FrameKind::CookieChallenge,
+                        &room_token,
+                        0,
+                        RELAY_DEST_BROADCAST,
+                        &expected_cookie.to_be_bytes(),
+                    );
+                    let _ = self.socket.send_to(&challenge, from);
+                    return;
+                }
+            } else {
+                // Drop unverified Data frames without allocating membership or forwarding.
+                self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
+                return;
+            }
+        }
+
+        // Enforce per-IP registration cap across all rooms so port cycling cannot exhaust capacity.
+        if !already_in_room
+            && self.max_peers_per_ip > 0
+            && self.count_peers_for_ip(src_ip) >= self.max_peers_per_ip
+        {
+            self.stats.dropped_capacity = self.stats.dropped_capacity.saturating_add(1);
             return;
         }
 

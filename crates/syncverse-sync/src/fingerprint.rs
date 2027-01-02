@@ -89,10 +89,20 @@ impl MediaFingerprint {
 
     /// Computes a deterministic SHA-256 fingerprint for a network stream URL so watch-party
     /// peers opening the exact same stream URL match cleanly without local disk metadata.
+    ///
+    /// Empty or whitespace-only URLs return a zeroed no-media fingerprint.
     pub fn from_stream_url(url: &str, duration_ms: u64) -> Self {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Self {
+                hash: [0u8; 32],
+                duration_ms: 0,
+                file_size_bytes: 0,
+            };
+        }
         let mut context = Context::new(&SHA256);
         context.update(b"Syncverse-StreamUrl-v1:");
-        context.update(url.trim().as_bytes());
+        context.update(trimmed.as_bytes());
         let digest = context.finish();
         let mut hash = [0u8; 32];
         hash.copy_from_slice(digest.as_ref());
@@ -103,10 +113,23 @@ impl MediaFingerprint {
         }
     }
 
+    /// Returns `true` when this fingerprint represents no loaded media (zero size and zero hash).
+    #[inline]
+    pub fn is_no_media(&self) -> bool {
+        self.file_size_bytes == 0 && self.hash == [0u8; 32]
+    }
+
     /// Evaluates synchronization compatibility against another peer's media fingerprint.
+    ///
+    /// Stream URL fingerprints carry `file_size_bytes == 0` with a non-zero SHA-256 digest and
+    /// match identically as [`MediaMatchStatus::ExactMatch`] even when duration metadata is absent.
     pub fn compare(&self, other: &Self) -> MediaMatchStatus {
-        if self.file_size_bytes == 0 || other.file_size_bytes == 0 {
+        if self.is_no_media() || other.is_no_media() {
             return MediaMatchStatus::NoMedia;
+        }
+
+        if self.file_size_bytes == 0 && other.file_size_bytes == 0 && self.hash == other.hash {
+            return MediaMatchStatus::ExactMatch;
         }
 
         if self.hash == other.hash && self.duration_ms == other.duration_ms {

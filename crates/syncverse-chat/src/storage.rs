@@ -3,13 +3,41 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use syncverse_common::Crc32;
 
 use crate::error::ChatError;
-use crate::record::{make_file_header, ChatRecord, HEADER_MAGIC, SYNC_WORD};
+use crate::record::{
+    make_file_header, ChatRecord, HEADER_MAGIC, RECORD_TYPE_BOOKMARK, SYNC_WORD,
+};
+pub use crate::record::MAX_RECORD_LEN;
 
-/// Maximum permitted single record size in bytes (64 KiB) to prevent O(N^2) CRC stalls on corrupt logs.
-pub const MAX_RECORD_LEN: usize = 65_536;
+/// Minimum spacing between `sync_data()` calls for normal text messages (`<= 4 Hz`).
+///
+/// Persistent bookmarks (`RECORD_TYPE_BOOKMARK`), tombstones, and `/clear` rewrites bypass
+/// coalescing and flush immediately for crash durability.
+pub const SYNC_COALESCE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Automatic log compaction thresholds evaluated on [`crate::ChatStore::open_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompactionPolicy {
+    /// Maximum number of live non-bookmark records before triggering compaction/trimming (`0` = unlimited).
+    pub max_records: usize,
+    /// Maximum file size in bytes before triggering compaction when dead bytes exist (`0` = unlimited).
+    pub max_file_bytes: u64,
+    /// Dead-space fraction above which compaction runs automatically (default `0.5`, i.e., `file_size > 2 * live_bytes`).
+    pub dead_ratio: f32,
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        Self {
+            max_records: 50_000,
+            max_file_bytes: 16 * 1024 * 1024,
+            dead_ratio: 0.5,
+        }
+    }
+}
 
 /// Statistics collected during log file crash recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -200,6 +228,19 @@ impl<'a> ChatRecoveryScanner<'a> {
 pub struct ChatLogStorage {
     path: PathBuf,
     file: File,
+    last_sync_at: Option<Instant>,
+    dirty_since_sync: bool,
+    sync_count: u64,
+}
+
+impl Drop for ChatLogStorage {
+    fn drop(&mut self) {
+        if self.dirty_since_sync {
+            let _ = self.file.flush();
+            let _ = self.file.sync_data();
+            self.dirty_since_sync = false;
+        }
+    }
 }
 
 impl ChatLogStorage {
@@ -216,19 +257,42 @@ impl ChatLogStorage {
 
         // Initialize file with 16-byte header if empty
         let len = file.seek(SeekFrom::End(0)).map_err(|e| ChatError::Io(e.to_string()))?;
+        let mut sync_count = 0u64;
+        let mut last_sync_at = None;
         if len == 0 {
             let hdr = make_file_header(0);
             file.write_all(&hdr).map_err(|e| ChatError::Io(e.to_string()))?;
             file.flush().map_err(|e| ChatError::Io(e.to_string()))?;
             file.sync_data().map_err(|e| ChatError::Io(e.to_string()))?;
+            sync_count = 1;
+            last_sync_at = Some(Instant::now());
         }
 
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file,
+            last_sync_at,
+            dirty_since_sync: false,
+            sync_count,
+        })
     }
 
-    /// Appends a new chat record to the log and calls `sync_data()` for crash durability.
+    /// Appends a new chat record to the log, coalescing `sync_data()` to `<= 4 Hz` for normal
+    /// messages while flushing immediately for bookmarks and tombstones.
     pub fn append(&mut self, record: &ChatRecord) -> Result<u64, ChatError> {
-        let bytes = record.serialize_record();
+        let force_sync = record.record_type == RECORD_TYPE_BOOKMARK || record.is_tombstoned();
+        self.append_at(record, force_sync, Instant::now())
+    }
+
+    /// Appends a new chat record with explicit `force_sync` and timestamp `now`
+    /// (enables deterministic coalescing tests without sleeps).
+    pub fn append_at(
+        &mut self,
+        record: &ChatRecord,
+        force_sync: bool,
+        now: Instant,
+    ) -> Result<u64, ChatError> {
+        let bytes = record.try_serialize_record()?;
         let pos = self
             .file
             .seek(SeekFrom::End(0))
@@ -237,10 +301,50 @@ impl ChatLogStorage {
             .write_all(&bytes)
             .map_err(|e| ChatError::Io(e.to_string()))?;
         self.file.flush().map_err(|e| ChatError::Io(e.to_string()))?;
+        self.dirty_since_sync = true;
+
+        let should_sync = force_sync
+            || self
+                .last_sync_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= SYNC_COALESCE_INTERVAL);
+        if should_sync {
+            self.file
+                .sync_data()
+                .map_err(|e| ChatError::Io(e.to_string()))?;
+            self.last_sync_at = Some(now);
+            self.dirty_since_sync = false;
+            self.sync_count = self.sync_count.saturating_add(1);
+        }
+        Ok(pos)
+    }
+
+    /// Flushes a pending coalesced `sync_data()` call if the file has un-synced writes.
+    ///
+    /// Returns `Ok(true)` if `sync_data()` ran, or `Ok(false)` if already clean.
+    pub fn flush_sync(&mut self, now: Instant) -> Result<bool, ChatError> {
+        if !self.dirty_since_sync {
+            return Ok(false);
+        }
+        self.file.flush().map_err(|e| ChatError::Io(e.to_string()))?;
         self.file
             .sync_data()
             .map_err(|e| ChatError::Io(e.to_string()))?;
-        Ok(pos)
+        self.last_sync_at = Some(now);
+        self.dirty_since_sync = false;
+        self.sync_count = self.sync_count.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Returns the total number of `sync_data()` / `sync_all()` barriers issued by this handle.
+    pub const fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    /// Returns the current backing log file size in bytes.
+    pub fn file_size_bytes(&mut self) -> Result<u64, ChatError> {
+        self.file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| ChatError::Io(e.to_string()))
     }
 
     /// Recovers all valid records from the file.
@@ -272,7 +376,7 @@ impl ChatLogStorage {
                 .map_err(|e| ChatError::Io(e.to_string()))?;
 
             for rec in records {
-                let bytes = rec.serialize_record();
+                let bytes = rec.try_serialize_record()?;
                 tmp_file
                     .write_all(&bytes)
                     .map_err(|e| ChatError::Io(e.to_string()))?;
@@ -309,6 +413,9 @@ impl ChatLogStorage {
             .seek(SeekFrom::End(0))
             .map_err(|e| ChatError::Io(e.to_string()))?;
         self.file = reopened;
+        self.last_sync_at = Some(Instant::now());
+        self.dirty_since_sync = false;
+        self.sync_count = self.sync_count.saturating_add(1);
         Ok(new_len)
     }
 

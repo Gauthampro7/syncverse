@@ -38,8 +38,10 @@ pub use lan_discovery::{
     MAX_LAN_BEACON_BYTES, MAX_MEDIA_TITLE_BYTES,
 };
 pub use migration::{
-    elect_next_host, nat_election_tier, nat_mapping_from_tier, HostCandidate, HostMigrationEvent,
-    HostMigrationPlan, HostMigrationReason, MigrationTimelineSnapshot,
+    elect_next_host, nat_election_tier, nat_mapping_from_tier, DirectRelayRacer, HostCandidate,
+    HostMigrationEvent, HostMigrationPlan, HostMigrationReason, MigrationTimelineSnapshot,
+    PathCandidate, PathKind, PathState, RacerAction, DEFAULT_DIRECT_MISS_THRESHOLD,
+    DEFAULT_DIRECT_PROBE_TIMEOUT, DEFAULT_RELAY_REPROBE_INTERVAL,
 };
 pub use ntp::{ProbeSample, Rfc5905Filter};
 #[allow(unused_imports)] // scaffold: module is empty until the NAT work package lands
@@ -49,10 +51,11 @@ pub use stun::*;
 pub use pll::{PllCorrection, PllSpeedController, PllZone};
 pub use relay::{
     is_relay_virtual_addr, looks_like_relay, relay_sender_id_from_virtual_addr, relay_virtual_addr,
-    room_token_from_room, RelayClient, RelayConfig, RelayError, RelayFrame, RelayFrameKind,
-    RelayServer, RelayStats, RelayV2Frame, RelayV2FrameKind, RELAY_DEST_BROADCAST,
-    RELAY_FLAG_DATA, RELAY_FLAG_REGISTER, RELAY_FLAG_REGISTER_ACK, RELAY_HEADER_LEN, RELAY_MAGIC,
-    RELAY_V2_HEADER_LEN, RELAY_V2_MAGIC,
+    room_token_from_room, room_token_from_room_with_secret, RelayClient, RelayConfig, RelayError,
+    RelayFrame, RelayFrameKind, RelayServer, RelayStats, RelayV2Frame, RelayV2FrameKind,
+    DEFAULT_MAX_PEERS_PER_IP, MAX_RELAY_FORWARD_PAYLOAD, RELAY_COOKIE_LEN, RELAY_DEST_BROADCAST,
+    RELAY_FLAG_COOKIE_CHALLENGE, RELAY_FLAG_DATA, RELAY_FLAG_REGISTER, RELAY_FLAG_REGISTER_ACK,
+    RELAY_HEADER_LEN, RELAY_MAGIC, RELAY_V2_HEADER_LEN, RELAY_V2_MAGIC,
 };
 pub use timeline::RoomState;
 pub use transport::{
@@ -60,9 +63,10 @@ pub use transport::{
 };
 pub use upnp::{spawn_upnp_mapping, UpnpMappingGuard, UpnpStatus};
 pub use wire::{
-    ByeReason, ChatMessagePayload, HelloStatus, HostHandoffPayload, ModerationAction,
-    ModerationNoticePayload, PacketPayload, PacketType, PeerControlAction, PeerControlPayload,
-    PeerStatusPayload, PlaylistStatePayload, PollStatePayload, ReactionPayload,
-    SharedPlaylistItem, WirePacket, MAX_MODERATION_REASON_BYTES, ROOM_STATE_FLAG_HOST_LOCKED,
+    control_ack_id, ByeReason, ChatMessagePayload, ControlAckPayload, HelloStatus,
+    HostHandoffPayload, ModerationAction, ModerationNoticePayload, PacketPayload, PacketType,
+    PeerControlAction, PeerControlPayload, PeerStatusPayload, PlaylistStatePayload,
+    PollStatePayload, ReactionPayload, SharedPlaylistItem, WirePacket, MAX_MODERATION_REASON_BYTES,
+    MAX_PLAYLIST_UDP_WIRE_BYTES, ROOM_STATE_FLAG_BARRIER_PREPARING, ROOM_STATE_FLAG_HOST_LOCKED,
     ROOM_STATE_FLAG_PAUSED,
 };

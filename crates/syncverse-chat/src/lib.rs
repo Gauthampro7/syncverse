@@ -38,8 +38,10 @@ pub use export::{
 pub use index::{is_cjk, tokenize_spec, InvertedIndexFts, STOP_WORDS};
 pub use record::{
     make_file_header, ChatNetworkPacket, ChatRecord, FLAG_HAS_MEDIA_HASH, FLAG_TOMBSTONE,
-    HEADER_MAGIC, HEADER_VERSION, RECORD_TYPE_BOOKMARK, RECORD_TYPE_COMMAND, RECORD_TYPE_REACTION,
-    RECORD_TYPE_TEXT, SYNC_WORD, UNANCHORED_MEDIA_PTS,
+    HEADER_MAGIC, HEADER_VERSION, MAX_RECORD_LEN, RECORD_TYPE_BOOKMARK, RECORD_TYPE_COMMAND,
+    RECORD_TYPE_REACTION, RECORD_TYPE_TEXT, SYNC_WORD, UNANCHORED_MEDIA_PTS,
 };
-pub use storage::{ChatLogStorage, ChatRecoveryScanner, RecoveryStats};
+pub use storage::{
+    ChatLogStorage, ChatRecoveryScanner, CompactionPolicy, RecoveryStats, SYNC_COALESCE_INTERVAL,
+};
 pub use store::{BookmarkEntry, ChatStore, ChatStoreTrait, ClearReport, SearchResult};
