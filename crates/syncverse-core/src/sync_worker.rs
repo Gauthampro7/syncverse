@@ -476,7 +476,21 @@ fn handle_worker_msg(
             } => {
                 *dns_generation = dns_generation.wrapping_add(1);
                 disconnect_role(party_role, client_track);
-                match HostServer::bind(&bind_addr) {
+                let bind_res = if let Some(port_str) = bind_addr.trim().strip_prefix(':') {
+                    match port_str.parse::<u16>() {
+                        Ok(port) => HostServer::bind_dual_stack(port),
+                        Err(_) => HostServer::bind(&bind_addr),
+                    }
+                } else if let Ok(sa) = bind_addr.trim().parse::<SocketAddr>() {
+                    if sa.ip().is_unspecified() {
+                        HostServer::bind_dual_stack(sa.port())
+                    } else {
+                        HostServer::bind(sa)
+                    }
+                } else {
+                    HostServer::bind(&bind_addr)
+                };
+                match bind_res {
                     Ok(mut server) => {
                         server.set_crypto(crypto.clone());
                         server.set_media_state(media_pts_ms, target_speed, paused);
@@ -848,6 +862,7 @@ fn tick_party_role(
             ..
         } => {
             while let Ok(Some(_)) = server.poll_and_process() {}
+            server.tick_control_retransmits();
             let _ = server.flush_welcome_to_new_peers();
 
             for chat in server.poll_chat_messages() {
@@ -879,7 +894,11 @@ fn tick_party_role(
                 });
             }
 
-            if now.duration_since(*last_state_broadcast) >= HOST_STATE_BROADCAST_INTERVAL {
+            // Suppress periodic ambient RoomStateBroadcast while a barrier unpause is pending
+            // (including while `pending_commit_unpause_ms.is_some() && !*barrier_committed`).
+            if pending_commit_unpause_ms.is_none()
+                && now.duration_since(*last_state_broadcast) >= HOST_STATE_BROADCAST_INTERVAL
+            {
                 *last_state_broadcast = now;
                 if !server.is_paused() && clock.is_playing() {
                     server.set_media_state(clock.current_pts_ms(now), clock.speed(), false);

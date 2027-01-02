@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use syncverse_chat::{
-    export_transcript_markdown, ChatRecord, ChatStore, SlashCommandParser,
+    export_transcript_markdown, ChatRecord, ChatStore, CompactionPolicy, SlashCommandParser,
 };
 use syncverse_core::cli_tools::{
     format_clip_usage, format_contact_sheet_usage, format_hms, format_probe_usage,
-    parse_clip_cli_args, parse_contact_sheet_cli_args, parse_probe_cli_args, probe_media,
-    run_clip_cli, run_contact_sheet_cli,
+    generate_shell_completions, parse_clip_cli_args, parse_completion_shell,
+    parse_contact_sheet_cli_args, parse_probe_cli_args, probe_media_with_timeout, run_clip_cli,
+    run_contact_sheet_cli,
 };
 use syncverse_core::{
     normalize_target_path, InteractivePlayer, PartyRole, PlayerCoordinator,
@@ -38,13 +39,15 @@ pub struct PlayCliOptions {
     pub force_terminal: bool,
     /// Optional hardware decoding policy override (`--hwdec=<MODE>` or `--hwdec <MODE>`).
     pub hwdec: Option<String>,
+    /// Run in self-contained portable mode (`--portable`).
+    pub portable: bool,
 }
 
 /// Returns `true` if `arg` is a recognized option flag for direct/play invocation.
 fn is_play_option_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--ticks" | "--hwdec" | "--headless" | "--demo" | "--terminal" | "-t" | "--"
+        "--ticks" | "--hwdec" | "--headless" | "--demo" | "--terminal" | "-t" | "--portable" | "--"
     ) || arg.starts_with("--ticks=")
         || arg.starts_with("--hwdec=")
 }
@@ -108,6 +111,9 @@ pub fn parse_play_args(args: &[String]) -> Result<PlayCliOptions, String> {
             i += 1;
         } else if arg == "--terminal" || arg == "-t" {
             opts.force_terminal = true;
+            i += 1;
+        } else if arg == "--portable" {
+            opts.portable = true;
             i += 1;
         } else if arg.starts_with('-') {
             return Err(format!(
@@ -214,7 +220,7 @@ fn should_attach_parent_console(args: &[String]) -> bool {
     match args[1].as_str() {
         "--help" | "-h" | "help" | "version" | "--version" | "-v" | "-V" | "verify"
         | "diagnose" | "--diagnose" | "inspect" | "probe" | "clip" | "contact-sheet" | "play"
-        | "party" | "relay" | "chat" => true,
+        | "party" | "relay" | "chat" | "completions" => true,
         first if !first.starts_with('-') || is_play_option_flag(first) => {
             match parse_play_args(&args[1..]) {
                 Ok(opts) => opts.ticks.is_some() || opts.force_terminal,
@@ -269,9 +275,52 @@ fn attach_parent_console_if_needed(args: &[String]) {
     }
 }
 
+/// Strips global `--portable` flags (appearing before any `--` sentinel) from raw CLI arguments.
+fn extract_portable_flag(raw_args: &[String]) -> (bool, Vec<String>) {
+    let mut force_portable = false;
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut seen_double_dash = false;
+    for (idx, arg) in raw_args.iter().enumerate() {
+        if idx == 0 {
+            filtered.push(arg.clone());
+            continue;
+        }
+        if !seen_double_dash && arg == "--" {
+            seen_double_dash = true;
+            filtered.push(arg.clone());
+            continue;
+        }
+        if !seen_double_dash && arg == "--portable" {
+            force_portable = true;
+            continue;
+        }
+        filtered.push(arg.clone());
+    }
+    (force_portable, filtered)
+}
+
+/// Applies portable mode directory isolation (`SYNCVERSE_CONFIG_DIR`) when `--portable` is
+/// supplied or a portable marker/directory exists alongside the executable.
+fn configure_portable_dirs(force_portable: bool) {
+    if env::var_os("SYNCVERSE_CONFIG_DIR").is_some() {
+        return;
+    }
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    if let Some(portable_dir) =
+        syncverse_common::UserDirs::detect_portable_dir(exe_dir.as_deref(), force_portable)
+    {
+        let _ = std::fs::create_dir_all(&portable_dir);
+        env::set_var("SYNCVERSE_CONFIG_DIR", &portable_dir);
+    }
+}
+
 /// Main entry point for the Syncverse standalone executable.
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let (force_portable, args) = extract_portable_flag(&raw_args);
+    configure_portable_dirs(force_portable);
 
     #[cfg(windows)]
     attach_parent_console_if_needed(&args);
@@ -352,7 +401,7 @@ fn main() {
                 print!("{}", format_probe_usage());
                 return;
             }
-            match probe_media(&opts.target) {
+            match probe_media_with_timeout(&opts.target, opts.timeout_secs) {
                 Ok(report) => {
                     if opts.json {
                         print!("{}", report.format_json());
@@ -472,6 +521,31 @@ fn main() {
                 "demo"
             };
             run_chat_command(subcmd, &args[3..]);
+        }
+        "completions" => {
+            if args.len() < 3 || matches!(args[2].as_str(), "-h" | "--help" | "help") {
+                println!("Usage: syncverse completions <bash|zsh|fish|powershell>");
+                if args.len() < 3 {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            if args.len() > 3 {
+                eprintln!(
+                    "[ERROR] Unexpected extra argument '{}' for 'completions'.",
+                    args[3]
+                );
+                eprintln!("Usage: syncverse completions <bash|zsh|fish|powershell>");
+                std::process::exit(1);
+            }
+            match parse_completion_shell(&args[2]) {
+                Ok(shell) => print!("{}", generate_shell_completions(shell)),
+                Err(e) => {
+                    eprintln!("[ERROR] {e}");
+                    eprintln!("Usage: syncverse completions <bash|zsh|fish|powershell>");
+                    std::process::exit(1);
+                }
+            }
         }
         first if !first.starts_with('-') || is_play_option_flag(first) => {
             // Direct invocation: `syncverse file1.mkv [file2.mkv ...] [--hwdec=auto ...]`
@@ -617,6 +691,7 @@ fn format_usage(use_color: bool) -> String {
   {g}party{r} [host|connect]           Run long-distance watch-party sync with NTP filter & PI PLL
   {g}relay{r} [OPTIONS]                Run an opaque-E2EE SVREL1 UDP relay server for CGNAT/Symmetric NAT
   {g}chat{r} [demo|log|query|export]   Interact with or export the local 0xAA55 binary chat log
+  {g}completions{r} <SHELL>            Generate shell completions (bash, zsh, fish, powershell)
   {g}diagnose{r}                       Print Markdown system diagnostics (HW decode, audio, display) (--diagnose)
   {g}verify{r}                         Run the Pi Framework Intent Verification Harness
   {g}version{r}                        Display engine version (-v, -V, --version)
@@ -627,6 +702,7 @@ fn format_usage(use_color: bool) -> String {
   {c}--headless{r}                     Run bounded headless playback simulation (default 5 ticks)
   {c}--ticks <N>{r}                    Run headless playback simulation for N presentation ticks
   {c}--terminal{r}, {c}-t{r}                 Force interactive terminal presentation mode
+  {c}--portable{r}                     Store config & state in ./portable/ beside the executable
   {c}<FILE>...{r}                      One or more media files or file:// URIs to play and enqueue
 
 {b}EXAMPLES:{r}
@@ -1110,7 +1186,8 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
     match subcmd {
         "demo" => {
             println!("  Writing demo timestamp-anchored records to \x1b[1m{}\x1b[0m with 0xAA55 framing via ChatStore...", log_path);
-            let mut store = ChatStore::open(log_path).expect("failed to open chat log");
+            let mut store = ChatStore::open_with_policy(log_path, CompactionPolicy::default())
+                .expect("failed to open chat log");
 
             let r1 = ChatRecord::new_text(
                 1_700_000_000_000,
@@ -1163,7 +1240,8 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
                 std::process::exit(1);
             }
             let message = extra_args.join(" ");
-            let mut store = match ChatStore::open(log_path) {
+            let mut store =
+                match ChatStore::open_with_policy(log_path, CompactionPolicy::default()) {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("\x1b[1;31m[ERROR] Failed to open chat log {}: {}\x1b[0m", log_path, e);
@@ -1214,7 +1292,7 @@ fn run_chat_command(subcmd: &str, extra_args: &[String]) {
                 return;
             }
 
-            match ChatStore::open(log_path) {
+            match ChatStore::open_with_policy(log_path, CompactionPolicy::default()) {
                 Ok(store) => {
                     let hits = store.search(&query);
                     println!("  \x1b[1;32mFound {} matching record(s):\x1b[0m", hits.len());
@@ -1463,7 +1541,7 @@ fn run_relay_command(opts: RelayCliOptions) {
     };
 
     let mut server = match syncverse_sync::RelayServer::from_socket(socket, config) {
-        Ok(s) => s,
+        Ok(s) => s.with_require_register_cookie(true),
         Err(e) => {
             eprintln!("[ERROR] Failed to initialize SVREL1 relay server: {e}");
             std::process::exit(1);

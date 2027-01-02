@@ -417,7 +417,11 @@ fn test_f7_opcode_0x0b_and_0x0c_accepted_0x0e_rejected() {
         PacketType::try_from(0x0C).expect("0x0C must be accepted as HostHandoff"),
         PacketType::HostHandoff
     );
-    assert!(matches!(PacketType::try_from(0x0E), Err(SyncError::UnknownPacketType(0x0E))));
+    assert_eq!(
+        PacketType::try_from(0x0E).expect("0x0E must be accepted as ControlAck"),
+        PacketType::ControlAck
+    );
+    assert!(matches!(PacketType::try_from(0x15), Err(SyncError::UnknownPacketType(0x15))));
 }
 
 #[test]

@@ -341,6 +341,16 @@ pub enum UiEvent {
     },
     /// Real-time 32-band FFT audio spectrum snapshot emitted at ~30 Hz max while visualizer is active.
     AudioSpectrumUpdated(syncverse_codecs::SpectrumSnapshot),
+    /// Emitted when solo playback transitions seamlessly to a preloaded next track at EOF
+    /// without resetting the audio sink or pausing playback.
+    GaplessTrackTransitioned {
+        /// File path of the newly active track.
+        path: std::path::PathBuf,
+        /// Duration of the newly active track in milliseconds.
+        duration_ms: u64,
+        /// Display title of the newly active track.
+        title: String,
+    },
 }
 
 #[cfg(test)]

@@ -1033,6 +1033,7 @@ impl VideoShaderUniforms {
             (adjustments.deinterlace.as_shader_u32() & 0xF) << SHADER_DEINTERLACE_SHIFT;
         let primaries_tag = match frame.colorimetry.primaries {
             syncverse_codecs::VideoColorPrimaries::Bt2020 => SHADER_PRIMARIES_BT2020,
+            syncverse_codecs::VideoColorPrimaries::DisplayP3 => SHADER_PRIMARIES_DISPLAY_P3,
             _ => SHADER_PRIMARIES_BT709,
         };
         let primaries_bits = (primaries_tag & 0x3) << SHADER_PRIMARIES_SHIFT;
@@ -2601,6 +2602,7 @@ pub fn convert_planar_frame_cpu_with_options(
     let primaries_tag = primaries_override.map(|t| t & 0x3).unwrap_or_else(|| {
         match frame.colorimetry.primaries {
             syncverse_codecs::VideoColorPrimaries::Bt2020 => SHADER_PRIMARIES_BT2020,
+            syncverse_codecs::VideoColorPrimaries::DisplayP3 => SHADER_PRIMARIES_DISPLAY_P3,
             _ => SHADER_PRIMARIES_BT709,
         }
     });

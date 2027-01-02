@@ -258,7 +258,8 @@ impl PlayerCoordinator {
             | PlayerCommand::SetRelayAddr(_)
             | PlayerCommand::SyncSharedPlaylist { .. }
             | PlayerCommand::SetAudioVisualizerEnabled(_)
-            | PlayerCommand::SetLoudnessTarget(_) => {
+            | PlayerCommand::SetLoudnessTarget(_)
+            | PlayerCommand::PreloadNextTrack(_) => {
                 // Handled in watch-party networking integration / playback runtime
             }
         }
@@ -738,13 +739,13 @@ impl PlayerCoordinator {
 
                 // Send chat from client to host over watch-party transport
                 let _ = client.send_chat_message(&raw_chat_bytes)?;
-                let _ = host.poll_and_process()?;
+                while host.poll_and_process()?.is_some() {}
                 let host_msgs = host.poll_chat_messages();
                 assert_eq!(host_msgs.len(), 1);
 
                 // Host broadcasts chat message to client
                 let _ = host.broadcast_chat_message(&raw_chat_bytes)?;
-                let _ = client.poll_and_process()?;
+                while client.poll_and_process()?.is_some() {}
                 let client_msgs = client.poll_chat_messages();
                 assert_eq!(client_msgs.len(), 1);
 

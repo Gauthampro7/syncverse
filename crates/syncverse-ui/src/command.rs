@@ -171,6 +171,9 @@ pub enum PlayerCommand {
     SetAudioVisualizerEnabled(bool),
     /// Set the zero-allocation ITU-R BS.1770 dynamic loudness leveler (AGC) target preset.
     SetLoudnessTarget(syncverse_codecs::LoudnessTarget),
+    /// Preload the next playlist track on a background thread for gapless EOF transition,
+    /// or `None` to cancel/discard any preloaded track.
+    PreloadNextTrack(Option<PathBuf>),
 }
 
 #[cfg(test)]

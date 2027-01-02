@@ -22,8 +22,8 @@ use syncverse_chat::{
     },
     export_chat_to_path, format_help, format_sync_status_report, format_timecode, ActivePoll,
     BookmarkEntry, ChatDeduplicator, ChatError, ChatExportFormat, ChatLogStorage, ChatRecord,
-    ChatStore, ClearReport, DispatchAction, ExportFormat, ParsedSlashCommand, RoomAnnouncement,
-    SearchResult, SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
+    ChatStore, ClearReport, CompactionPolicy, DispatchAction, ExportFormat, ParsedSlashCommand,
+    RoomAnnouncement, SearchResult, SlashCommandDispatcher, SlashCommandParser, SyncDiagnostics,
 };
 use syncverse_clock::{MasterClock, PlaybackState, SpscRingBuffer};
 use syncverse_codecs::audio::dsp::NightModeProcessor;
@@ -46,25 +46,25 @@ use syncverse_common::subtitles::{
 };
 use syncverse_common::userdata::{keys, FileKey, Settings, UserDirs};
 use syncverse_demux::{
-    is_network_stream_url, validate_stream_url, DemuxPacket, Demuxer, ReplayGainTags, TrackInfo,
-    TrackType, UniversalDemuxer,
+    is_network_stream_url, validate_stream_url, DemuxPacket, Demuxer, RawPacketMeta,
+    ReplayGainTags, TrackInfo, TrackType, UniversalDemuxer,
 };
 use syncverse_sync::client::{
     ClientConnectionState, CloseReason, ConnectFailReason, ConnectionEvent,
 };
 use syncverse_sync::migration::{
-    elect_next_host, HostCandidate, HostMigrationPlan, HostMigrationReason,
-    MigrationTimelineSnapshot,
+    elect_next_host, DirectRelayRacer, HostCandidate, HostMigrationPlan, HostMigrationReason,
+    MigrationTimelineSnapshot, PathKind, RacerAction,
 };
 use syncverse_sync::nat::KeepAlive;
 use syncverse_sync::wire::{HelloStatus, ModerationAction};
 use syncverse_sync::{
-    bind_dual_stack_udp, probe_failure, room_token_from_room, spawn_upnp_mapping, ClientNode,
-    HostServer, LanBeaconPacket, LanRoomAnnouncer, MediaFingerprint, NatMapping, NatMux,
-    PacketPayload, PeerControlAction, PeerStatusPayload, PlaylistStatePayload, PollStatePayload,
-    ProbeFailure, PunchConfig, PunchOutcome, ReaderGuard, RoomCryptoSession, RoomState,
-    SharedPlaylistItem, StunConfig, SyncError, DEFAULT_ANNOUNCE_INTERVAL, DEFAULT_STUN_SERVERS,
-    KEEPALIVE_INTERVAL,
+    bind_dual_stack_udp, probe_failure, room_token_from_room_with_secret, spawn_upnp_mapping,
+    ClientNode, HostServer, LanBeaconPacket, LanRoomAnnouncer, MediaFingerprint, NatMapping,
+    NatMux, PacketPayload, PeerControlAction, PeerStatusPayload, PlaylistStatePayload,
+    PollStatePayload, ProbeFailure, PunchConfig, PunchOutcome, ReaderGuard, RoomCryptoSession,
+    RoomState, SharedPlaylistItem, StunConfig, SyncError, DEFAULT_ANNOUNCE_INTERVAL,
+    DEFAULT_STUN_SERVERS, KEEPALIVE_INTERVAL,
 };
 use syncverse_ui::event::{NatKind, NatProbeError, PartyConnectionState, PartyFailReason};
 use syncverse_ui::gui::sidebar::extract_basename;
@@ -288,11 +288,16 @@ impl AsyncChatStore {
         }
     }
 
-    /// Opens `path`, recovers all valid persisted chat records into the synchronous in-memory
-    /// index, and spawns the `"syncverse-chat-io"` background thread to handle future disk writes.
+    /// Opens `path`, recovers and auto-compacts persisted chat records via
+    /// [`ChatStore::open_with_policy`] using [`CompactionPolicy::default()`], and spawns the
+    /// `"syncverse-chat-io"` background thread to handle future disk writes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ChatError> {
-        let mut storage = ChatLogStorage::open(path)?;
-        let (recovered, _stats) = storage.recover()?;
+        let path_ref = path.as_ref();
+        let recovered_store = ChatStore::open_with_policy(path_ref, CompactionPolicy::default())?;
+        let recovered = recovered_store.records().to_vec();
+        drop(recovered_store);
+
+        let mut storage = ChatLogStorage::open(path_ref)?;
 
         let mut inner = ChatStore::new_in_memory();
         for rec in &recovered {
@@ -1457,6 +1462,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     let mut pending_queue: VecDeque<PendingAudioChunk> =
         VecDeque::with_capacity(MAX_PENDING_AUDIO_CHUNKS);
     let mut needs_fade_in = false;
+    let mut dropping_late = false;
     let mut equalizer = syncverse_codecs::audio::AudioEqualizer10Band::default();
     let mut compressor: Option<syncverse_codecs::audio::AudioDynamicsCompressor> = None;
     let mut night_mode = NightModeProcessor::new(48_000);
@@ -1488,6 +1494,9 @@ pub fn run_audio_sink_worker_with_sink_and_events(
     while running.load(Ordering::Relaxed) {
         // 1. Drain incoming commands non-blockingly to catch Resets, control changes, and fresh samples
         while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, AudioWorkerCommand::Reset | AudioWorkerCommand::Pause) {
+                dropping_late = false;
+            }
             if !handle_audio_worker_command(
                 cmd,
                 &mut sink,
@@ -1549,6 +1558,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
 
         // 2. If clock is not playing, wait event-driven on command channel (instant wakeup on Resume/Reset/etc.)
         if !clock.is_playing() {
+            dropping_late = false;
             let decaying_spectrum =
                 visualizer_active.load(Ordering::Acquire) && spectrum_has_energy;
             let wait_timeout = if decaying_spectrum {
@@ -1674,23 +1684,35 @@ pub fn run_audio_sink_worker_with_sink_and_events(
         let now = Instant::now();
         let master_pts = clock.current_pts(now);
         let effective_pts_ms = (pts_ms as i64 + audio_delay_ms).max(0) as f64;
-        let delta = effective_pts_ms - master_pts;
         let healthy = sink.is_device_healthy();
+        let playout_err_ms =
+            effective_pts_ms - (master_pts + (sink.queued_ms() as f64) * speed);
 
-        if delta < -500.0 {
-            // Severely late frame (> 500ms behind master clock): drop to resynchronize
+        if playout_err_ms < -40.0 {
+            dropping_late = true;
+        } else if dropping_late && playout_err_ms >= -20.0 {
+            dropping_late = false;
+        }
+
+        if dropping_late {
+            // Late frame relative to true DAC playout horizon: drop until converged >= -20ms
+            // and arm a short fade-in ramp to eliminate audible click on rejoin.
+            needs_fade_in = true;
             pending_queue.pop_front();
             continue;
-        } else if delta > 80.0 || (healthy && sink.queued_ms() >= 80) {
-            // Soundcard ring already holds >= 80ms or frame is ahead of target lead window;
-            // wait via recv_timeout so Pause/Reset/SetVolume wake instantaneously.
-            let wait_ms = if delta > 80.0 {
-                (delta - 50.0).clamp(1.0, 10.0) as u64
+        } else if (healthy && sink.queued_ms() >= 80) || playout_err_ms > 20.0 {
+            // Soundcard ring already holds >= 80ms wall-clock audio or chunk is > 20ms ahead of
+            // true DAC playout horizon; wait via recv_timeout so commands wake instantaneously.
+            let wait_ms = if playout_err_ms > 20.0 {
+                ((playout_err_ms - 10.0) / speed.max(0.1)).clamp(1.0, 10.0) as u64
             } else {
                 3
             };
             match rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 Ok(cmd) => {
+                    if matches!(cmd, AudioWorkerCommand::Reset | AudioWorkerCommand::Pause) {
+                        dropping_late = false;
+                    }
                     if !handle_audio_worker_command(
                         cmd,
                         &mut sink,
@@ -1732,7 +1754,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
             }
             continue;
         } else {
-            // Frame is within presentation window (-500ms <= delta <= 80ms)
+            // Chunk is within active DAC playout window (-40ms <= playout_err_ms <= +20ms)
             let chunk = pending_queue.pop_front().unwrap();
 
             // While audio hardware is unplugged/unhealthy, silently pace and drop frames in real
@@ -1742,6 +1764,7 @@ pub fn run_audio_sink_worker_with_sink_and_events(
             }
 
             let mut samples = chunk.samples;
+            let mut use_resampled = false;
             if !chunk.processed {
                 if needs_fade_in && !samples.is_empty() {
                     let ch_usize = (active_channels as usize).max(1);
@@ -1825,17 +1848,24 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                 // Pitch-preserving WSOLA for user speed changes (|speed - 1.0| > 0.05);
                 // low-latency linear resampling for subtle +/-4% PLL micro-speed steering;
                 // transparent passthrough at 1.0x.
+                // Never swap `resampled_buf` with `samples` so `resampled_buf` retains its
+                // high-water capacity permanently (0 steady-state heap reallocations).
                 if should_use_wsola(speed) {
                     resampled_buf.clear();
                     wsola.process(&samples, &mut resampled_buf);
-                    std::mem::swap(&mut samples, &mut resampled_buf);
+                    use_resampled = true;
                 } else if (speed - 1.0).abs() >= 1e-4
                     && resampler.resample_into(&samples, &mut resampled_buf).is_ok()
                 {
-                    std::mem::swap(&mut samples, &mut resampled_buf);
+                    use_resampled = true;
                 }
 
-                if samples.is_empty() {
+                let out_mut: &mut [f32] = if use_resampled {
+                    resampled_buf.as_mut_slice()
+                } else {
+                    samples.as_mut_slice()
+                };
+                if out_mut.is_empty() {
                     continue;
                 }
 
@@ -1843,18 +1873,23 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                 if !sink.handles_gain_internally() {
                     let effective_vol = if muted { 0.0 } else { volume };
                     if (effective_vol - 1.0).abs() > 1e-4 {
-                        apply_gain(&mut samples, effective_vol);
+                        apply_gain(out_mut, effective_vol);
                     }
                 }
             }
 
-            if samples.is_empty() {
+            let out_slice: &[f32] = if use_resampled {
+                resampled_buf.as_slice()
+            } else {
+                samples.as_slice()
+            };
+            if out_slice.is_empty() {
                 continue;
             }
 
-            match sink.write_samples(&samples) {
+            match sink.write_samples(out_slice) {
                 Ok(written) => {
-                    if written < samples.len() {
+                    if written < out_slice.len() {
                         // Requeue the unwritten tail losslessly at the front without re-running DSP,
                         // dropping sub-frame remainders `< ch` to prevent unwriteable-tail livelock.
                         let ch_usize = sink.channels().max(1) as usize;
@@ -1863,14 +1898,20 @@ pub fn run_audio_sink_worker_with_sink_and_events(
                         let written_frames = (written as u64) / ch;
                         let advanced_ms =
                             ((written_frames as f64 * 1000.0 * speed) / (sr as f64)) as u64;
-                        samples.drain(..written);
-                        if samples.len() >= ch_usize {
+                        let tail_len = out_slice.len() - written;
+                        if tail_len >= ch_usize {
+                            let tail = if use_resampled {
+                                out_slice[written..].to_vec()
+                            } else {
+                                samples.drain(..written);
+                                samples
+                            };
                             while pending_queue.len() >= MAX_PENDING_AUDIO_CHUNKS {
                                 pending_queue.pop_back();
                             }
                             pending_queue.push_front(PendingAudioChunk {
                                 pts_ms: chunk.pts_ms.saturating_add(advanced_ms),
-                                samples,
+                                samples: tail,
                                 generation: chunk.generation,
                                 processed: true,
                             });
@@ -2176,6 +2217,129 @@ impl WorkerVideoSink {
     }
 }
 
+/// Bounded reusable pool of `ffmpeg_next::Packet` shells (cap 64) eliminating per-packet
+/// heap allocations in the steady-state demux -> decode loop.
+struct RawPacketPool {
+    free: Vec<ffmpeg_next::Packet>,
+}
+
+impl RawPacketPool {
+    const MAX_CAP: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            free: Vec::with_capacity(Self::MAX_CAP),
+        }
+    }
+
+    #[inline]
+    fn acquire(&mut self) -> ffmpeg_next::Packet {
+        self.free.pop().unwrap_or_else(ffmpeg_next::Packet::empty)
+    }
+
+    #[inline]
+    fn release(&mut self, pkt: ffmpeg_next::Packet) {
+        if self.free.len() < Self::MAX_CAP {
+            self.free.push(pkt);
+        }
+    }
+}
+
+/// Completed background container demuxer preload handed back to the playback runtime
+/// for fast in-memory [`PlaybackSession::from_demuxer`] construction and gapless EOF swap.
+struct PreloadedDemuxerReady {
+    generation: u64,
+    path: PathBuf,
+    demuxer: UniversalDemuxer,
+}
+
+/// Ready-to-swap preloaded playback session held by [`PreloadState`].
+struct ReadyPreloadSession {
+    path: PathBuf,
+    session: PlaybackSession,
+    audio_format: Option<(u32, u16)>,
+}
+
+/// Tracks an in-flight or ready preloaded next track for solo gapless EOF transitions.
+struct PreloadState {
+    generation: u64,
+    requested_path: Option<PathBuf>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    ready: Option<ReadyPreloadSession>,
+    tx: Sender<PreloadedDemuxerReady>,
+    rx: Receiver<PreloadedDemuxerReady>,
+}
+
+impl PreloadState {
+    fn new() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            generation: 0,
+            requested_path: None,
+            cancel_flag: None,
+            ready: None,
+            tx,
+            rx,
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.requested_path = None;
+        if let Some(flag) = self.cancel_flag.take() {
+            flag.store(true, Ordering::Release);
+        }
+        self.ready = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn poll_ready(
+        &mut self,
+        hwdec_config: &HwdecConfig,
+        preferred_audio_langs: &[String],
+        preferred_sub_langs: &[String],
+        audio_output_mode: AudioOutputMode,
+        preserve_native_sample_rate: bool,
+    ) {
+        while let Ok(item) = self.rx.try_recv() {
+            if item.generation == self.generation {
+                self.cancel_flag = None;
+                if let Ok(mut pre_sess) = PlaybackSession::from_demuxer(
+                    item.demuxer,
+                    &item.path,
+                    false,
+                    hwdec_config,
+                    preferred_audio_langs,
+                    preferred_sub_langs,
+                ) {
+                    pre_sess.audio_output_mode = audio_output_mode;
+                    pre_sess.preserve_native_sample_rate = preserve_native_sample_rate;
+                    pre_sess.apply_audio_decoder_settings();
+                    let audio_format = pre_sess.expected_audio_output_format();
+                    self.ready = Some(ReadyPreloadSession {
+                        path: item.path,
+                        session: pre_sess,
+                        audio_format,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when two optional `(sample_rate, channels)` audio formats can transition
+/// gaplessly without flushing or reconfiguring the CPAL audio sink.
+pub fn audio_formats_match_for_gapless(
+    current: Option<(u32, u16)>,
+    next: Option<(u32, u16)>,
+) -> bool {
+    match (current, next) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// Active media playback session managing container demuxing, decoders, pooled frames, and subtitles.
 struct PlaybackSession {
     demuxer: UniversalDemuxer,
@@ -2199,6 +2363,10 @@ struct PlaybackSession {
     eof_reached: bool,
     pending_video_packets: VecDeque<DemuxPacket>,
     unsent_video_packet: Option<DemuxPacket>,
+    pending_raw_video_packets: VecDeque<(ffmpeg_next::Packet, RawPacketMeta)>,
+    unsent_raw_video_packet: Option<(ffmpeg_next::Packet, RawPacketMeta)>,
+    raw_packet_pool: RawPacketPool,
+    embedded_audio_needs_resync: bool,
     video_eof_sent: bool,
     last_demuxed_video_dts: Option<u64>,
     last_demuxed_audio_pts_ms: Option<u64>,
@@ -2533,6 +2701,10 @@ impl PlaybackSession {
             eof_reached: false,
             pending_video_packets: VecDeque::with_capacity(64),
             unsent_video_packet: None,
+            pending_raw_video_packets: VecDeque::with_capacity(64),
+            unsent_raw_video_packet: None,
+            raw_packet_pool: RawPacketPool::new(),
+            embedded_audio_needs_resync: false,
             video_eof_sent: false,
             last_demuxed_video_dts: None,
             last_demuxed_audio_pts_ms: None,
@@ -2547,6 +2719,35 @@ impl PlaybackSession {
             is_live_stream,
             stream_url: is_network_stream.then(|| path.to_string_lossy().into_owned()),
         })
+    }
+
+    /// Returns the expected output `(sample_rate, channels)` for this session's active audio
+    /// decoder (respecting `preserve_native_sample_rate` and `audio_output_mode`), or `None`
+    /// if this session has no audio track.
+    fn expected_audio_output_format(&self) -> Option<(u32, u16)> {
+        let adec = self.audio_decoder.as_ref()?;
+        let sr = adec.target_sample_rate().unwrap_or(48_000);
+        let src_ch = adec.source_channels();
+        let ch = match self.audio_output_mode {
+            AudioOutputMode::Mono => 1,
+            AudioOutputMode::SurroundPassthrough if src_ch > 0 => src_ch.clamp(1, 8),
+            _ => 2,
+        };
+        if sr > 0 && ch > 0 {
+            Some((sr, ch))
+        } else {
+            None
+        }
+    }
+
+    /// Releases any buffered raw video packets back into the reusable `RawPacketPool`.
+    fn clear_raw_video_queues(&mut self) {
+        if let Some((pkt, _)) = self.unsent_raw_video_packet.take() {
+            self.raw_packet_pool.release(pkt);
+        }
+        while let Some((pkt, _)) = self.pending_raw_video_packets.pop_front() {
+            self.raw_packet_pool.release(pkt);
+        }
     }
 
     /// Computes the ReplayGain linear multiplier under `mode` (unity `1.0` when `Off` or when
@@ -2988,6 +3189,7 @@ impl PlaybackSession {
 
         self.external_audio = None;
         self.external_audio_label = None;
+        self.embedded_audio_needs_resync = false;
         self.audio_decoder = Some(new_decoder);
         self.apply_audio_decoder_settings();
         self.audio_track_id = Some(track_id);
@@ -3154,6 +3356,53 @@ impl PlaybackSession {
                     Some(pkt)
                 } else if let Some(pkt) = self.pending_video_packets.pop_front() {
                     Some(pkt)
+                } else if let Some((mut raw_pkt, meta)) = self
+                    .unsent_raw_video_packet
+                    .take()
+                    .or_else(|| self.pending_raw_video_packets.pop_front())
+                {
+                    if let Some(ref mut vdec) = self.video_decoder {
+                        video_packets_fed += 1;
+                        raw_pkt.set_pts(Some(meta.pts_ms as i64));
+                        raw_pkt.set_dts(meta.dts_ms.map(|d| d as i64));
+                        match vdec.try_send_raw_packet(&raw_pkt) {
+                            Ok(true) => {
+                                self.raw_packet_pool.release(raw_pkt);
+                                if let Some(frame) = Self::receive_video_frame_from_decoder(
+                                    vdec,
+                                    &self.rgba_pool,
+                                    &self.planar_pool,
+                                    use_planar,
+                                    0,
+                                ) {
+                                    frame_out = Some(frame);
+                                }
+                            }
+                            Ok(false) => {
+                                if let Some(frame) = Self::receive_video_frame_from_decoder(
+                                    vdec,
+                                    &self.rgba_pool,
+                                    &self.planar_pool,
+                                    use_planar,
+                                    0,
+                                ) {
+                                    frame_out = Some(frame);
+                                    self.unsent_raw_video_packet = Some((raw_pkt, meta));
+                                } else {
+                                    self.unsent_raw_video_packet = Some((raw_pkt, meta));
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                self.raw_packet_pool.release(raw_pkt);
+                                break;
+                            }
+                        }
+                        continue;
+                    } else {
+                        self.raw_packet_pool.release(raw_pkt);
+                        break;
+                    }
                 } else if self.eof_reached {
                     None
                 } else {
@@ -3286,6 +3535,8 @@ impl PlaybackSession {
     ) -> SeekPrerollOutcome {
         self.pending_video_packets.clear();
         self.unsent_video_packet = None;
+        self.clear_raw_video_queues();
+        self.embedded_audio_needs_resync = false;
         self.video_eof_sent = false;
         for entry in self.subtitle_decoders.values_mut() {
             entry.decoder.flush();
@@ -3807,6 +4058,132 @@ fn feed_video_packet_with_backpressure(
     }
 }
 
+/// Zero-copy raw-packet counterpart to [`feed_video_packet_with_backpressure`].
+///
+/// Normalizes `raw_pkt`'s PTS/DTS header fields to container-normalized milliseconds from `meta`
+/// (zero payload copy), submits via `UniversalVideoDecoder::try_send_raw_packet`, drains decoded
+/// frames into `video_sink`, and either returns `raw_pkt` to `raw_packet_pool` or parks it in
+/// `unsent_raw_video_packet` on `EAGAIN`.
+#[allow(clippy::too_many_arguments)]
+fn feed_raw_video_packet_with_backpressure(
+    mut raw_pkt: ffmpeg_next::Packet,
+    meta: RawPacketMeta,
+    vdec: &mut UniversalVideoDecoder,
+    rgba_pool: &RgbaFramePool,
+    planar_pool: &PlanarFramePool,
+    raw_packet_pool: &mut RawPacketPool,
+    unsent_raw_video_packet: &mut Option<(ffmpeg_next::Packet, RawPacketMeta)>,
+    active_subtitle_track: Option<&CommonSubtitleTrack>,
+    subtitle_delay_ms: i64,
+    generation: u64,
+    video_sink: &mut WorkerVideoSink,
+    ui_event_tx: Option<&Sender<UiEvent>>,
+    pts_hist: &mut PtsHistory,
+) {
+    let mut drain_ready = |vdec: &mut UniversalVideoDecoder, video_sink: &mut WorkerVideoSink| {
+        let use_planar = video_sink.is_planar();
+        while !video_sink.has_overflow() {
+            if use_planar {
+                match vdec.receive_frame_planar_pooled(planar_pool, generation) {
+                    Ok(Some(planar)) => {
+                        let pts_ms = planar.pts_ms;
+                        let (w, h) = (planar.width, planar.height);
+                        video_sink.sync_bitmap_subtitle(
+                            active_subtitle_track,
+                            pts_ms,
+                            subtitle_delay_ms,
+                            w,
+                            h,
+                            ui_event_tx,
+                        );
+                        if !video_sink.push_stamped(DecodedVideoFrame::Planar(planar), generation) {
+                            break;
+                        }
+                        pts_hist.push(pts_ms);
+                    }
+                    _ => break,
+                }
+            } else {
+                match vdec.receive_frame_rgba_pooled(rgba_pool, generation) {
+                    Ok(Some(mut rgba)) => {
+                        let pts_ms = rgba.pts_ms;
+                        composite_active_bitmap_subtitle(
+                            &mut rgba,
+                            active_subtitle_track,
+                            pts_ms,
+                            subtitle_delay_ms,
+                        );
+                        if !video_sink.push_stamped(DecodedVideoFrame::Rgba(rgba), generation) {
+                            break;
+                        }
+                        pts_hist.push(pts_ms);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    };
+
+    raw_pkt.set_pts(Some(meta.pts_ms as i64));
+    raw_pkt.set_dts(meta.dts_ms.map(|d| d as i64));
+
+    match vdec.try_send_raw_packet(&raw_pkt) {
+        Ok(true) => {
+            raw_packet_pool.release(raw_pkt);
+            drain_ready(vdec, video_sink);
+        }
+        Ok(false) => {
+            drain_ready(vdec, video_sink);
+            if video_sink.has_overflow() {
+                *unsent_raw_video_packet = Some((raw_pkt, meta));
+                return;
+            }
+            match vdec.try_send_raw_packet(&raw_pkt) {
+                Ok(true) => {
+                    raw_packet_pool.release(raw_pkt);
+                    drain_ready(vdec, video_sink);
+                }
+                Ok(false) => {
+                    *unsent_raw_video_packet = Some((raw_pkt, meta));
+                }
+                Err(_) => {
+                    raw_packet_pool.release(raw_pkt);
+                }
+            }
+        }
+        Err(_) => {
+            raw_packet_pool.release(raw_pkt);
+        }
+    }
+}
+
+/// Flushes and re-aligns embedded audio via `switch_audio_track_preroll` when resuming playback
+/// after one or more fast-path forward frame steps (`StepFrame { forward: true }`).
+fn resync_embedded_audio_if_needed(
+    session: &mut Option<PlaybackSession>,
+    current_pts: u64,
+    audio_tx: &Sender<AudioWorkerCommand>,
+    audio_generation: u64,
+    audio_delay_ms: i64,
+) {
+    if let Some(ref mut sess) = session {
+        if sess.embedded_audio_needs_resync {
+            sess.embedded_audio_needs_resync = false;
+            if sess.external_audio.is_none() && sess.audio_track_id.is_some() {
+                if let Some(ref mut adec) = sess.audio_decoder {
+                    adec.flush_buffers();
+                }
+                sess.switch_audio_track_preroll(
+                    current_pts,
+                    audio_tx,
+                    audio_generation,
+                    audio_delay_ms,
+                );
+            }
+        }
+    }
+}
+
 /// Synchronizes interruptible session seek preroll, `PLAYBACK_STATE_SEEKING` snapshot emission,
 /// `MasterClock` epoch update, stamped first frame push, and audio worker reset/pause state
 /// without ever calling `video_ring.try_pop()`.
@@ -4005,13 +4382,14 @@ fn apply_resolved_relay(
 fn schedule_relay_configuration(
     relay_addr_opt: Option<&str>,
     room: &str,
+    secret: Option<&str>,
     nat_mux: &Option<NatMux>,
     party_role: &WatchPartyRole,
     relay_dns_gen: &mut u64,
     relay_dns_in_flight: &mut bool,
     relay_dns_tx: &Sender<RelayDnsResult>,
     last_relay_register_sent: &mut Instant,
-) {
+) -> Option<SocketAddr> {
     *relay_dns_gen = relay_dns_gen.wrapping_add(1);
     *relay_dns_in_flight = false;
 
@@ -4024,10 +4402,10 @@ fn schedule_relay_configuration(
             WatchPartyRole::Client { client, .. } => client.set_relay(None),
             WatchPartyRole::None => {}
         }
-        return;
+        return None;
     };
 
-    let room_token = room_token_from_room(room);
+    let room_token = room_token_from_room_with_secret(room, secret);
     if let Ok(sock_addr) = raw.parse::<SocketAddr>() {
         apply_resolved_relay(
             sock_addr,
@@ -4036,7 +4414,7 @@ fn schedule_relay_configuration(
             party_role,
             last_relay_register_sent,
         );
-        return;
+        return Some(sock_addr);
     }
 
     let gen = *relay_dns_gen;
@@ -4054,6 +4432,7 @@ fn schedule_relay_configuration(
                 result,
             });
         });
+    None
 }
 
 /// Checks whether a shared playlist queue entry (`0x0F`) is available locally via SHA-256 media
@@ -4375,7 +4754,10 @@ fn run_playback_worker_core(
     let mut pending_relay_addr: Option<String> = None;
     let mut active_relay_addr: Option<String> = None;
     let mut active_relay_room: Option<String> = None;
+    let mut active_relay_secret: Option<String> = None;
+    let mut direct_relay_racer: Option<DirectRelayRacer> = None;
     let mut last_relay_register_sent = Instant::now();
+    let mut preload_state = PreloadState::new();
     let relay_fallback_requested = Arc::new(AtomicBool::new(false));
     let (connect_dns_tx, connect_dns_rx) = channel::<ConnectDnsResult>();
     let mut connect_dns_gen: u64 = 0;
@@ -4396,6 +4778,14 @@ fn run_playback_worker_core(
     let mut media_is_audio_only: bool = false;
 
     while running.load(Ordering::Relaxed) {
+        preload_state.poll_ready(
+            &hwdec_config,
+            &preferred_audio_langs,
+            &preferred_sub_langs,
+            audio_output_mode,
+            preserve_native_sample_rate,
+        );
+
         // 1. Drain deferred commands (from interrupted seeks) plus pending UI commands,
         // coalescing consecutive OpenFile and Seek commands.
         let mut command_batch: Vec<PlayerCommand> = deferred_commands.drain(..).collect();
@@ -4406,6 +4796,7 @@ fn run_playback_worker_core(
         for cmd in coalesce_command_batch(command_batch) {
             match cmd {
                 PlayerCommand::OpenFile(path) => {
+                    preload_state.cancel();
                     // Cancel any prior in-flight or active network stream before opening the next target.
                     stream_cancel_flag.store(true, Ordering::Release);
                     stream_cancel_flag = Arc::new(AtomicBool::new(false));
@@ -5013,6 +5404,13 @@ fn run_playback_worker_core(
                             ..
                         } => {
                             if server.clients().is_empty() {
+                                resync_embedded_audio_if_needed(
+                                    &mut session,
+                                    current_pts,
+                                    &audio_tx,
+                                    current_audio_generation,
+                                    audio_delay_ms,
+                                );
                                 clock.set_state(now, PlaybackState::Playing);
                                 let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                 server.set_media_state(current_pts, speed, false);
@@ -5038,6 +5436,13 @@ fn run_playback_worker_core(
                             );
                         }
                         WatchPartyRole::None => {
+                            resync_embedded_audio_if_needed(
+                                &mut session,
+                                current_pts,
+                                &audio_tx,
+                                current_audio_generation,
+                                audio_delay_ms,
+                            );
                             clock.set_state(now, PlaybackState::Playing);
                             let _ = audio_tx.send(AudioWorkerCommand::Resume);
                         }
@@ -5176,6 +5581,13 @@ fn run_playback_worker_core(
                                     ..
                                 } => {
                                     if server.clients().is_empty() {
+                                        resync_embedded_audio_if_needed(
+                                            &mut session,
+                                            current_pts_u64,
+                                            &audio_tx,
+                                            current_audio_generation,
+                                            audio_delay_ms,
+                                        );
                                         clock.set_state(now, PlaybackState::Playing);
                                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                         server.set_media_state(current_pts_u64, speed, false);
@@ -5200,6 +5612,13 @@ fn run_playback_worker_core(
                                     );
                                 }
                                 WatchPartyRole::None => {
+                                    resync_embedded_audio_if_needed(
+                                        &mut session,
+                                        current_pts_u64,
+                                        &audio_tx,
+                                        current_audio_generation,
+                                        audio_delay_ms,
+                                    );
                                     clock.set_state(now, PlaybackState::Playing);
                                     let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                 }
@@ -5264,6 +5683,7 @@ fn run_playback_worker_core(
                     }
                 }
                 PlayerCommand::Stop => {
+                    preload_state.cancel();
                     stream_cancel_flag.store(true, Ordering::Release);
                     let now = Instant::now();
                     let stop_pos_ms = clock.current_pts(now).max(0.0) as u64;
@@ -5363,6 +5783,7 @@ fn run_playback_worker_core(
                     );
                 }
                 PlayerCommand::Seek(target_ms) => {
+                    preload_state.cancel();
                     if session.as_ref().is_some_and(|s| s.is_live_stream) {
                         let _ = event_tx.send(UiEvent::HudNotification {
                             text: "Seeking is not available on live streams".to_string(),
@@ -7273,10 +7694,13 @@ fn run_playback_worker_core(
                             };
                             active_relay_room = Some(room_for_relay.clone());
                             active_relay_addr = relay_for_room.clone();
+                            active_relay_secret = password.clone();
+                            direct_relay_racer = None;
                             relay_fallback_requested.store(false, Ordering::Release);
-                            schedule_relay_configuration(
+                            let _ = schedule_relay_configuration(
                                 relay_for_room.as_deref(),
                                 &room_for_relay,
+                                active_relay_secret.as_deref(),
                                 &nat_mux,
                                 &party_role,
                                 &mut relay_dns_gen,
@@ -7384,10 +7808,12 @@ fn run_playback_worker_core(
                                 };
                                 active_relay_room = Some(room_for_relay.clone());
                                 active_relay_addr = relay_for_room.clone();
+                                active_relay_secret = password.clone();
                                 relay_fallback_requested.store(false, Ordering::Release);
-                                schedule_relay_configuration(
+                                let resolved_relay = schedule_relay_configuration(
                                     relay_for_room.as_deref(),
                                     &room_for_relay,
+                                    active_relay_secret.as_deref(),
                                     &nat_mux,
                                     &party_role,
                                     &mut relay_dns_gen,
@@ -7395,6 +7821,14 @@ fn run_playback_worker_core(
                                     &relay_dns_tx,
                                     &mut last_relay_register_sent,
                                 );
+                                direct_relay_racer = resolved_relay.map(|relay_sock| {
+                                    let (v6, v4) = if target.is_ipv6() {
+                                        (Some(target), None)
+                                    } else {
+                                        (None, Some(target))
+                                    };
+                                    DirectRelayRacer::new(v6, v4, Some(relay_sock))
+                                });
                                 host_peers_awaiting_new_file_ready.clear();
                                 client_initial_connected_announced = false;
                                 client_connect_addr = addr;
@@ -7491,6 +7925,8 @@ fn run_playback_worker_core(
                     pending_relay_addr = None;
                     active_relay_addr = None;
                     active_relay_room = None;
+                    active_relay_secret = None;
+                    direct_relay_racer = None;
                     cached_shared_playlist = None;
                     last_announced_poll_state = None;
                     relay_fallback_requested.store(false, Ordering::Release);
@@ -7663,6 +8099,8 @@ fn run_playback_worker_core(
                                             (landed_pts as i64 - audio_delay_ms).max(0) as u64;
                                         let _ = ext.seek_ms(ext_target);
                                         sess.last_demuxed_audio_pts_ms = Some(ext_target);
+                                    } else if sess.audio_track_id.is_some() {
+                                        sess.embedded_audio_needs_resync = true;
                                     }
                                     let active_sub = sess
                                         .selected_subtitle_track_index
@@ -8114,9 +8552,10 @@ fn run_playback_worker_core(
                     if let Some(room) = active_relay_room.clone() {
                         if party_role.is_active() {
                             active_relay_addr = normalized.clone();
-                            schedule_relay_configuration(
+                            let resolved_relay = schedule_relay_configuration(
                                 normalized.as_deref(),
                                 &room,
+                                active_relay_secret.as_deref(),
                                 &nat_mux,
                                 &party_role,
                                 &mut relay_dns_gen,
@@ -8124,6 +8563,17 @@ fn run_playback_worker_core(
                                 &relay_dns_tx,
                                 &mut last_relay_register_sent,
                             );
+                            if let WatchPartyRole::Client { client, .. } = &party_role {
+                                direct_relay_racer = resolved_relay.map(|relay_sock| {
+                                    let host = client.host_addr();
+                                    let (v6, v4) = if host.is_ipv6() {
+                                        (Some(host), None)
+                                    } else {
+                                        (None, Some(host))
+                                    };
+                                    DirectRelayRacer::new(v6, v4, Some(relay_sock))
+                                });
+                            }
                         }
                     }
                 }
@@ -8167,6 +8617,49 @@ fn run_playback_worker_core(
                         cached_shared_playlist = Some(payload.clone());
                         server.set_shared_playlist(Some(payload));
                         let _ = server.broadcast_playlist_state();
+                    }
+                }
+                PlayerCommand::PreloadNextTrack(next_path) => {
+                    match next_path {
+                        None => {
+                            preload_state.cancel();
+                        }
+                        Some(candidate_path) => {
+                            let already_requested = preload_state
+                                .requested_path
+                                .as_ref()
+                                .is_some_and(|p| p == &candidate_path);
+                            if !already_requested
+                                && matches!(party_role, WatchPartyRole::None)
+                                && !is_network_stream_url(&candidate_path.to_string_lossy())
+                            {
+                                preload_state.cancel();
+                                let gen = preload_state.generation;
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                preload_state.requested_path = Some(candidate_path.clone());
+                                preload_state.cancel_flag = Some(Arc::clone(&cancel));
+                                let tx = preload_state.tx.clone();
+                                let _ = thread::Builder::new()
+                                    .name("syncverse-gapless-preload".to_string())
+                                    .spawn(move || {
+                                        if cancel.load(Ordering::Acquire) {
+                                            return;
+                                        }
+                                        if let Ok(demuxer) =
+                                            UniversalDemuxer::open_file(&candidate_path)
+                                        {
+                                            if cancel.load(Ordering::Acquire) {
+                                                return;
+                                            }
+                                            let _ = tx.send(PreloadedDemuxerReady {
+                                                generation: gen,
+                                                path: candidate_path,
+                                                demuxer,
+                                            });
+                                        }
+                                    });
+                            }
+                        }
                     }
                 }
             }
@@ -8240,10 +8733,12 @@ fn run_playback_worker_core(
                             };
                             active_relay_room = Some(room_for_relay.clone());
                             active_relay_addr = dns_res.relay_addr.clone();
+                            active_relay_secret = dns_res.password.clone();
                             relay_fallback_requested.store(false, Ordering::Release);
-                            schedule_relay_configuration(
+                            let resolved_relay = schedule_relay_configuration(
                                 dns_res.relay_addr.as_deref(),
                                 &room_for_relay,
+                                active_relay_secret.as_deref(),
                                 &nat_mux,
                                 &party_role,
                                 &mut relay_dns_gen,
@@ -8251,6 +8746,14 @@ fn run_playback_worker_core(
                                 &relay_dns_tx,
                                 &mut last_relay_register_sent,
                             );
+                            direct_relay_racer = resolved_relay.map(|relay_sock| {
+                                let (v6, v4) = if target.is_ipv6() {
+                                    (Some(target), None)
+                                } else {
+                                    (None, Some(target))
+                                };
+                                DirectRelayRacer::new(v6, v4, Some(relay_sock))
+                            });
                             host_peers_awaiting_new_file_ready.clear();
                             client_initial_connected_announced = false;
                             client_connect_addr = dns_res.addr;
@@ -8308,6 +8811,19 @@ fn run_playback_worker_core(
                         &party_role,
                         &mut last_relay_register_sent,
                     );
+                    if let WatchPartyRole::Client { client, .. } = &party_role {
+                        let host = client.host_addr();
+                        let (v6, v4) = if host.is_ipv6() {
+                            (Some(host), None)
+                        } else {
+                            (None, Some(host))
+                        };
+                        direct_relay_racer = Some(DirectRelayRacer::new(
+                            v6,
+                            v4,
+                            Some(relay_sock_addr),
+                        ));
+                    }
                 }
                 Err(err) => {
                     let _ = event_tx.send(UiEvent::HudNotification {
@@ -8383,6 +8899,30 @@ fn run_playback_worker_core(
                             );
                         }
                         did_work = true;
+                    } else if let Some((raw_pkt, meta)) = sess.unsent_raw_video_packet.take() {
+                        if let Some(ref mut vdec) = sess.video_decoder {
+                            let active_sub = sess
+                                .selected_subtitle_track_index
+                                .and_then(|idx| sess.available_subtitle_tracks.get(idx));
+                            feed_raw_video_packet_with_backpressure(
+                                raw_pkt,
+                                meta,
+                                vdec,
+                                &sess.rgba_pool,
+                                &sess.planar_pool,
+                                &mut sess.raw_packet_pool,
+                                &mut sess.unsent_raw_video_packet,
+                                active_sub,
+                                subtitle_delay_ms,
+                                current_gen,
+                                &mut video_sink,
+                                Some(&event_tx),
+                                &mut pts_hist,
+                            );
+                        } else {
+                            sess.raw_packet_pool.release(raw_pkt);
+                        }
+                        did_work = true;
                     }
                 }
 
@@ -8392,7 +8932,9 @@ fn run_playback_worker_core(
                 let mut video_decoded_this_iter = 0usize;
                 while !video_sink.has_overflow()
                     && sess.unsent_video_packet.is_none()
-                    && !sess.pending_video_packets.is_empty()
+                    && sess.unsent_raw_video_packet.is_none()
+                    && (!sess.pending_video_packets.is_empty()
+                        || !sess.pending_raw_video_packets.is_empty())
                     && video_decoded_this_iter < MAX_VIDEO_DECODE_PER_ITER
                 {
                     if let Some(packet) = sess.pending_video_packets.pop_front() {
@@ -8416,51 +8958,83 @@ fn run_playback_worker_core(
                         }
                         video_decoded_this_iter += 1;
                         did_work = true;
+                    } else if let Some((raw_pkt, meta)) = sess.pending_raw_video_packets.pop_front()
+                    {
+                        if let Some(ref mut vdec) = sess.video_decoder {
+                            let active_sub = sess
+                                .selected_subtitle_track_index
+                                .and_then(|idx| sess.available_subtitle_tracks.get(idx));
+                            feed_raw_video_packet_with_backpressure(
+                                raw_pkt,
+                                meta,
+                                vdec,
+                                &sess.rgba_pool,
+                                &sess.planar_pool,
+                                &mut sess.raw_packet_pool,
+                                &mut sess.unsent_raw_video_packet,
+                                active_sub,
+                                subtitle_delay_ms,
+                                current_gen,
+                                &mut video_sink,
+                                Some(&event_tx),
+                                &mut pts_hist,
+                            );
+                        } else {
+                            sess.raw_packet_pool.release(raw_pkt);
+                        }
+                        video_decoded_this_iter += 1;
+                        did_work = true;
                     }
                 }
 
-                // Demux new packets from primary container (video + all subtitles, plus audio if single demuxer).
-                // For audio-only containers without external audio, gate entry whenever audio is already
-                // > 500ms ahead of MasterClock so `did_work` stays `false` and the worker sleeps cleanly
-                // instead of racing through an entire MP3/FLAC/Opus/WAV in milliseconds.
+                // Demux new packets from primary container via zero-copy `read_raw_packet_into`
+                // backed by the bounded `RawPacketPool` (cap 64), keeping subtitles & backpressure intact.
                 let audio_only_ahead = sess.video_track_id.is_none()
                     && sess.external_audio.is_none()
                     && sess.last_demuxed_audio_pts_ms.is_some_and(|last_pts| {
                         let effective_last = (last_pts as i64 + audio_delay_ms).max(0) as f64;
                         effective_last > clock.current_pts(Instant::now()) + 500.0
                     });
+                let total_pending_video =
+                    sess.pending_video_packets.len() + sess.pending_raw_video_packets.len();
                 let mut stream_dropped_reason: Option<String> = None;
                 if !sess.eof_reached
                     && !audio_only_ahead
-                    && sess.pending_video_packets.len() < 64
+                    && total_pending_video < 64
                     && sess.unsent_video_packet.is_none()
+                    && sess.unsent_raw_video_packet.is_none()
                     && video_decoded_this_iter < MAX_VIDEO_DECODE_PER_ITER
                 {
                     let mut packets_read = 0;
                     while packets_read < 32 && video_decoded_this_iter < MAX_VIDEO_DECODE_PER_ITER {
-                        match sess.demuxer.read_packet() {
-                            Ok(Some(packet)) => {
+                        let mut raw_pkt = sess.raw_packet_pool.acquire();
+                        match sess.demuxer.read_raw_packet_into(&mut raw_pkt) {
+                            Ok(Some(meta)) => {
                                 packets_read += 1;
                                 did_work = true;
-                                let pkt_pts_ms = packet.pts_ms;
+                                let pkt_pts_ms = meta.pts_ms;
 
-                                if Some(packet.track_id) == sess.video_track_id {
-                                    let pkt_dts = packet.dts_ms.unwrap_or(packet.pts_ms);
+                                if Some(meta.track_id) == sess.video_track_id {
+                                    let pkt_dts = meta.dts_ms.unwrap_or(meta.pts_ms);
                                     sess.last_demuxed_video_dts = Some(pkt_dts);
                                     if sess.pending_video_packets.is_empty()
+                                        && sess.pending_raw_video_packets.is_empty()
                                         && !video_sink.has_overflow()
                                         && sess.unsent_video_packet.is_none()
+                                        && sess.unsent_raw_video_packet.is_none()
                                     {
                                         if let Some(ref mut vdec) = sess.video_decoder {
                                             let active_sub = sess
                                                 .selected_subtitle_track_index
                                                 .and_then(|idx| sess.available_subtitle_tracks.get(idx));
-                                            feed_video_packet_with_backpressure(
-                                                packet,
+                                            feed_raw_video_packet_with_backpressure(
+                                                raw_pkt,
+                                                meta,
                                                 vdec,
                                                 &sess.rgba_pool,
                                                 &sess.planar_pool,
-                                                &mut sess.unsent_video_packet,
+                                                &mut sess.raw_packet_pool,
+                                                &mut sess.unsent_raw_video_packet,
                                                 active_sub,
                                                 subtitle_delay_ms,
                                                 current_gen,
@@ -8469,16 +9043,25 @@ fn run_playback_worker_core(
                                                 &mut pts_hist,
                                             );
                                             video_decoded_this_iter += 1;
+                                        } else {
+                                            sess.raw_packet_pool.release(raw_pkt);
                                         }
                                     } else {
-                                        sess.pending_video_packets.push_back(packet);
+                                        sess.pending_raw_video_packets.push_back((raw_pkt, meta));
                                     }
                                 } else if sess.external_audio.is_none()
-                                    && Some(packet.track_id) == sess.audio_track_id
+                                    && Some(meta.track_id) == sess.audio_track_id
                                 {
-                                    sess.last_demuxed_audio_pts_ms = Some(packet.pts_ms);
+                                    sess.last_demuxed_audio_pts_ms = Some(meta.pts_ms);
                                     if let Some(ref mut adec) = sess.audio_decoder {
-                                        if let Ok(pcm_frames) = decode_audio_packet(adec, &packet) {
+                                        if let Ok(pcm_frames) = adec
+                                            .decode_raw_packet_us_with_gapless(
+                                                &raw_pkt,
+                                                Some(meta.pts_us),
+                                                meta.skip_samples,
+                                                meta.discard_padding,
+                                            )
+                                        {
                                             for pcm in pcm_frames {
                                                 if !pcm.samples.is_empty() {
                                                     if pcm.sample_rate > 0
@@ -8506,18 +9089,24 @@ fn run_playback_worker_core(
                                             }
                                         }
                                     }
+                                    sess.raw_packet_pool.release(raw_pkt);
                                 } else if let Some(entry) =
-                                    sess.subtitle_decoders.get_mut(&packet.track_id)
+                                    sess.subtitle_decoders.get_mut(&meta.track_id)
                                 {
-                                    process_embedded_subtitle_packet(
-                                        entry,
-                                        &packet.data,
-                                        packet.pts_ms,
-                                        packet.duration_ms.unwrap_or(3000),
-                                        &mut sess.available_subtitle_tracks,
-                                        sess.selected_subtitle_track_index,
-                                        Some(&event_tx),
-                                    );
+                                    if let Some(data) = raw_pkt.data() {
+                                        process_embedded_subtitle_packet(
+                                            entry,
+                                            data,
+                                            meta.pts_ms,
+                                            meta.duration_ms.unwrap_or(3000),
+                                            &mut sess.available_subtitle_tracks,
+                                            sess.selected_subtitle_track_index,
+                                            Some(&event_tx),
+                                        );
+                                    }
+                                    sess.raw_packet_pool.release(raw_pkt);
+                                } else {
+                                    sess.raw_packet_pool.release(raw_pkt);
                                 }
 
                                 if sess.video_track_id.is_none() {
@@ -8529,13 +9118,17 @@ fn run_playback_worker_core(
                                     }
                                 }
 
-                                if sess.pending_video_packets.len() >= 64
+                                if sess.pending_video_packets.len()
+                                    + sess.pending_raw_video_packets.len()
+                                    >= 64
                                     || sess.unsent_video_packet.is_some()
+                                    || sess.unsent_raw_video_packet.is_some()
                                 {
                                     break;
                                 }
                             }
                             Ok(None) => {
+                                sess.raw_packet_pool.release(raw_pkt);
                                 if sess.is_live_stream
                                     && !stream_cancel_flag.load(Ordering::Acquire)
                                     && !ui_stream_cancel.load(Ordering::Acquire)
@@ -8644,6 +9237,7 @@ fn run_playback_worker_core(
                                 break;
                             }
                             Err(err) => {
+                                sess.raw_packet_pool.release(raw_pkt);
                                 if sess.is_network_stream
                                     && !stream_cancel_flag.load(Ordering::Acquire)
                                     && !ui_stream_cancel.load(Ordering::Acquire)
@@ -8929,6 +9523,9 @@ fn run_playback_worker_core(
                     }
                 }
 
+                // Advance reliable ControlAck retransmissions on HostServer.
+                server.tick_control_retransmits();
+
                 // Drain bidirectional PeerControl commands sent by clients (gated by DJ / host lock)
                 let peer_controls = server.poll_peer_controls();
                 for (addr, ctrl) in peer_controls {
@@ -9023,6 +9620,13 @@ fn run_playback_worker_core(
                                 gate_blocked = false;
                                 let cur_pts = clock.current_pts(ctrl_now).max(0.0) as u64;
                                 if server.clients().is_empty() {
+                                    resync_embedded_audio_if_needed(
+                                        &mut session,
+                                        cur_pts,
+                                        &audio_tx,
+                                        current_audio_generation,
+                                        audio_delay_ms,
+                                    );
                                     clock.set_state(ctrl_now, PlaybackState::Playing);
                                     let _ = audio_tx.send(AudioWorkerCommand::Resume);
                                     server.set_media_state(cur_pts, speed, false);
@@ -9065,9 +9669,16 @@ fn run_playback_worker_core(
                         *barrier_committed = false;
                         let _ = server.check_scheduled_unpause();
                         let unpause_now = Instant::now();
+                        let current_pts = clock.current_pts(unpause_now).max(0.0) as u64;
+                        resync_embedded_audio_if_needed(
+                            &mut session,
+                            current_pts,
+                            &audio_tx,
+                            current_audio_generation,
+                            audio_delay_ms,
+                        );
                         clock.set_state(unpause_now, PlaybackState::Playing);
                         let _ = audio_tx.send(AudioWorkerCommand::Resume);
-                        let current_pts = clock.current_pts(unpause_now).max(0.0) as u64;
                         server.set_media_state(current_pts, speed, false);
                         broadcast_host_room_state(server, room_sequence);
                         did_work = true;
@@ -9237,7 +9848,8 @@ fn run_playback_worker_core(
                     }
                 }
 
-                // Periodic room state broadcast (~4 Hz) when not mid-barrier commit
+                // Periodic room state broadcast (~4 Hz); suppressed while barrier unpause is
+                // pending (including `pending_commit_unpause_ms.is_some() && !*barrier_committed`).
                 if pending_commit_unpause_ms.is_none()
                     && now.duration_since(*last_state_broadcast) >= Duration::from_millis(250)
                 {
@@ -9358,10 +9970,11 @@ fn run_playback_worker_core(
                 initial_sync_locked,
                 last_pll_update,
             } => {
-                // Poll incoming UDP datagrams
+                // Poll incoming UDP datagrams and advance reliable ControlAck retransmissions.
                 while let Ok(Some(_)) = client.poll_and_process() {
                     did_work = true;
                 }
+                client.tick_control_retransmits_at(Instant::now());
 
                 // Drain departed peers reported by host Bye/RoomState
                 let _ = client.poll_departed_peers();
@@ -9541,6 +10154,16 @@ fn run_playback_worker_core(
                         ConnectionEvent::StateChanged(ClientConnectionState::Reconnecting {
                             attempt,
                         }) => {
+                            if let Some(ref mut racer) = direct_relay_racer {
+                                if !client.is_relay_active() {
+                                    let kind = if client.host_addr().is_ipv6() {
+                                        PathKind::DirectV6
+                                    } else {
+                                        PathKind::DirectV4
+                                    };
+                                    racer.record_miss(kind);
+                                }
+                            }
                             speed = 1.0;
                             clock.reanchor(now_conn, speed);
                             let _ = audio_tx.send(AudioWorkerCommand::SetSpeed(speed));
@@ -10012,9 +10635,10 @@ fn run_playback_worker_core(
                                     }
                                 }
                             } else if promo.relay_addr_raw.is_some() {
-                                schedule_relay_configuration(
+                                let _ = schedule_relay_configuration(
                                     promo.relay_addr_raw.as_deref(),
                                     &room_for_relay,
+                                    active_relay_secret.as_deref(),
                                     &nat_mux,
                                     &party_role,
                                     &mut relay_dns_gen,
@@ -10023,6 +10647,7 @@ fn run_playback_worker_core(
                                     &mut last_relay_register_sent,
                                 );
                             }
+                            direct_relay_racer = None;
                             gate_blocked = false;
                             auto_paused_for_buffering = false;
                             if last_sent_barrier_active || !last_sent_buffering_peers.is_empty() {
@@ -10115,6 +10740,8 @@ fn run_playback_worker_core(
                     pending_relay_addr = None;
                     active_relay_addr = None;
                     active_relay_room = None;
+                    active_relay_secret = None;
+                    direct_relay_racer = None;
                     cached_shared_playlist = None;
                     last_announced_poll_state = None;
                     relay_dns_gen = relay_dns_gen.wrapping_add(1);
@@ -10482,6 +11109,44 @@ fn run_playback_worker_core(
                     }
                 }
 
+                // Drive DirectRelayRacer failover / direct-upgrade steering when both direct and
+                // relay candidates are configured for this client session.
+                if let Some(ref mut racer) = direct_relay_racer {
+                    if client.ntp_accepted_count() > 0 {
+                        let rtt = client.median_rtt_ms();
+                        let kind = if client.is_relay_active() {
+                            PathKind::Relay
+                        } else if client.host_addr().is_ipv6() {
+                            PathKind::DirectV6
+                        } else {
+                            PathKind::DirectV4
+                        };
+                        let _ = racer.record_rtt(kind, rtt, now);
+                    }
+                    match racer.tick(now) {
+                        RacerAction::FallbackToRelay => {
+                            if !client.is_relay_active()
+                                && nat_mux.as_ref().and_then(|m| m.relay()).is_some()
+                            {
+                                client.set_relay_active(true);
+                                if let Some(mux) = nat_mux.as_ref() {
+                                    let _ = mux.send_relay_register();
+                                    last_relay_register_sent = now;
+                                }
+                            }
+                        }
+                        RacerAction::ProbeDirect { .. } => {
+                            let _ = client.send_ntp_probe();
+                        }
+                        RacerAction::UseDirect { .. } => {
+                            if client.is_relay_active() {
+                                client.set_relay_active(false);
+                            }
+                        }
+                        RacerAction::None => {}
+                    }
+                }
+
                 // Member list update (immediate on peer status arrival/change, otherwise ~2 Hz)
                 let current_peer_count = client.peer_statuses().len();
                 if current_peer_count != *last_peer_count
@@ -10617,7 +11282,9 @@ fn run_playback_worker_core(
                             s.video_track_id.is_some(),
                             video_sink.is_empty()
                                 && s.pending_video_packets.is_empty()
-                                && s.unsent_video_packet.is_none(),
+                                && s.unsent_video_packet.is_none()
+                                && s.pending_raw_video_packets.is_empty()
+                                && s.unsent_raw_video_packet.is_none(),
                             audio_drained,
                             s.is_live_stream,
                         )
@@ -10681,34 +11348,173 @@ fn run_playback_worker_core(
                             current_pts_ms.max(0.0) as u64
                         };
                         if is_playing {
-                            auto_paused_for_buffering = false;
-                            clock.seek_to(eof_pos_ms as f64, now);
-                            clock.set_state(now, PlaybackState::Paused);
-                            let _ = audio_tx.send(AudioWorkerCommand::Pause);
-                            is_playing = false;
-                            let eof_mem = current_file_memory(
-                                &session,
-                                audio_delay_ms,
-                                subtitle_delay_ms,
-                                &current_aspect,
-                            );
-                            resume_tracker.on_stop(
-                                eof_pos_ms,
-                                &eof_mem,
-                                true,
-                                worker_start.elapsed().as_millis() as u64,
-                            );
-                            if !is_party_client {
-                                let _ = event_tx.send(UiEvent::PlaybackEofReached);
-                            }
-                            if let WatchPartyRole::Host {
-                                server,
-                                room_sequence,
-                                ..
-                            } = &mut party_role
-                            {
-                                server.set_media_state(eof_pos_ms, 1.0, true);
-                                broadcast_host_room_state(server, room_sequence);
+                            // Attempt seamless solo gapless transition if a preloaded next track is
+                            // ready and its audio `(sample_rate, channels)` matches the current track:
+                            // swap `session` in-place WITHOUT `AudioWorkerCommand::Reset` or CPAL flush.
+                            let cur_fmt = session
+                                .as_ref()
+                                .and_then(|s| s.expected_audio_output_format())
+                                .or_else(|| {
+                                    (last_audio_format.0 > 0 && last_audio_format.1 > 0)
+                                        .then_some(last_audio_format)
+                                });
+                            let can_gapless = matches!(party_role, WatchPartyRole::None)
+                                && preload_state.ready.as_ref().is_some_and(|pre| {
+                                    audio_formats_match_for_gapless(cur_fmt, pre.audio_format)
+                                });
+
+                            if can_gapless {
+                                if let Some(ReadyPreloadSession {
+                                    path: next_path,
+                                    session: mut next_sess,
+                                    audio_format: next_fmt,
+                                }) = preload_state.ready.take()
+                                {
+                                    preload_state.requested_path = None;
+                                    let eof_mem = current_file_memory(
+                                        &session,
+                                        audio_delay_ms,
+                                        subtitle_delay_ms,
+                                        &current_aspect,
+                                    );
+                                    resume_tracker.on_stop(
+                                        eof_pos_ms,
+                                        &eof_mem,
+                                        true,
+                                        worker_start.elapsed().as_millis() as u64,
+                                    );
+
+                                    let next_dur_ms = next_sess.duration_ms;
+                                    let next_title = next_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("media")
+                                        .to_string();
+                                    let next_size = std::fs::metadata(&next_path)
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let next_hash =
+                                        MediaFingerprint::compute(&next_path, next_dur_ms)
+                                            .map(|fp| fp.hash)
+                                            .unwrap_or([0u8; 32]);
+                                    if let Some(fmt) = next_fmt {
+                                        last_audio_format = fmt;
+                                    }
+
+                                    current_file_path = Some(next_path.clone());
+                                    current_file_name = Some(next_title.clone());
+                                    current_file_size = next_size;
+                                    current_media_hash = next_hash;
+                                    current_file_key = FileKey::from_path(&next_path).ok();
+                                    pts_hist.clear();
+                                    video_ring_starved_since = None;
+                                    is_video_buffering = false;
+                                    auto_paused_for_buffering = false;
+                                    last_emitted_secondary_cues.clear();
+                                    video_sink.clear_overflow();
+                                    video_sink.clear_bitmap_subtitle(&event_tx);
+
+                                    let audio_tracks_info: Vec<String> = next_sess
+                                        .available_audio_tracks
+                                        .iter()
+                                        .map(format_track_info)
+                                        .collect();
+                                    let subtitle_tracks_info: Vec<String> = next_sess
+                                        .available_subtitle_tracks
+                                        .iter()
+                                        .map(|t| t.display_label())
+                                        .collect();
+                                    let ui_subtitle_tracks = to_ui_subtitle_tracks(
+                                        &next_sess.available_subtitle_tracks,
+                                    );
+                                    let audio_items: Vec<
+                                        syncverse_ui::gui::dialogs::AudioTrackItem,
+                                    > = next_sess
+                                        .available_audio_tracks
+                                        .iter()
+                                        .map(|t| syncverse_ui::gui::dialogs::AudioTrackItem {
+                                            id: t.track_id,
+                                            title: t
+                                                .title
+                                                .clone()
+                                                .unwrap_or_else(|| format!("Track {}", t.track_id)),
+                                            language: t.language.clone(),
+                                            codec: t.codec_id.clone(),
+                                            channels: t.channels,
+                                            sample_rate: t.sample_rate,
+                                        })
+                                        .collect();
+                                    let _ = event_tx.send(UiEvent::TracksDiscovered {
+                                        audio_tracks: audio_tracks_info,
+                                        subtitle_tracks: subtitle_tracks_info,
+                                    });
+                                    let _ = event_tx.send(UiEvent::AudioDataDiscovered(audio_items));
+                                    let _ = event_tx.send(UiEvent::VideoMetadataDiscovered(
+                                        next_sess.video_metadata.clone(),
+                                    ));
+                                    let _ = event_tx
+                                        .send(UiEvent::SubtitleDataDiscovered(ui_subtitle_tracks));
+                                    let _ = event_tx
+                                        .send(UiEvent::ChaptersDiscovered(next_sess.chapters.clone()));
+                                    let cover_art = next_sess
+                                        .demuxer
+                                        .attached_pic()
+                                        .map(Arc::<[u8]>::from);
+                                    let _ = event_tx.send(UiEvent::CoverArtDiscovered(cover_art));
+                                    let _ = event_tx.send(UiEvent::BookmarksUpdated(
+                                        chat_store.bookmarks_for_media(current_media_hash),
+                                    ));
+                                    let _ = audio_tx.send(AudioWorkerCommand::SetReplayGain(
+                                        next_sess.active_audio_replay_gain(replay_gain_mode),
+                                    ));
+                                    media_is_audio_only = next_sess.video_decoder.is_none()
+                                        && next_sess.audio_track_id.is_some();
+                                    let _ = audio_tx.send(AudioWorkerCommand::SetVisualizerEnabled(
+                                        user_visualizer_enabled || media_is_audio_only,
+                                    ));
+
+                                    // Smoothly re-anchor MasterClock at 0 ms without flushing CPAL.
+                                    next_sess.embedded_audio_needs_resync = false;
+                                    session = Some(next_sess);
+                                    clock.seek_to(0.0, now);
+                                    clock.set_state(now, PlaybackState::Playing);
+                                    current_pts_ms = 0.0;
+                                    let _ = event_tx.send(UiEvent::GaplessTrackTransitioned {
+                                        path: next_path,
+                                        duration_ms: next_dur_ms,
+                                        title: next_title,
+                                    });
+                                }
+                            } else {
+                                auto_paused_for_buffering = false;
+                                clock.seek_to(eof_pos_ms as f64, now);
+                                clock.set_state(now, PlaybackState::Paused);
+                                let _ = audio_tx.send(AudioWorkerCommand::Pause);
+                                is_playing = false;
+                                let eof_mem = current_file_memory(
+                                    &session,
+                                    audio_delay_ms,
+                                    subtitle_delay_ms,
+                                    &current_aspect,
+                                );
+                                resume_tracker.on_stop(
+                                    eof_pos_ms,
+                                    &eof_mem,
+                                    true,
+                                    worker_start.elapsed().as_millis() as u64,
+                                );
+                                if !is_party_client {
+                                    let _ = event_tx.send(UiEvent::PlaybackEofReached);
+                                }
+                                if let WatchPartyRole::Host {
+                                    server,
+                                    room_sequence,
+                                    ..
+                                } = &mut party_role
+                                {
+                                    server.set_media_state(eof_pos_ms, 1.0, true);
+                                    broadcast_host_room_state(server, room_sequence);
+                                }
                             }
                         }
                     }
