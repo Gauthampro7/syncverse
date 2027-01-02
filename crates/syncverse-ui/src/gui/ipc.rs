@@ -169,29 +169,82 @@ fn encode_paths_payload(paths: &[PathBuf]) -> String {
     payload
 }
 
-/// Parses a loopback TCP port number from a port lockfile (tolerating UTF-8 BOM and CRLF).
-#[cfg(any(windows, test))]
-fn read_port_from_lockfile(port_file: &Path) -> Option<u16> {
+/// Generates a 32-character lowercase hexadecimal (128-bit) per-session authentication nonce
+/// using zero external crates and zero `unsafe` code.
+pub fn generate_session_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let s1 = RandomState::new();
+    let s2 = RandomState::new();
+    let hi = s1.hash_one((nanos, pid, seq));
+    let lo = s2.hash_one((seq.wrapping_mul(0x9e37_79b9_7f4a_7c15), pid, nanos ^ u128::from(hi)));
+    format!("{hi:016x}{lo:016x}")
+}
+
+/// Performs a constant-time byte-slice equality comparison to avoid timing side channels
+/// when validating per-session IPC authentication nonces.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Parses a `<port>\t<nonce>` entry from a Windows IPC port lockfile (tolerating UTF-8 BOM and CRLF).
+pub fn read_port_and_nonce_from_lockfile(port_file: &Path) -> Option<(u16, String)> {
     let contents = std::fs::read_to_string(port_file).ok()?;
     let trimmed = contents
         .strip_prefix('\u{feff}')
         .unwrap_or(&contents)
         .trim();
-    let port: u16 = trimmed.parse().ok()?;
+    let (port_str, nonce_str) = trimmed.split_once('\t')?;
+    let port: u16 = port_str.trim().parse().ok()?;
+    let nonce = nonce_str.trim();
+    if port == 0 || nonce.is_empty() {
+        return None;
+    }
+    Some((port, nonce.to_string()))
+}
+
+/// Parses a loopback TCP port number from a port lockfile (tolerating `<port>\t<nonce>`, UTF-8 BOM, and CRLF).
+pub fn read_port_from_lockfile(port_file: &Path) -> Option<u16> {
+    let contents = std::fs::read_to_string(port_file).ok()?;
+    let trimmed = contents
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&contents)
+        .trim();
+    let port_str = trimmed.split('\t').next().unwrap_or(trimmed).trim();
+    let port: u16 = port_str.parse().ok()?;
     if port == 0 { None } else { Some(port) }
 }
 
-/// Connects to `127.0.0.1:<port>` from `port_file` and forwards newline-delimited UTF-8 paths.
+/// Connects to `127.0.0.1:<port>` from `port_file`, transmits the per-session authentication
+/// `<nonce>\n` header, and forwards newline-delimited UTF-8 paths.
 ///
 /// Enforces bounded connect, read, and write timeouts so a hung peer can never freeze startup,
 /// and half-closes the write side (`Shutdown::Write`) for a clean Winsock TCP FIN handoff.
-#[cfg(any(windows, test))]
-fn try_forward_via_port_file(port_file: &Path, paths: &[PathBuf]) -> bool {
+pub fn try_forward_via_port_file(port_file: &Path, paths: &[PathBuf]) -> bool {
     use std::io::Write;
     use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::time::Duration;
 
-    let Some(port) = read_port_from_lockfile(port_file) else {
+    let Some((port, nonce)) = read_port_and_nonce_from_lockfile(port_file) else {
         return false;
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -202,22 +255,22 @@ fn try_forward_via_port_file(port_file: &Path, paths: &[PathBuf]) -> bool {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
     let payload = encode_paths_payload(paths);
-    if payload.is_empty() {
-        let _ = stream.shutdown(Shutdown::Both);
-        return true;
-    }
+    let mut wire = String::with_capacity(nonce.len() + 1 + payload.len());
+    wire.push_str(&nonce);
+    wire.push('\n');
+    wire.push_str(&payload);
 
-    let ok = stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok();
+    let ok = stream.write_all(wire.as_bytes()).is_ok() && stream.flush().is_ok();
     let _ = stream.shutdown(Shutdown::Write);
     ok
 }
 
-/// Binds a non-blocking `127.0.0.1:0` loopback TCP listener and records its port atomically
-/// in `socket_path`, recovering stale/corrupt port files and detecting live instances.
-#[cfg(any(windows, test))]
-fn bind_port_file_listener(
+/// Binds a non-blocking `127.0.0.1:0` loopback TCP listener, generates a per-session
+/// 128-bit authentication nonce, and records `<port>\t<nonce>` atomically in `socket_path`,
+/// recovering stale/corrupt port files and detecting live instances.
+pub fn bind_port_file_listener(
     socket_path: &Path,
-) -> Result<(std::net::TcpListener, u16), IpcError> {
+) -> Result<(std::net::TcpListener, u16, String), IpcError> {
     use std::io::ErrorKind;
     use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
     use std::time::Duration;
@@ -249,7 +302,9 @@ fn bind_port_file_listener(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
-    syncverse_common::atomic_write(socket_path, port.to_string().as_bytes()).map_err(|err| {
+    let nonce = generate_session_nonce();
+    let lockfile_body = format!("{port}\t{nonce}");
+    syncverse_common::atomic_write(socket_path, lockfile_body.as_bytes()).map_err(|err| {
         match err {
             syncverse_common::UserDataError::Io { source, .. } => IpcError::Io(source),
             syncverse_common::UserDataError::NoDirectory => IpcError::Io(std::io::Error::new(
@@ -258,13 +313,15 @@ fn bind_port_file_listener(
             )),
         }
     })?;
-    Ok((listener, port))
+    Ok((listener, port, nonce))
 }
 
-/// Polls all pending non-blocking TCP connections on `listener` with bounded read/write timeouts.
-#[cfg(any(windows, test))]
-fn poll_tcp_listener(listener: &std::net::TcpListener) -> Vec<PathBuf> {
-    use std::io::ErrorKind;
+/// Polls all pending non-blocking TCP connections on `listener` with bounded read/write timeouts,
+/// requiring the first line of each connection to match `expected_nonce` in constant time.
+///
+/// Unauthenticated connections (missing or mismatched nonce) are silently dropped with 0 paths returned.
+pub fn poll_tcp_listener(listener: &std::net::TcpListener, expected_nonce: &str) -> Vec<PathBuf> {
+    use std::io::{BufRead, ErrorKind};
     use std::time::Duration;
 
     let mut received = Vec::new();
@@ -274,7 +331,19 @@ fn poll_tcp_listener(listener: &std::net::TcpListener) -> Vec<PathBuf> {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-                received.extend(read_bounded_paths(stream));
+
+                let limited = stream.take(MAX_IPC_TOTAL_BYTES as u64);
+                let mut reader = std::io::BufReader::new(limited);
+                let mut auth_line = String::new();
+                match reader.read_line(&mut auth_line) {
+                    Ok(n) if n > 0 && auth_line.len() <= MAX_IPC_LINE_BYTES => {
+                        let provided = auth_line.trim_end_matches(['\r', '\n']);
+                        if constant_time_eq(provided.as_bytes(), expected_nonce.as_bytes()) {
+                            received.extend(read_bounded_paths(reader));
+                        }
+                    }
+                    _ => {}
+                }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => break,
             Err(_) => break,
@@ -327,6 +396,8 @@ pub struct SingleInstanceServer {
     listener: std::net::TcpListener,
     #[cfg(windows)]
     bound_port: u16,
+    #[cfg(windows)]
+    nonce: String,
 }
 
 impl SingleInstanceServer {
@@ -370,14 +441,15 @@ impl SingleInstanceServer {
     }
 
     /// Binds a new non-blocking loopback TCP single-instance server on Windows and writes
-    /// its ephemeral port atomically to `socket_path` (`ipc.port`).
+    /// its ephemeral port and session nonce atomically to `socket_path` (`ipc.port`).
     #[cfg(windows)]
     pub fn bind_at(socket_path: PathBuf) -> Result<Self, IpcError> {
-        let (listener, bound_port) = bind_port_file_listener(&socket_path)?;
+        let (listener, bound_port, nonce) = bind_port_file_listener(&socket_path)?;
         Ok(Self {
             socket_path,
             listener,
             bound_port,
+            nonce,
         })
     }
 
@@ -419,7 +491,7 @@ impl SingleInstanceServer {
     /// Polls all pending non-blocking loopback TCP connections on Windows.
     #[cfg(windows)]
     pub fn poll_incoming_paths(&self) -> Vec<PathBuf> {
-        poll_tcp_listener(&self.listener)
+        poll_tcp_listener(&self.listener, &self.nonce)
     }
 
     /// No-op stub on unsupported platforms (always returns an empty `Vec`).
@@ -626,8 +698,12 @@ mod tests {
         let port_file = temp_socket_path("portfile");
         let _ = std::fs::remove_file(&port_file);
 
-        let (listener, port) = bind_port_file_listener(&port_file).expect("bind port file");
+        let (listener, port, nonce) = bind_port_file_listener(&port_file).expect("bind port file");
         assert_eq!(read_port_from_lockfile(&port_file), Some(port));
+        assert_eq!(
+            read_port_and_nonce_from_lockfile(&port_file),
+            Some((port, nonce.clone()))
+        );
 
         // Windows paths with spaces, parentheses, brackets, UTF-8/CJK, and UNC prefixes.
         let outgoing = vec![
@@ -641,7 +717,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut received = Vec::new();
         while received.is_empty() && std::time::Instant::now() < deadline {
-            received = poll_tcp_listener(&listener);
+            received = poll_tcp_listener(&listener, &nonce);
             if received.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -699,7 +775,7 @@ mod tests {
         ));
 
         // Binding recovers from the stale file and detects a live duplicate.
-        let (_listener, live_port) =
+        let (_listener, live_port, _nonce) =
             bind_port_file_listener(&port_file).expect("must recover stale port file");
         assert_eq!(read_port_from_lockfile(&port_file), Some(live_port));
 
@@ -721,7 +797,7 @@ mod tests {
         let port_file = temp_socket_path("port_hung");
         let _ = std::fs::remove_file(&port_file);
 
-        let (listener, port) = bind_port_file_listener(&port_file).expect("bind port file");
+        let (listener, port, nonce) = bind_port_file_listener(&port_file).expect("bind port file");
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let connected = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
@@ -737,7 +813,7 @@ mod tests {
 
         connected.wait();
         let start = Instant::now();
-        let received = poll_tcp_listener(&listener);
+        let received = poll_tcp_listener(&listener, &nonce);
         let elapsed = start.elapsed();
 
         release.wait();
