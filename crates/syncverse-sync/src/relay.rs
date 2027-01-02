@@ -486,22 +486,32 @@ impl RelayClient {
         }
     }
 
+    /// Resolves `self.relay_addr` to a socket address compatible with `socket`'s address family
+    /// (mapping IPv4 to `[::ffff:a.b.c.d]` when sending over a dual-stack `[::]:port` socket).
+    fn target_for_socket(&self, socket: &UdpSocket) -> SocketAddr {
+        socket
+            .local_addr()
+            .ok()
+            .and_then(|local| crate::stun::map_target_for_local(self.relay_addr, &local))
+            .unwrap_or(self.relay_addr)
+    }
+
     /// Sends a legacy `SVREL1` registration / keep-alive frame to the relay over `socket`.
     pub fn send_register(&self, socket: &UdpSocket) -> Result<usize, RelayError> {
         let frame = self.encode_register();
-        Ok(socket.send_to(&frame, self.relay_addr)?)
+        Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
     }
 
     /// Sends an `SVREL2` registration / keep-alive frame to the relay over `socket`.
     pub fn send_register_v2(&self, socket: &UdpSocket) -> Result<usize, RelayError> {
         let frame = self.encode_register_v2();
-        Ok(socket.send_to(&frame, self.relay_addr)?)
+        Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
     }
 
     /// Sends a legacy `SVREL1` opaque data frame to the relay over `socket`.
     pub fn send_data(&self, socket: &UdpSocket, payload: &[u8]) -> Result<usize, RelayError> {
         let frame = self.encode_data(payload);
-        Ok(socket.send_to(&frame, self.relay_addr)?)
+        Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
     }
 
     /// Sends an `SVREL2` routed opaque data frame targeting `dest_id` (`0` = broadcast) over `socket`.
@@ -512,7 +522,7 @@ impl RelayClient {
         payload: &[u8],
     ) -> Result<usize, RelayError> {
         let frame = self.encode_data_v2(dest_id, payload);
-        Ok(socket.send_to(&frame, self.relay_addr)?)
+        Ok(socket.send_to(&frame, self.target_for_socket(socket))?)
     }
 }
 

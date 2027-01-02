@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        2.0.0
+Version:        2.0.1
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Sat Jan 02 2027 Gautham - 2.0.1-1
+- v2.0.1 patch release: true cross-platform dual-stack UDP sockets (IPV6_V6ONLY=false via socket2) fixing Windows IPv4 hosting/relay interoperability, dual-stack NatMux hole-punching & RelayClient IPv4-mapped addressing, and Windows Winsock SO_RCVTIMEO test hardening
+
 * Wed Dec 30 2026 Gautham - 2.0.0-1
 - v2.0.0 release: deep forensic edge-case hardening across audio/streaming reliability, SVREL2 watch-party relay security, GPU/P010LE/histogram/subtitle accuracy, UI/input/settings persistence, OS integration (syncverse:// & playlist associations), and Win32/Linux IPC hardening
 

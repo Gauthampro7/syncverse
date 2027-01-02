@@ -514,23 +514,24 @@ impl NatMux {
         let mut value = [0u8; 8];
         value.copy_from_slice(&data[9..]);
         let value = u64::from_be_bytes(value);
+        let norm_from = normalize_mapped_addr(from);
         let mut state = self.inner.state();
-        if !state.allowed.contains(&from) {
+        if !state.allowed.contains(&norm_from) {
             return;
         }
         match kind {
             KIND_PROBE => {
-                if let Some(wait) = state.punch.get_mut(&from) {
+                if let Some(wait) = state.punch.get_mut(&norm_from) {
                     wait.peer_probes_received = wait.peer_probes_received.saturating_add(1);
                 }
-                // Reply from the same socket so the ack leaves through the punched mapping.
+                // Reply to raw `from` so the address family matches the bound socket (e.g. `[::ffff:...]`).
                 let _ = self
                     .inner
                     .socket
                     .send_to(&punch_datagram(KIND_ACK, value), from);
             }
             KIND_ACK => {
-                if let Some(wait) = state.punch.get(&from) {
+                if let Some(wait) = state.punch.get(&norm_from) {
                     if wait.nonce == value {
                         let _ = wait.tx.send(());
                     }
@@ -542,12 +543,12 @@ impl NatMux {
 
     /// Lets the mux answer punch probes coming from `peer` (also done by [`NatMux::punch`]).
     pub fn allow_peer(&self, peer: SocketAddr) {
-        self.inner.state().allowed.insert(peer);
+        self.inner.state().allowed.insert(normalize_mapped_addr(peer));
     }
 
     /// Stops answering probes from `peer`.
     pub fn forget_peer(&self, peer: SocketAddr) {
-        self.inner.state().allowed.remove(&peer);
+        self.inner.state().allowed.remove(&normalize_mapped_addr(peer));
     }
 
     /// Sends one Binding request to `server` from the room socket and waits for the answer.
@@ -759,13 +760,21 @@ impl NatMux {
         peer: SocketAddr,
         cfg: &PunchConfig,
     ) -> (PunchOutcome, PunchDiagnostics) {
+        let norm_peer = normalize_mapped_addr(peer);
+        let target = self
+            .inner
+            .socket
+            .local_addr()
+            .ok()
+            .and_then(|local| map_target_for_local(norm_peer, &local))
+            .unwrap_or(peer);
         let nonce = random_u64();
         let (tx, rx) = mpsc::channel();
         {
             let mut state = self.inner.state();
-            state.allowed.insert(peer);
+            state.allowed.insert(norm_peer);
             state.punch.insert(
-                peer,
+                norm_peer,
                 PunchWait {
                     nonce,
                     tx,
@@ -779,7 +788,7 @@ impl NatMux {
         let mut probes_sent = 0u32;
         while Instant::now() < deadline {
             // Send errors (e.g. ICMP unreachable echoes) are expected while the peer is not ready.
-            let _ = self.inner.socket.send_to(&probe, peer);
+            let _ = self.inner.socket.send_to(&probe, target);
             probes_sent = probes_sent.saturating_add(1);
             if rx.recv_timeout(cfg.interval).is_ok() {
                 outcome = PunchOutcome::Established(peer);
@@ -790,7 +799,7 @@ impl NatMux {
             let mut state = self.inner.state();
             let received = state
                 .punch
-                .remove(&peer)
+                .remove(&norm_peer)
                 .map(|w| w.peer_probes_received)
                 .unwrap_or(0);
             state.last_punch_diagnostics = Some(PunchDiagnostics {

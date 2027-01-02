@@ -88,14 +88,23 @@ const MAX_DATAGRAMS_PER_POLL: usize = 4096;
 /// Upper bound of remembered auth-failed Hello senders awaiting a reject reply.
 const MAX_PENDING_REJECTS: usize = 64;
 
-/// Binds a UDP socket on `[::]:port` (dual-stack on platforms where `IPV6_V6ONLY` defaults
-/// to `false`, such as Linux), falling back cleanly to `0.0.0.0:port` on IPv4-only systems.
+/// Binds a true dual-stack UDP socket on `[::]:port` (`IPV6_V6ONLY = false` on every OS,
+/// including Windows where Winsock defaults to `IPV6_V6ONLY = true` and Linux hosts with
+/// `net.ipv6.bindv6only = 1`), falling back cleanly to `0.0.0.0:port` on IPv4-only systems.
 pub fn bind_dual_stack_udp(port: u16) -> std::io::Result<UdpSocket> {
-    let v6_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-    match UdpSocket::bind(v6_addr) {
-        Ok(socket) => Ok(socket),
-        Err(_) => UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
+    if let Ok(sock) = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) {
+        if sock.set_only_v6(false).is_ok() {
+            let v6_addr = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+            if sock.bind(&socket2::SockAddr::from(v6_addr)).is_ok() {
+                return Ok(UdpSocket::from(sock));
+            }
+        }
     }
+    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
 }
 
 /// Optional `SVREL1` UDP relay route attached to a [`UdpSyncTransport`].

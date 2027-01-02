@@ -3378,6 +3378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket2"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3434,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-chat"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "syncverse-common",
  "syncverse-sync",
@@ -3443,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-clock"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "syncverse-codecs",
  "thiserror 2.0.21",
@@ -3451,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-codecs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ffmpeg-next",
  "syncverse-common",
@@ -3461,14 +3471,14 @@ dependencies = [
 
 [[package]]
 name = "syncverse-common"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "syncverse-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -3485,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "syncverse-demux"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ffmpeg-next",
  "syncverse-common",
@@ -3494,16 +3504,17 @@ dependencies = [
 
 [[package]]
 name = "syncverse-sync"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ring",
+ "socket2",
  "syncverse-common",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "syncverse-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "eframe",
  "egui",

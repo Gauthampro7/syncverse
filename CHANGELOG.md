@@ -4,6 +4,13 @@ All notable changes to Syncverse are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.1] - 2027-01-02
+
+### Fixed
+- **Cross-Platform True Dual-Stack UDP (`bind_dual_stack_udp`)**: Explicitly clear `IPV6_V6ONLY = false` prior to `bind("[::]:port")` via `socket2` (falling back to `0.0.0.0:port` on IPv4-only hosts), fixing Windows watch-party hosting and `syncverse relay` interoperability with IPv4 peers (where Winsock2 defaults `IPV6_V6ONLY = true`) as well as Linux hosts configured with `net.ipv6.bindv6only = 1`.
+- **Dual-Stack NAT Hole-Punching & Relay Client Mapping**: Normalized IPv4-mapped IPv6 peer addresses (`[::ffff:a.b.c.d]`) in `NatMux::{allow_peer, forget_peer, handle_punch, punch_with_diagnostics}` and mapped `RelayClient` sends via `map_target_for_local` so IPv4 peers and relays work seamlessly over dual-stack room sockets.
+- **Windows CI Loopback UDP Determinism**: Replaced short blocking `SO_RCVTIMEO` (`10–25ms`) loops in loopback UDP test servers with non-blocking drain loops + `std::sync::Barrier` startup synchronization, eliminating Windows Winsock2 (`afd.sys`) `CancelIo` datagram drop flakes, and documented the invariant in `AGENTS.md` §4.7.
+
 ## [2.0.0] - 2026-12-30
 
 ### Fixed

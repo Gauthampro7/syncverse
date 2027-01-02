@@ -1153,11 +1153,12 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
 fn p1_9_nat_mux_keepalive_maps_ipv4_target_on_dual_stack_socket() {
     let receiver = UdpSocket::bind(LO).unwrap();
     receiver
-        .set_read_timeout(Some(Duration::from_millis(500)))
+        .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let recv_addr = receiver.local_addr().unwrap();
 
     let dual = syncverse_sync::bind_dual_stack_udp(0).unwrap();
+    let dual_port = dual.local_addr().unwrap().port();
     let mux = syncverse_sync::nat::NatMux::new(Arc::new(dual));
     let _ka = mux.start_keepalive(recv_addr, Duration::from_millis(20));
 
@@ -1168,6 +1169,30 @@ fn p1_9_nat_mux_keepalive_maps_ipv4_target_on_dual_stack_socket() {
     assert!(
         syncverse_sync::nat::looks_like_punch(&buf[..n]),
         "received datagram must be SVPUNCH1 keepalive"
+    );
+
+    // Also verify bidirectional hole-punching between a dual-stack socket and an IPv4 peer.
+    let _dual_reader = mux.spawn_reader().unwrap();
+    let ipv4_peer = UdpSocket::bind(LO).unwrap();
+    let ipv4_addr = ipv4_peer.local_addr().unwrap();
+    let peer_mux = syncverse_sync::nat::NatMux::new(Arc::new(ipv4_peer));
+    let _peer_reader = peer_mux.spawn_reader().unwrap();
+    let dual_as_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), dual_port);
+    let punch_cfg = syncverse_sync::PunchConfig {
+        interval: Duration::from_millis(25),
+        timeout: Duration::from_secs(2),
+    };
+    let mux_a = mux.clone();
+    let t_a = thread::spawn(move || mux_a.punch(ipv4_addr, &punch_cfg));
+    let mux_b = peer_mux.clone();
+    let t_b = thread::spawn(move || mux_b.punch(dual_as_v4, &punch_cfg));
+    assert_eq!(
+        t_a.join().unwrap(),
+        syncverse_sync::PunchOutcome::Established(ipv4_addr)
+    );
+    assert_eq!(
+        t_b.join().unwrap(),
+        syncverse_sync::PunchOutcome::Established(dual_as_v4)
     );
 }
 

@@ -9,6 +9,7 @@ license.workspace = true
 syncverse-common = { path = "../syncverse-common" }
 thiserror.workspace = true
 ring = "0.17"
+socket2 = "0.6"
 
 [[bench]]
 name = "sync_wire_bench"

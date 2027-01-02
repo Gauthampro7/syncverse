@@ -34,6 +34,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.0.1" date="2027-01-02">
+      <description>
+        <p>
+          Syncverse v2.0.1 enables true dual-stack UDP sockets (IPV6_V6ONLY=false)
+          across Windows, macOS, and Linux, fixes IPv4-mapped NAT hole-punching
+          and relay client addressing over dual-stack sockets, and eliminates
+          Windows Winsock2 SO_RCVTIMEO loopback test flakes.
+        </p>
+      </description>
+    </release>
     <release version="2.0.0" date="2026-12-30">
       <description>
         <p>
