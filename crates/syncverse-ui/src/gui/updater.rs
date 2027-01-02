@@ -19,6 +19,9 @@ const DEFAULT_RELEASES_HTML_URL: &str =
 /// Maximum allowed HTTP response body size when fetching release JSON (1 MiB).
 pub const MAX_UPDATE_RESPONSE_BYTES: usize = 1024 * 1024;
 
+/// Maximum allowed HTTP response body size when fetching a `SHA256SUMS` manifest (64 KiB).
+pub const MAX_CHECKSUMS_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Maximum allowed HTTP error response body size read for diagnostics (4 KiB).
 const MAX_ERROR_RESPONSE_BYTES: usize = 4096;
 
@@ -341,7 +344,7 @@ pub fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<S
             continue;
         }
 
-        if path_basename(file_part) == target {
+        if path_basename(file_part).eq_ignore_ascii_case(target) {
             return Some(hash_part.to_ascii_lowercase());
         }
     }
@@ -420,6 +423,72 @@ pub fn select_platform_download_url(assets: &[(String, String)]) -> Option<Strin
     select_asset_for_os(assets, std::env::consts::OS)
 }
 
+/// Selects the best `SHA256SUMS` manifest URL for the specified target OS name
+/// (`"linux"`, `"windows"`, etc.).
+///
+/// On Linux, prefers `"SHA256SUMS-linux.txt"` and falls back to `"SHA256SUMS.txt"`.
+/// On Windows and other platforms, prefers `"SHA256SUMS.txt"`.
+pub fn select_checksums_url_for_os(assets: &[(String, String)], os: &str) -> Option<String> {
+    if os.eq_ignore_ascii_case("linux") {
+        if let Some((_, url)) = assets
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("SHA256SUMS-linux.txt"))
+        {
+            return Some(url.clone());
+        }
+    }
+    assets
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+        .map(|(_, url)| url.clone())
+}
+
+/// Selects the best `SHA256SUMS` manifest URL for the current host operating system.
+pub fn select_platform_checksums_url(assets: &[(String, String)]) -> Option<String> {
+    select_checksums_url_for_os(assets, std::env::consts::OS)
+}
+
+/// Fetches a `SHA256SUMS` manifest from `checksums_url` (capped at [`MAX_CHECKSUMS_RESPONSE_BYTES`])
+/// and extracts the expected SHA-256 hex digest for the asset referenced by `download_url`.
+///
+/// Degrades cleanly to `None` on network errors, timeouts, oversized responses, or missing entries
+/// so transient checksum fetch failures never break an update check.
+pub fn fetch_expected_sha256(
+    checksums_url: &str,
+    download_url: &str,
+    timeout_secs: u64,
+) -> Option<String> {
+    use std::io::Read;
+
+    let path_only = download_url.split(['?', '#']).next().unwrap_or(download_url);
+    let asset_name = path_basename(path_only);
+    if asset_name.is_empty() {
+        return None;
+    }
+
+    let agent = ureq::builder()
+        .timeout(Duration::from_secs(timeout_secs.clamp(1, 10)))
+        .build();
+    let resp = agent
+        .get(checksums_url)
+        .set("User-Agent", "syncverse-updater")
+        .call()
+        .ok()?;
+
+    let mut body = Vec::new();
+    let read_limit = (MAX_CHECKSUMS_RESPONSE_BYTES + 1) as u64;
+    resp.into_reader()
+        .take(read_limit)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() > MAX_CHECKSUMS_RESPONSE_BYTES {
+        return None;
+    }
+
+    let text = std::str::from_utf8(&body).ok()?;
+    parse_sha256sums_for_asset(text, asset_name)
+}
+
 /// Parses the GitHub release JSON structure, extracts semver, assets, and compares against `current_version`.
 pub fn parse_release_json(
     current_version: &str,
@@ -479,10 +548,7 @@ pub fn parse_release_json(
         .unwrap_or_default();
 
     let download_url = select_platform_download_url(&assets);
-    let checksums_url = assets
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("SHA256SUMS.txt"))
-        .map(|(_, url)| url.clone());
+    let checksums_url = select_platform_checksums_url(&assets);
 
     Ok(Some(UpdateInfo {
         current_version: current_version.to_string(),
@@ -548,7 +614,18 @@ pub fn check_for_updates_at_endpoint(
             }
             let json_body: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| UpdateError::ParseError(e.to_string()))?;
-            parse_release_json(current_version, &json_body)
+            let mut parsed = parse_release_json(current_version, &json_body)?;
+            if let Some(ref mut info) = parsed {
+                if let (Some(ref cs_url), Some(ref dl_url)) =
+                    (&info.checksums_url, &info.download_url)
+                {
+                    if is_allowed_release_url(cs_url) && is_allowed_release_url(dl_url) {
+                        info.expected_sha256 =
+                            fetch_expected_sha256(cs_url, dl_url, timeout_secs.min(5));
+                    }
+                }
+            }
+            Ok(parsed)
         }
         Err(ureq::Error::Status(status, resp)) => {
             if let Some(rate_err) = check_rate_limit(

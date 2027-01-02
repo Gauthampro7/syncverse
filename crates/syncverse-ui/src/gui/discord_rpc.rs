@@ -7,7 +7,7 @@
 //! Disabled by default (opt-in) and strictly non-blocking / fail-silent when Discord
 //! is not running.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -15,6 +15,14 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::time::Duration;
+
+/// Returns the 10 standard Windows named-pipe candidate paths (`\\.\pipe\discord-ipc-0`
+/// through `\\.\pipe\discord-ipc-9`) scanned when connecting to a local Discord client.
+pub fn windows_discord_pipe_candidates() -> Vec<String> {
+    (0..=9u8)
+        .map(|idx| format!(r"\\.\pipe\discord-ipc-{idx}"))
+        .collect()
+}
 
 /// Discord IPC opcode: initial version/client_id handshake.
 pub const OP_HANDSHAKE: u32 = 0;
@@ -149,6 +157,8 @@ pub struct DiscordRichPresence {
     nonce_counter: u64,
     #[cfg(unix)]
     stream: Option<UnixStream>,
+    #[cfg(windows)]
+    pipe: Option<std::fs::File>,
 }
 
 impl Default for DiscordRichPresence {
@@ -166,6 +176,8 @@ impl DiscordRichPresence {
             nonce_counter: 0,
             #[cfg(unix)]
             stream: None,
+            #[cfg(windows)]
+            pipe: None,
         }
     }
 
@@ -210,6 +222,13 @@ impl DiscordRichPresence {
             if let Some(mut stream) = self.stream.take() {
                 let frame = encode_frame(OP_CLOSE, "{}");
                 let _ = stream.write_all(&frame);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(mut pipe) = self.pipe.take() {
+                let frame = encode_frame(OP_CLOSE, "{}");
+                let _ = pipe.write_all(&frame);
             }
         }
     }
@@ -285,7 +304,43 @@ impl DiscordRichPresence {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn ensure_connected(&mut self) -> bool {
+        if self.pipe.is_some() {
+            return true;
+        }
+        let handshake = serialize_handshake(&self.client_id);
+        let frame = encode_frame(OP_HANDSHAKE, &handshake);
+
+        for path in windows_discord_pipe_candidates() {
+            let Ok(mut pipe) = std::fs::OpenOptions::new().read(true).write(true).open(&path)
+            else {
+                continue;
+            };
+            if pipe.write_all(&frame).is_ok() {
+                self.pipe = Some(pipe);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(windows)]
+    fn send_activity(&mut self, activity: Option<&DiscordActivity>) {
+        if !self.ensure_connected() {
+            return;
+        }
+        let nonce = self.next_nonce();
+        let payload = serialize_set_activity(std::process::id(), activity, &nonce);
+        let frame = encode_frame(OP_FRAME, &payload);
+        if let Some(ref mut pipe) = self.pipe {
+            if pipe.write_all(&frame).is_err() {
+                self.pipe = None;
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn send_activity(&mut self, activity: Option<&DiscordActivity>) {
         let _nonce = self.next_nonce();
         let _ = (activity, &self.client_id);

@@ -36,8 +36,19 @@ pub const SUPPORTED_MIME_TYPES: &[&str] = &[
     "application/xspf+xml",
 ];
 
+/// MPRIS2 property-change commands emitted by external D-Bus clients (e.g. `playerctl`, GNOME Shell).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MprisCommand {
+    /// Request to change playback speed ratio (clamped to `[0.25, 3.0]`).
+    SetRate(f64),
+    /// Request to change MPRIS2 loop status (`"None"`, `"Track"`, or `"Playlist"`).
+    SetLoopStatus(String),
+    /// Request to toggle playlist shuffle mode.
+    SetShuffle(bool),
+}
+
 /// Shared playback metadata and state tracked by the MPRIS D-Bus service.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MprisPlaybackState {
     /// Active media title.
     pub title: String,
@@ -53,6 +64,29 @@ pub struct MprisPlaybackState {
     pub art_url: Option<String>,
     /// Optional media artist / creator (`xesam:artist`).
     pub artist: Option<String>,
+    /// Playback speed multiplier (default `1.0`).
+    pub rate: f64,
+    /// MPRIS2 loop status: `"None"`, `"Track"`, or `"Playlist"` (default `"None"`).
+    pub loop_status: String,
+    /// Whether playlist shuffle is enabled (default `false`).
+    pub shuffle: bool,
+}
+
+impl Default for MprisPlaybackState {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            status: String::new(),
+            position_us: 0,
+            duration_us: 0,
+            volume: 0.0,
+            art_url: None,
+            artist: None,
+            rate: 1.0,
+            loop_status: "None".to_string(),
+            shuffle: false,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -79,6 +113,9 @@ mod linux_mpris {
         pub status: Option<String>,
         pub metadata: Option<HashMap<String, Value<'static>>>,
         pub volume: Option<f64>,
+        pub rate: Option<f64>,
+        pub loop_status: Option<String>,
+        pub shuffle: Option<bool>,
     }
 
     /// Builds the MPRIS v2 metadata dictionary with a spec-compliant `ObjectPath` track ID.
@@ -150,12 +187,21 @@ mod linux_mpris {
 
     pub struct MediaPlayer2Player {
         command_tx: Sender<PlayerCommand>,
+        mpris_cmd_tx: Sender<MprisCommand>,
         state: Arc<Mutex<MprisPlaybackState>>,
     }
 
     impl MediaPlayer2Player {
-        pub fn new(command_tx: Sender<PlayerCommand>, state: Arc<Mutex<MprisPlaybackState>>) -> Self {
-            Self { command_tx, state }
+        pub fn new(
+            command_tx: Sender<PlayerCommand>,
+            mpris_cmd_tx: Sender<MprisCommand>,
+            state: Arc<Mutex<MprisPlaybackState>>,
+        ) -> Self {
+            Self {
+                command_tx,
+                mpris_cmd_tx,
+                state,
+            }
         }
     }
 
@@ -209,18 +255,57 @@ mod linux_mpris {
         }
 
         #[zbus(property)]
-        fn loop_status(&self) -> &str {
-            "None"
+        fn loop_status(&self) -> String {
+            self.state
+                .lock()
+                .map(|s| s.loop_status.clone())
+                .unwrap_or_else(|_| "None".to_string())
+        }
+
+        #[zbus(property)]
+        fn set_loop_status(&self, status: String) {
+            let normalized = match status.as_str() {
+                "None" | "Track" | "Playlist" => status,
+                _ => return,
+            };
+            if let Ok(mut st) = self.state.lock() {
+                st.loop_status = normalized.clone();
+            }
+            let _ = self.command_tx.send(PlayerCommand::SetLoop(normalized != "None"));
+            let _ = self
+                .mpris_cmd_tx
+                .send(MprisCommand::SetLoopStatus(normalized));
         }
 
         #[zbus(property)]
         fn rate(&self) -> f64 {
-            1.0
+            self.state.lock().map(|s| s.rate).unwrap_or(1.0)
+        }
+
+        #[zbus(property)]
+        fn set_rate(&self, rate: f64) {
+            if !rate.is_finite() || rate <= 0.0 {
+                return;
+            }
+            let clamped = rate.clamp(0.25, 3.0);
+            if let Ok(mut st) = self.state.lock() {
+                st.rate = clamped;
+            }
+            let _ = self.command_tx.send(PlayerCommand::SetSpeed(clamped));
+            let _ = self.mpris_cmd_tx.send(MprisCommand::SetRate(clamped));
         }
 
         #[zbus(property)]
         fn shuffle(&self) -> bool {
-            false
+            self.state.lock().map(|s| s.shuffle).unwrap_or(false)
+        }
+
+        #[zbus(property)]
+        fn set_shuffle(&self, shuffle: bool) {
+            if let Ok(mut st) = self.state.lock() {
+                st.shuffle = shuffle;
+            }
+            let _ = self.mpris_cmd_tx.send(MprisCommand::SetShuffle(shuffle));
         }
 
         #[zbus(property)]
@@ -294,6 +379,7 @@ pub struct MprisManager {
     state: Arc<Mutex<MprisPlaybackState>>,
     #[cfg(target_os = "linux")]
     notify_tx: Option<Sender<linux_mpris::MprisSignal>>,
+    mpris_cmd_rx: Mutex<std::sync::mpsc::Receiver<MprisCommand>>,
     art_temp_path: Mutex<Option<PathBuf>>,
     _handle: Option<std::thread::JoinHandle<()>>,
     last_title: String,
@@ -301,6 +387,9 @@ pub struct MprisManager {
     last_pos_sec: u64,
     last_dur_ms: u64,
     last_vol_milli: u32,
+    last_rate_milli: u32,
+    last_loop_status: String,
+    last_shuffle: bool,
 }
 
 impl MprisManager {
@@ -314,7 +403,11 @@ impl MprisManager {
             volume: 1.0,
             art_url: None,
             artist: None,
+            rate: 1.0,
+            loop_status: "None".to_string(),
+            shuffle: false,
         }));
+        let (mpris_cmd_tx, mpris_cmd_rx) = std::sync::mpsc::channel::<MprisCommand>();
 
         #[cfg(target_os = "linux")]
         {
@@ -325,7 +418,8 @@ impl MprisManager {
                 .name("syncverse-mpris".to_string())
                 .spawn(move || {
                     let root = linux_mpris::MediaPlayer2Root;
-                    let player = linux_mpris::MediaPlayer2Player::new(command_tx, s_clone);
+                    let player =
+                        linux_mpris::MediaPlayer2Player::new(command_tx, mpris_cmd_tx, s_clone);
 
                     let conn_res = zbus::blocking::connection::Builder::session()
                         .and_then(|b| b.serve_at(linux_mpris::MPRIS_OBJECT_PATH, root))
@@ -373,6 +467,19 @@ impl MprisManager {
                                         changed
                                             .insert("Volume", zbus::zvariant::Value::from(volume));
                                     }
+                                    if let Some(rate) = update.rate {
+                                        changed.insert("Rate", zbus::zvariant::Value::from(rate));
+                                    }
+                                    if let Some(loop_status) = update.loop_status {
+                                        changed.insert(
+                                            "LoopStatus",
+                                            zbus::zvariant::Value::from(loop_status),
+                                        );
+                                    }
+                                    if let Some(shuffle) = update.shuffle {
+                                        changed
+                                            .insert("Shuffle", zbus::zvariant::Value::from(shuffle));
+                                    }
                                     if !changed.is_empty() {
                                         let invalidated: Vec<&str> = Vec::new();
                                         let _ = conn.emit_signal(
@@ -406,6 +513,7 @@ impl MprisManager {
             Self {
                 state,
                 notify_tx: Some(notify_tx),
+                mpris_cmd_rx: Mutex::new(mpris_cmd_rx),
                 art_temp_path: Mutex::new(None),
                 _handle: handle,
                 last_title: String::new(),
@@ -413,14 +521,18 @@ impl MprisManager {
                 last_pos_sec: 0,
                 last_dur_ms: 0,
                 last_vol_milli: 0,
+                last_rate_milli: 1000,
+                last_loop_status: "None".to_string(),
+                last_shuffle: false,
             }
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = command_tx;
+            let _ = (command_tx, mpris_cmd_tx);
             Self {
                 state,
+                mpris_cmd_rx: Mutex::new(mpris_cmd_rx),
                 art_temp_path: Mutex::new(None),
                 _handle: None,
                 last_title: String::new(),
@@ -428,6 +540,9 @@ impl MprisManager {
                 last_pos_sec: 0,
                 last_dur_ms: 0,
                 last_vol_milli: 0,
+                last_rate_milli: 1000,
+                last_loop_status: "None".to_string(),
+                last_shuffle: false,
             }
         }
     }
@@ -517,6 +632,9 @@ impl MprisManager {
                         status: status_changed,
                         metadata: metadata_snapshot,
                         volume: vol_opt,
+                        rate: None,
+                        loop_status: None,
+                        shuffle: None,
                     },
                 ));
             }
@@ -578,9 +696,80 @@ impl MprisManager {
                     status: None,
                     metadata: Some(metadata),
                     volume: None,
+                    rate: None,
+                    loop_status: None,
+                    shuffle: None,
                 },
             ));
         }
+    }
+
+    /// Updates MPRIS2 `Rate`, `LoopStatus` (`"None" | "Track" | "Playlist"`), and `Shuffle`
+    /// state and emits a `PropertiesChanged` D-Bus signal whenever any of the 3 fields changes.
+    pub fn update_state(&mut self, rate: f64, loop_status: &str, shuffle: bool) {
+        let clamped_rate = if rate.is_finite() {
+            rate.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
+        let normalized_loop = match loop_status {
+            "None" | "Track" | "Playlist" => loop_status,
+            _ => "None",
+        };
+        let rate_milli = (clamped_rate * 1000.0).round() as u32;
+
+        let rate_changed = self.last_rate_milli != rate_milli;
+        let loop_changed = self.last_loop_status != normalized_loop;
+        let shuffle_changed = self.last_shuffle != shuffle;
+
+        if !rate_changed && !loop_changed && !shuffle_changed {
+            return;
+        }
+
+        self.last_rate_milli = rate_milli;
+        self.last_loop_status.clear();
+        self.last_loop_status.push_str(normalized_loop);
+        self.last_shuffle = shuffle;
+
+        if let Ok(mut st) = self.state.lock() {
+            st.rate = clamped_rate;
+            st.loop_status.clear();
+            st.loop_status.push_str(normalized_loop);
+            st.shuffle = shuffle;
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref tx) = self.notify_tx {
+            let _ = tx.send(linux_mpris::MprisSignal::Properties(
+                linux_mpris::MprisPropertyUpdate {
+                    status: None,
+                    metadata: None,
+                    volume: None,
+                    rate: rate_changed.then_some(clamped_rate),
+                    loop_status: loop_changed.then(|| normalized_loop.to_string()),
+                    shuffle: shuffle_changed.then_some(shuffle),
+                },
+            ));
+        }
+    }
+
+    /// Drains any pending [`MprisCommand`] property-setter requests sent by external D-Bus clients.
+    pub fn poll_mpris_commands(&self) -> Vec<MprisCommand> {
+        let mut out = Vec::new();
+        if let Ok(rx) = self.mpris_cmd_rx.lock() {
+            while let Ok(cmd) = rx.try_recv() {
+                out.push(cmd);
+            }
+        }
+        out
+    }
+
+    /// Returns a cloned snapshot of the current [`MprisPlaybackState`].
+    pub fn snapshot_state(&self) -> MprisPlaybackState {
+        self.state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
     }
 
     /// Emits the MPRIS2 `Seeked` D-Bus signal after a seek operation completes.
@@ -654,6 +843,7 @@ mod tests {
             volume: 0.75,
             art_url: None,
             artist: None,
+            ..Default::default()
         };
         let meta = linux_mpris::build_metadata(&state);
         match meta.get("mpris:trackid") {
@@ -677,6 +867,7 @@ mod tests {
             volume: 0.9,
             art_url: Some("file:///run/user/1000/syncverse-mpris-art.img".to_string()),
             artist: Some("Hans Zimmer".to_string()),
+            ..Default::default()
         };
         let meta = linux_mpris::build_metadata(&state);
         match meta.get("mpris:artUrl") {

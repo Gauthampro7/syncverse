@@ -1278,3 +1278,266 @@ pub fn run_contact_sheet_cli(
         None,
     )?)
 }
+
+// =============================================================================
+// 4. Native Shell Completions (`completions`)
+// =============================================================================
+
+/// Target shell for zero-dependency native CLI tab-completion generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionShell {
+    /// GNU Bash completion script (`complete -F _syncverse syncverse`).
+    Bash,
+    /// Zsh completion script (`#compdef syncverse`).
+    Zsh,
+    /// Fish shell completion script (`complete -c syncverse ...`).
+    Fish,
+    /// PowerShell completion script (`Register-ArgumentCompleter -CommandName syncverse ...`).
+    PowerShell,
+}
+
+/// Parses a shell name (`bash`, `zsh`, `fish`, `powershell`, `pwsh`) case-insensitively.
+pub fn parse_completion_shell(raw: &str) -> Result<CompletionShell, CliToolError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bash" => Ok(CompletionShell::Bash),
+        "zsh" => Ok(CompletionShell::Zsh),
+        "fish" => Ok(CompletionShell::Fish),
+        "powershell" | "pwsh" | "ps1" => Ok(CompletionShell::PowerShell),
+        other => Err(CliToolError::InvalidArguments(format!(
+            "unsupported completion shell '{other}' (expected: bash, zsh, fish, powershell)"
+        ))),
+    }
+}
+
+/// Returns a complete, zero-dependency shell completion script for `syncverse` covering all
+/// subcommands (`probe`, `clip`, `contact-sheet`, `party`, `relay`, `chat`, `diagnose`,
+/// `inspect`, `verify`, `completions`) and flags.
+pub fn generate_shell_completions(shell: CompletionShell) -> &'static str {
+    match shell {
+        CompletionShell::Bash => BASH_COMPLETIONS,
+        CompletionShell::Zsh => ZSH_COMPLETIONS,
+        CompletionShell::Fish => FISH_COMPLETIONS,
+        CompletionShell::PowerShell => POWERSHELL_COMPLETIONS,
+    }
+}
+
+const BASH_COMPLETIONS: &str = r#"# Syncverse bash completion
+_syncverse() {
+    local cur prev words cword
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    local subcommands="probe clip contact-sheet party relay chat diagnose inspect verify completions"
+    local global_flags="--version --help --headless --terminal --portable --diagnose"
+
+    if [[ ${COMP_CWORD} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "${subcommands} ${global_flags}" -- "${cur}") )
+        return 0
+    fi
+
+    case "${COMP_WORDS[1]}" in
+        probe)
+            COMPREPLY=( $(compgen -W "--json -j --timeout --help -h" -- "${cur}") )
+            ;;
+        clip)
+            COMPREPLY=( $(compgen -W "--start -s --end -e --output -o --accurate --help -h" -- "${cur}") )
+            ;;
+        contact-sheet)
+            COMPREPLY=( $(compgen -W "--output -o --cols --rows --tile-width --tile-height --help -h" -- "${cur}") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
+            ;;
+        party|relay|chat|diagnose|inspect|verify)
+            COMPREPLY=( $(compgen -W "--help -h --json --timeout" -- "${cur}") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "${global_flags}" -- "${cur}") )
+            ;;
+    esac
+}
+complete -o default -F _syncverse syncverse
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef syncverse
+# Syncverse zsh completion
+
+_syncverse() {
+    local -a subcommands
+    subcommands=(
+        'probe:Inspect media container, tracks, and chapters'
+        'clip:Export a lossless or frame-accurate media clip'
+        'contact-sheet:Generate a PNG storyboard contact sheet'
+        'party:Host or join a synchronized watch party'
+        'relay:Run a lightweight UDP watch-party relay'
+        'chat:Inspect or search persisted smart chat logs'
+        'diagnose:Run audio/video/GPU/network self-diagnostics'
+        'inspect:Inspect media container internals'
+        'verify:Verify media integrity and synchronization'
+        'completions:Generate shell completion scripts'
+    )
+
+    _arguments -C \
+        '--version[Print version information]' \
+        '--help[Display help information]' \
+        '--headless[Run without launching a graphical window]' \
+        '--terminal[Run in terminal fallback mode]' \
+        '--portable[Store user data alongside the executable]' \
+        '--diagnose[Run system diagnostics]' \
+        '1:subcommand:->subcmd' \
+        '*::arg:->args'
+
+    case "$state" in
+        subcmd)
+            _describe -t commands 'syncverse subcommand' subcommands
+            ;;
+        args)
+            case "${words[1]}" in
+                probe)
+                    _arguments '--json[Emit JSON output]' '--timeout[Network timeout in seconds]:secs:' '--help[Show help]' '*:file:_files'
+                    ;;
+                clip)
+                    _arguments '--start[Clip start timestamp]:ts:' '--end[Clip end timestamp]:ts:' '--output[Output file]:file:_files' '--accurate[Frame-accurate re-encode]' '--help[Show help]' '*:file:_files'
+                    ;;
+                contact-sheet)
+                    _arguments '--output[Output PNG path]:file:_files' '--cols[Grid columns]:cols:' '--rows[Grid rows]:rows:' '--tile-width[Tile width]:px:' '--tile-height[Tile height]:px:' '--help[Show help]' '*:file:_files'
+                    ;;
+                completions)
+                    _values 'shell' bash zsh fish powershell
+                    ;;
+                *)
+                    _arguments '--help[Show help]' '--json[Emit JSON output]' '--timeout[Timeout in seconds]:secs:' '*:file:_files'
+                    ;;
+            esac
+            ;;
+    esac
+}
+_syncverse "$@"
+"#;
+
+const FISH_COMPLETIONS: &str = r#"# Syncverse fish completion
+complete -c syncverse -f -n "__fish_use_subcommand" -a "probe" -d "Inspect media container, tracks, and chapters"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "clip" -d "Export a lossless or frame-accurate media clip"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "contact-sheet" -d "Generate a PNG storyboard contact sheet"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "party" -d "Host or join a synchronized watch party"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "relay" -d "Run a lightweight UDP watch-party relay"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "chat" -d "Inspect or search persisted smart chat logs"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "diagnose" -d "Run system diagnostics"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "inspect" -d "Inspect media container internals"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "verify" -d "Verify media integrity"
+complete -c syncverse -f -n "__fish_use_subcommand" -a "completions" -d "Generate shell completion scripts"
+
+complete -c syncverse -l version -d "Print version information"
+complete -c syncverse -l help -d "Display help information"
+complete -c syncverse -l headless -d "Run without graphical window"
+complete -c syncverse -l terminal -d "Run in terminal fallback mode"
+complete -c syncverse -l portable -d "Use portable user data directory"
+complete -c syncverse -l diagnose -d "Run system diagnostics"
+
+complete -c syncverse -n "__fish_seen_subcommand_from probe" -l json -d "Emit RFC 8259 JSON"
+complete -c syncverse -n "__fish_seen_subcommand_from probe" -l timeout -r -d "Network probe timeout (seconds)"
+complete -c syncverse -n "__fish_seen_subcommand_from clip" -l start -r -d "Clip start timestamp"
+complete -c syncverse -n "__fish_seen_subcommand_from clip" -l end -r -d "Clip end timestamp"
+complete -c syncverse -n "__fish_seen_subcommand_from clip" -l output -r -d "Output clip path"
+complete -c syncverse -n "__fish_seen_subcommand_from clip" -l accurate -d "Frame-accurate re-encode"
+complete -c syncverse -n "__fish_seen_subcommand_from contact-sheet" -l output -r -d "Output PNG path"
+complete -c syncverse -n "__fish_seen_subcommand_from contact-sheet" -l cols -r -d "Grid columns"
+complete -c syncverse -n "__fish_seen_subcommand_from contact-sheet" -l rows -r -d "Grid rows"
+complete -c syncverse -n "__fish_seen_subcommand_from contact-sheet" -l tile-width -r -d "Tile width in pixels"
+complete -c syncverse -n "__fish_seen_subcommand_from contact-sheet" -l tile-height -r -d "Tile height in pixels"
+complete -c syncverse -n "__fish_seen_subcommand_from completions" -f -a "bash zsh fish powershell"
+"#;
+
+const POWERSHELL_COMPLETIONS: &str = r#"# Syncverse PowerShell completion
+Register-ArgumentCompleter -Native -CommandName syncverse -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $subcommands = @('probe', 'clip', 'contact-sheet', 'party', 'relay', 'chat', 'diagnose', 'inspect', 'verify', 'completions')
+    $flags = @('--version', '--help', '--headless', '--terminal', '--portable', '--diagnose', '--timeout', '--json', '--accurate', '--start', '--end', '--cols', '--rows', '--output', '--tile-width', '--tile-height')
+    $elements = $commandAst.CommandElements
+    $candidates = if ($elements.Count -le 2) {
+        $subcommands + $flags
+    } elseif ($elements[1].Extent.Text -eq 'completions') {
+        @('bash', 'zsh', 'fish', 'powershell')
+    } else {
+        $flags
+    }
+    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#;
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_completion_shell_and_scripts() {
+        assert_eq!(parse_completion_shell("bash").unwrap(), CompletionShell::Bash);
+        assert_eq!(parse_completion_shell("ZSH").unwrap(), CompletionShell::Zsh);
+        assert_eq!(parse_completion_shell("fish").unwrap(), CompletionShell::Fish);
+        assert_eq!(
+            parse_completion_shell("powershell").unwrap(),
+            CompletionShell::PowerShell
+        );
+        assert_eq!(
+            parse_completion_shell("pwsh").unwrap(),
+            CompletionShell::PowerShell
+        );
+        assert!(parse_completion_shell("cmd").is_err());
+
+        let expected_subcommands = [
+            "probe",
+            "clip",
+            "contact-sheet",
+            "party",
+            "relay",
+            "chat",
+            "diagnose",
+            "inspect",
+            "verify",
+            "completions",
+        ];
+        let expected_flags = [
+            "--version",
+            "--help",
+            "--headless",
+            "--terminal",
+            "--portable",
+            "--diagnose",
+            "--timeout",
+            "--json",
+            "--accurate",
+            "--start",
+            "--end",
+            "--cols",
+            "--rows",
+        ];
+
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Zsh,
+            CompletionShell::Fish,
+            CompletionShell::PowerShell,
+        ] {
+            let script = generate_shell_completions(shell);
+            for sub in expected_subcommands {
+                assert!(
+                    script.contains(sub),
+                    "shell {shell:?} missing subcommand '{sub}'"
+                );
+            }
+            for flag in expected_flags {
+                let needle = if shell == CompletionShell::Fish {
+                    flag.trim_start_matches("--")
+                } else {
+                    flag
+                };
+                assert!(
+                    script.contains(needle),
+                    "shell {shell:?} missing flag '{flag}'"
+                );
+            }
+        }
+    }
+}

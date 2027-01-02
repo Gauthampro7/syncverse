@@ -29,6 +29,7 @@ pub mod theme;
 pub mod updater;
 pub mod video_effects;
 pub mod viewport;
+pub mod win_dwm;
 pub mod win_media;
 
 pub use ab_loop::AbRepeatState;
