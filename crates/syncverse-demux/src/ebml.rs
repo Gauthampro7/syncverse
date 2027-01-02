@@ -80,31 +80,49 @@ pub fn unpack_lacing(lacing_flag: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, De
                     }
                     let b = payload[offset];
                     offset += 1;
-                    sz += b as usize;
+                    sz = sz.checked_add(b as usize).ok_or_else(|| {
+                        DemuxError::CorruptedBlock("Xiph laced frame size overflow".into())
+                    })?;
                     if b < 255 {
                         break;
                     }
                 }
                 sizes.push(sz);
             }
-            let sum_sizes: usize = sizes.iter().sum();
-            if offset + sum_sizes > payload.len() {
+            let sum_sizes = sizes.iter().try_fold(0usize, |acc, &sz| {
+                let next = acc.checked_add(sz).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("Xiph laced frame sizes overflow".into())
+                })?;
+                if offset.checked_add(next).is_none_or(|end| end > payload.len()) {
+                    return Err(DemuxError::CorruptedBlock(
+                        "Xiph laced frame sizes exceed payload".into(),
+                    ));
+                }
+                Ok(next)
+            })?;
+            let total_prefix = offset.checked_add(sum_sizes).ok_or_else(|| {
+                DemuxError::CorruptedBlock("Xiph laced frame sizes overflow".into())
+            })?;
+            if total_prefix > payload.len() {
                 return Err(DemuxError::CorruptedBlock(
                     "Xiph laced frame sizes exceed payload".into(),
                 ));
             }
-            let last_sz = payload.len() - offset - sum_sizes;
+            let last_sz = payload.len() - total_prefix;
             sizes.push(last_sz);
 
             let mut frames = Vec::with_capacity(frame_count);
             for sz in sizes {
-                if offset + sz > payload.len() {
+                let end = offset.checked_add(sz).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("Xiph frame bounds overflow".into())
+                })?;
+                if end > payload.len() {
                     return Err(DemuxError::CorruptedBlock(
                         "Xiph frame bounds exceed payload".into(),
                     ));
                 }
-                frames.push(payload[offset..offset + sz].to_vec());
-                offset += sz;
+                frames.push(payload[offset..end].to_vec());
+                offset = end;
             }
             Ok(frames)
         }
@@ -149,9 +167,12 @@ pub fn unpack_lacing(lacing_flag: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, De
                 return Err(DemuxError::CorruptedBlock("truncated EBML lacing header".into()));
             }
             let (_, first_size_opt, vint_len) = parse_vint(&payload[offset..], false)?;
-            let mut prev_size = first_size_opt.ok_or_else(|| {
+            let first_size_u64 = first_size_opt.ok_or_else(|| {
                 DemuxError::CorruptedBlock("first EBML frame size cannot be unknown".into())
-            })? as usize;
+            })?;
+            let mut prev_size = usize::try_from(first_size_u64).map_err(|_| {
+                DemuxError::CorruptedBlock("EBML laced frame size overflow".into())
+            })?;
             offset += vint_len;
             sizes.push(prev_size);
 
@@ -166,49 +187,75 @@ pub fn unpack_lacing(lacing_flag: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, De
                     return Err(DemuxError::Vint(VintError::InvalidZeroPrefix));
                 }
                 let w = first_byte.leading_zeros() as usize + 1;
-                if offset + w > payload.len() {
+                let delta_end = offset.checked_add(w).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("EBML lacing delta offset overflow".into())
+                })?;
+                if delta_end > payload.len() {
                     return Err(DemuxError::UnexpectedEof {
-                        needed: offset + w,
+                        needed: delta_end,
                         available: payload.len(),
                     });
                 }
-                let (raw_vint, _, _) = parse_vint(&payload[offset..offset + w], false)?;
-                offset += w;
+                let (raw_vint, _, _) = parse_vint(&payload[offset..delta_end], false)?;
+                offset = delta_end;
 
                 let marker_shift = (w - 1) * 8 + (8 - w);
                 let val = raw_vint & !(1 << marker_shift);
                 let bias = (1u64 << (7 * w - 1)) - 1;
                 let delta = (val as i64) - (bias as i64);
 
-                let new_size = (prev_size as i64) + delta;
+                let prev_i64 = i64::try_from(prev_size).map_err(|_| {
+                    DemuxError::CorruptedBlock("EBML laced frame size overflow".into())
+                })?;
+                let new_size = prev_i64.checked_add(delta).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("EBML laced frame size overflow".into())
+                })?;
                 if new_size < 0 {
                     return Err(DemuxError::CorruptedBlock(format!(
                         "negative EBML laced frame size {}",
                         new_size
                     )));
                 }
-                prev_size = new_size as usize;
+                prev_size = usize::try_from(new_size).map_err(|_| {
+                    DemuxError::CorruptedBlock("EBML laced frame size overflow".into())
+                })?;
                 sizes.push(prev_size);
             }
 
-            let sum_sizes: usize = sizes.iter().sum();
-            if offset + sum_sizes > payload.len() {
+            let sum_sizes = sizes.iter().try_fold(0usize, |acc, &sz| {
+                let next = acc.checked_add(sz).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("EBML laced frame sizes overflow".into())
+                })?;
+                if offset.checked_add(next).is_none_or(|end| end > payload.len()) {
+                    return Err(DemuxError::CorruptedBlock(
+                        "EBML laced frame sizes exceed payload".into(),
+                    ));
+                }
+                Ok(next)
+            })?;
+            let total_prefix = offset.checked_add(sum_sizes).ok_or_else(|| {
+                DemuxError::CorruptedBlock("EBML laced frame sizes overflow".into())
+            })?;
+            if total_prefix > payload.len() {
                 return Err(DemuxError::CorruptedBlock(
                     "EBML laced frame sizes exceed payload".into(),
                 ));
             }
-            let last_sz = payload.len() - offset - sum_sizes;
+            let last_sz = payload.len() - total_prefix;
             sizes.push(last_sz);
 
             let mut frames = Vec::with_capacity(frame_count);
             for sz in sizes {
-                if offset + sz > payload.len() {
+                let end = offset.checked_add(sz).ok_or_else(|| {
+                    DemuxError::CorruptedBlock("EBML frame bounds overflow".into())
+                })?;
+                if end > payload.len() {
                     return Err(DemuxError::CorruptedBlock(
                         "EBML frame bounds exceed payload".into(),
                     ));
                 }
-                frames.push(payload[offset..offset + sz].to_vec());
-                offset += sz;
+                frames.push(payload[offset..end].to_vec());
+                offset = end;
             }
             Ok(frames)
         }

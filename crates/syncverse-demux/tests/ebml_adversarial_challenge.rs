@@ -418,3 +418,43 @@ fn test_simpleblock_pts_timescale_invariants() {
         Err(DemuxError::IntegerOverflow)
     );
 }
+
+#[test]
+fn test_lacing_mode_3_ebml_max_vint_overflow_no_panic() {
+    // Craft a ~200-byte adversarial EBML lacing payload whose first frame size is the max
+    // non-unknown 8-byte VINT (2^56 - 2 = 0x00FF_FFFF_FFFF_FFFE) followed by 24 max positive
+    // 8-byte signed deltas (+2^55 each: 0x01, 0xFF, ..., 0xFF).
+    // Without checked arithmetic this overflows both `sizes.iter().sum::<usize>()` and `offset + sum`.
+    let frame_count: u8 = 25; // 26 frames -> 1 first VINT + 24 delta VINTs = 1 + 25*8 = 201 bytes
+    let mut payload_201b = Vec::with_capacity(201);
+    payload_201b.push(frame_count);
+    // First frame size: 8-byte VINT with value 2^56 - 2 (not all-ones unknown marker)
+    payload_201b.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+    // 24 max-positive 8-byte signed delta VINTs (+2^55 each)
+    for _ in 0..24 {
+        payload_201b.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    assert_eq!(payload_201b.len(), 201);
+
+    let res_sum = unpack_lacing(3, &payload_201b);
+    assert!(
+        matches!(res_sum, Err(DemuxError::CorruptedBlock(_))),
+        "201B max-VINT EBML lacing payload must return Err(CorruptedBlock), got: {:?}",
+        res_sum
+    );
+
+    // Also craft a 256-frame payload where repeated +2^55 deltas directly overflow `(prev_size as i64) + delta`
+    // past `i64::MAX` (2^63 - 1) inside the delta accumulation loop itself.
+    let mut payload_i64_overflow = Vec::with_capacity(1 + 255 * 8);
+    payload_i64_overflow.push(255); // 256 frames -> 1 first VINT + 254 delta VINTs
+    payload_i64_overflow.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+    for _ in 0..254 {
+        payload_i64_overflow.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    let res_delta = unpack_lacing(3, &payload_i64_overflow);
+    assert!(
+        matches!(res_delta, Err(DemuxError::CorruptedBlock(_))),
+        "i64 delta overflow payload must return Err(CorruptedBlock), got: {:?}",
+        res_delta
+    );
+}

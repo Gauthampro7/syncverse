@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use ffmpeg_next as ffmpeg;
-use ffmpeg::packet::Ref as _;
+use ffmpeg::packet::{Mut as _, Ref as _};
 
 use crate::error::DemuxError;
 use crate::traits::{
@@ -140,6 +140,7 @@ fn merge_replay_gain(
 ///
 /// # Safety
 /// `ptr` must be either null or point to a valid NUL-terminated static C string.
+// SAFETY: Callers must pass either null or a valid NUL-terminated static C string pointer.
 unsafe fn optional_av_name(ptr: *const std::os::raw::c_char) -> Option<String> {
     if ptr.is_null() {
         return None;
@@ -154,6 +155,24 @@ unsafe fn optional_av_name(ptr: *const std::os::raw::c_char) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+/// Safely converts a raw FFmpeg `c_int` pixel-format discriminant into an
+/// [`ffmpeg::ffi::AVPixelFormat`] if and only if it lies strictly within the valid
+/// non-negative range `0..AV_PIX_FMT_NB`.
+///
+/// Prevents undefined behavior from transmuting `AV_PIX_FMT_NONE` (`-1`), negative
+/// sentinel values, or out-of-range discriminants into a Rust enum.
+#[inline]
+pub fn safe_av_pixel_format(raw: std::os::raw::c_int) -> Option<ffmpeg::ffi::AVPixelFormat> {
+    if raw >= 0 && raw < ffmpeg::ffi::AVPixelFormat::AV_PIX_FMT_NB as std::os::raw::c_int {
+        // SAFETY: `ffmpeg::ffi::AVPixelFormat` has the same size and representation as `c_int`
+        // and FFmpeg defines contiguous valid pixel-format discriminants across `[0, AV_PIX_FMT_NB)`.
+        // The bounds check above guarantees `raw` is a valid non-negative `AVPixelFormat` variant.
+        Some(unsafe { std::mem::transmute::<std::os::raw::c_int, ffmpeg::ffi::AVPixelFormat>(raw) })
+    } else {
+        None
     }
 }
 
@@ -361,6 +380,7 @@ impl Drop for InterruptOpaque {
 /// `opaque` must be either null or a valid pointer allocated via `InterruptOpaque::new` /
 /// `InterruptOpaque::with_flags` whose owning `InterruptOpaque` outlives the associated
 /// `AVFormatContext`.
+// SAFETY: Installed only by `open_url_with_interrupts` where `InterruptOpaque` outlives `ictx`.
 unsafe extern "C" fn avio_interrupt_callback(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
     if opaque.is_null() {
         return 0;
@@ -369,6 +389,35 @@ unsafe extern "C" fn avio_interrupt_callback(opaque: *mut std::ffi::c_void) -> s
     // guarantees `InterruptOpaque` outlives `AVFormatContext` (freed strictly after `avformat_close_input`).
     let flags = unsafe { &*opaque.cast::<InterruptFlags>() };
     if flags.is_cancelled() { 1 } else { 0 }
+}
+
+/// Zero-copy metadata describing a raw FFmpeg packet populated by
+/// [`UniversalDemuxer::read_raw_packet_into`].
+///
+/// Carries normalized timestamps, stream/track routing, keyframe flag, and Opus/AAC
+/// gapless trim counts without copying the packet's compressed payload bytes into a Rust `Vec<u8>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RawPacketMeta {
+    /// FFmpeg stream index (`AVPacket::stream_index`).
+    pub stream_index: usize,
+    /// Container-assigned track identifier matching [`TrackInfo::track_id`].
+    pub track_id: u64,
+    /// Media type of the stream (`Video`, `Audio`, `Subtitle`, or `Unknown`).
+    pub media_type: TrackType,
+    /// Zero-based presentation timestamp in milliseconds.
+    pub pts_ms: u64,
+    /// Zero-based presentation timestamp in microseconds (preserving signed edit-list offsets).
+    pub pts_us: i64,
+    /// Decode timestamp in milliseconds, if present.
+    pub dts_ms: Option<u64>,
+    /// Packet presentation duration in milliseconds, if known.
+    pub duration_ms: Option<u64>,
+    /// Whether this packet is an independent random-access keyframe.
+    pub is_keyframe: bool,
+    /// Number of leading decoded audio samples to skip (from `AV_PKT_DATA_SKIP_SAMPLES`).
+    pub skip_samples: u32,
+    /// Number of trailing decoded audio samples to discard (from `AV_PKT_DATA_SKIP_SAMPLES`).
+    pub discard_padding: u32,
 }
 
 /// Universal container demuxer delegating container demuxing and packet parsing
@@ -383,6 +432,8 @@ pub struct UniversalDemuxer {
     info: Option<ContainerInfo>,
     /// Per-stream rational time bases indexed by stream index.
     time_bases: Vec<ffmpeg::Rational>,
+    /// Per-stream media types indexed by stream index.
+    stream_types: Vec<TrackType>,
     /// Per-stream detected frame rates indexed by stream index.
     frame_rates: Vec<Option<f64>>,
     /// Per-stream last normalized PTS in microseconds (used for zero-alloc monotonic NOPTS fallback).
@@ -395,8 +446,8 @@ pub struct UniversalDemuxer {
     fallback_dur_us: i64,
     /// Optional embedded cover-art bytes captured from `AV_DISPOSITION_ATTACHED_PIC` stream at open.
     attached_pic_data: Option<Vec<u8>>,
-    /// Buffered packet retained after a keyframe seek to determine landed PTS.
-    peeked_packet: Option<DemuxPacket>,
+    /// Buffered raw packet and normalized metadata retained after a keyframe seek to determine landed PTS.
+    peeked_packet: Option<(ffmpeg::Packet, RawPacketMeta)>,
     /// Container presentation start time offset in microseconds (AV_TIME_BASE units).
     start_time_us: i64,
     /// Preferred stream index for keyframe-targeted seeking (first active video, or audio fallback).
@@ -430,6 +481,7 @@ impl UniversalDemuxer {
             interrupt_opaque: None,
             info: None,
             time_bases: Vec::new(),
+            stream_types: Vec::new(),
             frame_rates: Vec::new(),
             last_stream_pts_us: Vec::new(),
             last_stream_dur_us: Vec::new(),
@@ -581,6 +633,7 @@ impl UniversalDemuxer {
         let mut font_attachments = Vec::new();
         let mut total_font_bytes: usize = 0;
         let mut time_bases = Vec::new();
+        let mut stream_types = Vec::new();
         let mut frame_rates = Vec::new();
         let mut last_stream_pts_us = Vec::new();
         let mut last_stream_dur_us = Vec::new();
@@ -646,6 +699,7 @@ impl UniversalDemuxer {
                     }
                 }
                 discard_indices.push(s_idx);
+                stream_types.push(TrackType::Unknown);
                 continue;
             }
 
@@ -696,13 +750,16 @@ impl UniversalDemuxer {
                         });
                     }
                     discard_indices.push(s_idx);
+                    stream_types.push(TrackType::Unknown);
                     continue;
                 }
                 _ => {
                     discard_indices.push(s_idx);
+                    stream_types.push(TrackType::Unknown);
                     continue;
                 }
             };
+            stream_types.push(track_type);
 
             let codec_id = params.id().name().to_string();
 
@@ -723,7 +780,11 @@ impl UniversalDemuxer {
                 color_primaries,
                 color_transfer,
                 color_range,
-            ) = unsafe {
+            ) =
+                // SAFETY: `params.as_ptr()` and `s.as_ptr()` point to valid FFmpeg structs owned by
+                // `ictx` for the duration of this loop; all nested raw pointers and pixel format
+                // discriminants are validated before dereference.
+                unsafe {
                 let raw = params.as_ptr();
                 let raw_stream = s.as_ptr();
                 let w = if track_type == TrackType::Video && (*raw).width > 0 {
@@ -798,15 +859,12 @@ impl UniversalDemuxer {
                         }
                     }
 
-                    let av_pix_fmt: ffmpeg::ffi::AVPixelFormat =
-                        std::mem::transmute((*raw).format);
-                    let pix_name = if (*raw).format >= 0 {
-                        optional_av_name(ffmpeg::ffi::av_get_pix_fmt_name(av_pix_fmt))
-                    } else {
-                        None
-                    };
-                    let pix_depth = if (*raw).format >= 0 {
-                        let desc = ffmpeg::ffi::av_pix_fmt_desc_get(av_pix_fmt);
+                    let av_pix_fmt = safe_av_pixel_format((*raw).format);
+                    let pix_name = av_pix_fmt.and_then(|fmt| {
+                        optional_av_name(ffmpeg::ffi::av_get_pix_fmt_name(fmt))
+                    });
+                    let pix_depth = if let Some(fmt) = av_pix_fmt {
+                        let desc = ffmpeg::ffi::av_pix_fmt_desc_get(fmt);
                         if !desc.is_null()
                             && (*desc).nb_components > 0
                             && (*desc).comp[0].depth > 0
@@ -1029,6 +1087,7 @@ impl UniversalDemuxer {
         };
 
         self.time_bases = time_bases;
+        self.stream_types = stream_types;
         self.frame_rates = frame_rates;
         self.last_stream_pts_us = last_stream_pts_us;
         self.last_stream_dur_us = last_stream_dur_us;
@@ -1131,8 +1190,8 @@ impl UniversalDemuxer {
             }
         }
 
-        if let Some(ref pkt) = self.peeked_packet {
-            if discarded_tracks.contains(&pkt.track_id) {
+        if let Some((_, ref meta)) = self.peeked_packet {
+            if discarded_tracks.contains(&meta.track_id) {
                 self.peeked_packet = None;
             }
         }
@@ -1198,8 +1257,8 @@ impl UniversalDemuxer {
             }
         }
 
-        if let Some(ref pkt) = self.peeked_packet {
-            if discarded_subtitles.contains(&pkt.track_id) {
+        if let Some((_, ref meta)) = self.peeked_packet {
+            if discarded_subtitles.contains(&meta.track_id) {
                 self.peeked_packet = None;
             }
         }
@@ -1227,12 +1286,13 @@ impl UniversalDemuxer {
         }
     }
 
-    /// Normalizes raw packet timestamps against container start time to yield 0-based timestamps.
+    /// Normalizes raw packet timestamps and metadata against container start time without copying
+    /// the packet's compressed bitstream payload into a Rust `Vec<u8>`.
     ///
     /// When both `PTS` and `DTS` are absent (`AV_NOPTS_VALUE`), synthesizes a monotonic fallback
     /// timestamp from the stream's last emitted PTS plus packet/FPS duration with zero heap
     /// allocations.
-    fn normalize_packet(&mut self, packet: &ffmpeg::Packet) -> DemuxPacket {
+    fn normalize_packet_meta(&mut self, packet: &ffmpeg::Packet) -> RawPacketMeta {
         let s_idx = packet.stream();
         let tb = if s_idx < self.time_bases.len() {
             self.time_bases[s_idx]
@@ -1333,9 +1393,12 @@ impl UniversalDemuxer {
             });
 
         let duration_ms = dur_us.map(|d| (d as u64) / 1000);
-
         let is_keyframe = packet.is_key();
-        let data = packet.data().unwrap_or(&[]).to_vec();
+        let media_type = self
+            .stream_types
+            .get(s_idx)
+            .copied()
+            .unwrap_or(TrackType::Unknown);
 
         // Extract Opus/AAC gapless skip_samples & discard_padding from AV_PKT_DATA_SKIP_SAMPLES
         // (10-byte little-endian struct: [u32 skip_samples, u32 discard_padding, u8 skip_reason, u8 discard_reason]).
@@ -1361,16 +1424,122 @@ impl UniversalDemuxer {
             }
         };
 
-        DemuxPacket {
+        RawPacketMeta {
+            stream_index: s_idx,
             track_id: s_idx as u64,
+            media_type,
             pts_ms,
             pts_us,
             dts_ms,
             duration_ms,
             is_keyframe,
-            data,
             skip_samples,
             discard_padding,
+        }
+    }
+
+    /// Materializes a [`DemuxPacket`] (copying payload bytes into a `Vec<u8>`) from already-computed
+    /// [`RawPacketMeta`] and its backing `ffmpeg::Packet`.
+    #[inline]
+    fn demux_packet_from_raw(meta: RawPacketMeta, packet: &ffmpeg::Packet) -> DemuxPacket {
+        DemuxPacket {
+            track_id: meta.track_id,
+            pts_ms: meta.pts_ms,
+            pts_us: meta.pts_us,
+            dts_ms: meta.dts_ms,
+            duration_ms: meta.duration_ms,
+            is_keyframe: meta.is_keyframe,
+            data: packet.data().unwrap_or(&[]).to_vec(),
+            skip_samples: meta.skip_samples,
+            discard_padding: meta.discard_padding,
+        }
+    }
+
+    /// Normalizes raw packet timestamps against container start time to yield 0-based timestamps.
+    ///
+    /// When both `PTS` and `DTS` are absent (`AV_NOPTS_VALUE`), synthesizes a monotonic fallback
+    /// timestamp from the stream's last emitted PTS plus packet/FPS duration with zero heap
+    /// allocations.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn normalize_packet(&mut self, packet: &ffmpeg::Packet) -> DemuxPacket {
+        let meta = self.normalize_packet_meta(packet);
+        Self::demux_packet_from_raw(meta, packet)
+    }
+
+    /// Reads the next active media packet directly into caller-owned `pkt` without copying its
+    /// compressed payload bytes into a Rust `Vec<u8>`.
+    ///
+    /// Unreferences any previous contents of `pkt` before reading so callers can reuse a single
+    /// `ffmpeg::Packet` across the entire demux loop with zero per-packet Rust heap allocations
+    /// and zero `AVBufferRef` leaks. Honors post-seek buffered keyframes, discarded streams,
+    /// bounded empty-packet skips, and bounded `InvalidData` resync retries identically to
+    /// [`Demuxer::read_packet`].
+    pub fn read_raw_packet_into(
+        &mut self,
+        pkt: &mut ffmpeg::Packet,
+    ) -> Result<Option<RawPacketMeta>, DemuxError> {
+        if let Some((raw_pkt, meta)) = self.peeked_packet.take() {
+            *pkt = raw_pkt;
+            return Ok(Some(meta));
+        }
+
+        if self.ictx.is_none() {
+            return Err(DemuxError::InvalidHeader(
+                "UniversalDemuxer not initialized".into(),
+            ));
+        }
+
+        let mut consecutive_invalid_data = 0usize;
+        let mut consecutive_empty_packets = 0usize;
+        loop {
+            // SAFETY: `pkt.as_mut_ptr()` points to a valid `AVPacket` exclusively borrowed by
+            // `pkt`. Unreferencing before `av_read_frame` releases any previous packet's
+            // `AVBufferRef`/side-data so reusing `pkt` across iterations never leaks memory.
+            unsafe {
+                ffmpeg::ffi::av_packet_unref(pkt.as_mut_ptr());
+            }
+            let read_res = {
+                let ictx = self.ictx.as_mut().expect("ictx checked above");
+                pkt.read(ictx)
+            };
+            match read_res {
+                Ok(()) => {
+                    consecutive_invalid_data = 0;
+                    if self.is_stream_discarded(pkt.stream()) {
+                        continue;
+                    }
+                    if pkt.size() == 0 || pkt.data().is_none_or(|d| d.is_empty()) {
+                        consecutive_empty_packets += 1;
+                        if consecutive_empty_packets > MAX_CONSECUTIVE_EMPTY_PACKETS {
+                            return Err(DemuxError::CorruptedBlock(format!(
+                                "exceeded {MAX_CONSECUTIVE_EMPTY_PACKETS} consecutive 0-byte packets while demuxing"
+                            )));
+                        }
+                        continue;
+                    }
+                    return Ok(Some(self.normalize_packet_meta(pkt)));
+                }
+                Err(ffmpeg::Error::Eof) => {
+                    // SAFETY: `pkt.as_mut_ptr()` is a valid `AVPacket`; ensure it is cleanly empty on EOF.
+                    unsafe {
+                        ffmpeg::ffi::av_packet_unref(pkt.as_mut_ptr());
+                    }
+                    return Ok(None);
+                }
+                Err(ffmpeg::Error::InvalidData) => {
+                    consecutive_invalid_data += 1;
+                    if consecutive_invalid_data > MAX_CONSECUTIVE_INVALID_DATA_RETRIES {
+                        return Err(DemuxError::CorruptedBlock(format!(
+                            "exceeded {MAX_CONSECUTIVE_INVALID_DATA_RETRIES} consecutive InvalidData packets while demuxing"
+                        )));
+                    }
+                    // Skip corrupt packet and attempt to re-sync within bounded retry cap
+                    continue;
+                }
+                Err(e) => {
+                    return Err(DemuxError::Io(format!("FFmpeg demuxing error: {}", e)));
+                }
+            }
         }
     }
 
@@ -1524,56 +1693,10 @@ impl Demuxer for UniversalDemuxer {
     }
 
     fn read_packet(&mut self) -> Result<Option<DemuxPacket>, DemuxError> {
-        if let Some(packet) = self.peeked_packet.take() {
-            return Ok(Some(packet));
-        }
-
-        if self.ictx.is_none() {
-            return Err(DemuxError::InvalidHeader(
-                "UniversalDemuxer not initialized".into(),
-            ));
-        }
-
         let mut packet = ffmpeg::Packet::empty();
-        let mut consecutive_invalid_data = 0usize;
-        let mut consecutive_empty_packets = 0usize;
-        loop {
-            let read_res = {
-                let ictx = self.ictx.as_mut().expect("ictx checked above");
-                packet.read(ictx)
-            };
-            match read_res {
-                Ok(()) => {
-                    consecutive_invalid_data = 0;
-                    if self.is_stream_discarded(packet.stream()) {
-                        continue;
-                    }
-                    if packet.size() == 0 || packet.data().is_none_or(|d| d.is_empty()) {
-                        consecutive_empty_packets += 1;
-                        if consecutive_empty_packets > MAX_CONSECUTIVE_EMPTY_PACKETS {
-                            return Err(DemuxError::CorruptedBlock(format!(
-                                "exceeded {MAX_CONSECUTIVE_EMPTY_PACKETS} consecutive 0-byte packets while demuxing"
-                            )));
-                        }
-                        continue;
-                    }
-                    return Ok(Some(self.normalize_packet(&packet)));
-                }
-                Err(ffmpeg::Error::Eof) => return Ok(None),
-                Err(ffmpeg::Error::InvalidData) => {
-                    consecutive_invalid_data += 1;
-                    if consecutive_invalid_data > MAX_CONSECUTIVE_INVALID_DATA_RETRIES {
-                        return Err(DemuxError::CorruptedBlock(format!(
-                            "exceeded {MAX_CONSECUTIVE_INVALID_DATA_RETRIES} consecutive InvalidData packets while demuxing"
-                        )));
-                    }
-                    // Skip corrupt packet and attempt to re-sync within bounded retry cap
-                    continue;
-                }
-                Err(e) => {
-                    return Err(DemuxError::Io(format!("FFmpeg demuxing error: {}", e)));
-                }
-            }
+        match self.read_raw_packet_into(&mut packet)? {
+            Some(meta) => Ok(Some(Self::demux_packet_from_raw(meta, &packet))),
+            None => Ok(None),
         }
     }
 
@@ -1702,11 +1825,16 @@ impl Demuxer for UniversalDemuxer {
         }
 
         // Read the first active packet after seek to establish the exact landed PTS and buffer it
-        // in `self.peeked_packet` so the post-seek keyframe is never dropped.
+        // in `self.peeked_packet` so the post-seek keyframe is never dropped or unnecessarily copied.
         let mut packet = ffmpeg::Packet::empty();
         let mut consecutive_invalid_data = 0usize;
         let mut consecutive_empty_packets = 0usize;
         loop {
+            // SAFETY: `packet.as_mut_ptr()` points to a valid `AVPacket` owned by `packet`;
+            // unreferencing before reading prevents buffer leaks when retrying skipped packets.
+            unsafe {
+                ffmpeg::ffi::av_packet_unref(packet.as_mut_ptr());
+            }
             let read_res = {
                 let ictx = self.ictx.as_mut().expect("ictx checked above");
                 packet.read(ictx)
@@ -1726,9 +1854,9 @@ impl Demuxer for UniversalDemuxer {
                         }
                         continue;
                     }
-                    let demux_packet = self.normalize_packet(&packet);
-                    let landed_pts = demux_packet.pts_ms;
-                    self.peeked_packet = Some(demux_packet);
+                    let meta = self.normalize_packet_meta(&packet);
+                    let landed_pts = meta.pts_ms;
+                    self.peeked_packet = Some((packet, meta));
                     return Ok(landed_pts);
                 }
                 Err(ffmpeg::Error::InvalidData) => {

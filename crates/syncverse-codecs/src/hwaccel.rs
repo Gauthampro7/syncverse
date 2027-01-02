@@ -32,9 +32,11 @@
 //! [`HwDeviceContext`] owns an `AVBufferRef` to the VA-API device and unrefs it on `Drop`.
 //! `AVCodecContext` takes its own reference, so the device outlives the codec context.
 
+use crate::frame::{PlanarPixelFormat, VideoFramePlanar};
 use ffmpeg_next as ffmpeg;
 use std::ffi::CString;
 use std::fmt;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use thiserror::Error;
@@ -1211,6 +1213,7 @@ impl HwNegotiation {
 /// # Safety
 /// Must only be installed on a codec context whose `opaque` points to a live [`HwNegotiation`]
 /// (or is NULL). `fmts` must be an `AV_PIX_FMT_NONE`-terminated list, as FFmpeg guarantees.
+// SAFETY: Installed only on contexts owning an `Arc<HwNegotiation>` that outlives the codec context.
 pub(crate) unsafe extern "C" fn hw_get_format(
     ctx: *mut ffmpeg::ffi::AVCodecContext,
     fmts: *const ffmpeg::ffi::AVPixelFormat,
@@ -1302,27 +1305,347 @@ pub(crate) fn is_hw_surface_pixel_format(pix_fmt: ffmpeg::format::Pixel) -> bool
     )
 }
 
-/// Copies a hardware (`AV_PIX_FMT_VAAPI`) frame into system memory, preserving timestamps and
-/// colour properties. Returns the FFmpeg error code on failure.
-pub(crate) fn transfer_to_system(
+/// Queries whether a hardware `AVFrame`'s `AVHWFramesContext::sw_format` maps directly to a
+/// bi-planar [`PlanarPixelFormat`] (`NV12` or `P010LE`) supported by [`VideoFramePlanar`].
+///
+/// Performs a single zero-allocation pointer read on `hw_frames_ctx` so callers can attempt
+/// direct GPU-to-pool readback without heap overhead on the hot path.
+#[inline]
+pub fn query_hw_transfer_planar_format(
     hw: &ffmpeg::util::frame::Video,
-) -> Result<ffmpeg::util::frame::Video, i32> {
-    let mut sw = ffmpeg::util::frame::Video::empty();
-    // SAFETY: both pointers are valid AVFrames owned by `hw` / `sw`. The destination is empty
-    // (format unset), so FFmpeg picks the first supported transfer format (NV12 / P010) and
-    // allocates its buffers; `av_frame_copy_props` copies pts / best_effort_timestamp / colour
-    // metadata from the source into the destination.
+) -> Option<(PlanarPixelFormat, ffmpeg::ffi::AVPixelFormat)> {
+    use ffmpeg::ffi::AVPixelFormat as P;
+    // SAFETY: `hw.as_ptr()` points to a valid `AVFrame` owned by `hw`. When `hw_frames_ctx` is
+    // non-null, FFmpeg guarantees its `data` pointer points to a live `AVHWFramesContext` for at
+    // least the lifetime of `hw`.
+    let sw_fmt = unsafe {
+        let raw = hw.as_ptr();
+        if raw.is_null() {
+            return None;
+        }
+        let frames_ref = (*raw).hw_frames_ctx;
+        if frames_ref.is_null() || (*frames_ref).data.is_null() {
+            return None;
+        }
+        let frames_ctx = (*frames_ref).data as *const ffmpeg::ffi::AVHWFramesContext;
+        (*frames_ctx).sw_format
+    };
+    match sw_fmt {
+        P::AV_PIX_FMT_NV12 => Some((PlanarPixelFormat::Nv12, P::AV_PIX_FMT_NV12)),
+        P::AV_PIX_FMT_P010LE => Some((PlanarPixelFormat::P010Le, P::AV_PIX_FMT_P010LE)),
+        _ => None,
+    }
+}
+
+/// Removes all side-data entries currently attached to `frame` without freeing its pixel plane
+/// buffers, preventing unbounded side-data accumulation when reusing a persistent `AVFrame`
+/// across repeated `av_frame_copy_props` calls.
+pub fn clear_frame_side_data(frame: &mut ffmpeg::util::frame::Video) {
+    // SAFETY: `frame.as_mut_ptr()` points to a valid exclusively borrowed `AVFrame`. Each
+    // iteration removes the last valid side-data entry (`nb_side_data - 1`) via
+    // `av_frame_remove_side_data`, which strictly decrements `nb_side_data` until zero.
     unsafe {
-        let ret = ffmpeg::ffi::av_hwframe_transfer_data(sw.as_mut_ptr(), hw.as_ptr(), 0);
+        let raw = frame.as_mut_ptr();
+        if raw.is_null() {
+            return;
+        }
+        while (*raw).nb_side_data > 0 && !(*raw).side_data.is_null() {
+            let last_idx = ((*raw).nb_side_data - 1) as usize;
+            let entry = *(*raw).side_data.add(last_idx);
+            if entry.is_null() {
+                break;
+            }
+            let sd_type = (*entry).type_;
+            let prev = (*raw).nb_side_data;
+            ffmpeg::ffi::av_frame_remove_side_data(raw, sd_type);
+            if (*raw).nb_side_data >= prev {
+                break;
+            }
+        }
+    }
+}
+
+/// Returns `true` if a persistent staging `sw` frame already owns writable system-memory plane
+/// buffers matching `hw`'s dimensions and expected software transfer format.
+pub fn is_reusable_sw_frame_compatible(
+    hw: &ffmpeg::util::frame::Video,
+    sw: &ffmpeg::util::frame::Video,
+) -> bool {
+    // SAFETY: Both `hw.as_ptr()` and `sw.as_ptr()` are valid `AVFrame` pointers owned by their
+    // Rust wrappers. `av_frame_is_writable` performs a read-only refcount check on `sw->buf[]`.
+    unsafe {
+        let hw_raw = hw.as_ptr();
+        let sw_raw = sw.as_ptr();
+        if hw_raw.is_null() || sw_raw.is_null() {
+            return false;
+        }
+        if (*sw_raw).buf[0].is_null() || (*sw_raw).data[0].is_null() {
+            return false;
+        }
+        if (*sw_raw).width <= 0
+            || (*sw_raw).height <= 0
+            || (*sw_raw).width != (*hw_raw).width
+            || (*sw_raw).height != (*hw_raw).height
+        {
+            return false;
+        }
+        if ffmpeg::ffi::av_frame_is_writable(sw_raw as *mut ffmpeg::ffi::AVFrame) == 0 {
+            return false;
+        }
+        let frames_ref = (*hw_raw).hw_frames_ctx;
+        if frames_ref.is_null() || (*frames_ref).data.is_null() {
+            return false;
+        }
+        let frames_ctx = (*frames_ref).data as *const ffmpeg::ffi::AVHWFramesContext;
+        let expected_sw_fmt = (*frames_ctx).sw_format as std::os::raw::c_int;
+        expected_sw_fmt >= 0 && (*sw_raw).format == expected_sw_fmt
+    }
+}
+
+/// No-op `AVBufferRef` deallocator for non-owning wrappers backed by Rust [`VideoFramePlanar`]
+/// `AlignedBuffer` planes.
+///
+/// # Safety
+/// Must only be paired with [`NonOwningPlanarAvFrame`], whose `Drop` implementation invokes
+/// `av_frame_unref` strictly before the mutable borrow of [`VideoFramePlanar`] ends.
+// SAFETY: No-op free callback used exclusively by `NonOwningPlanarAvFrame` whose Drop unrefs first.
+unsafe extern "C" fn noop_av_buffer_free(_opaque: *mut std::os::raw::c_void, _data: *mut u8) {}
+
+/// RAII non-owning `AVFrame` whose `data[0..2]` and `buf[0..2]` point directly into a borrowed
+/// [`VideoFramePlanar`]'s 64-byte aligned `y_plane` and `uv_plane` buffers (`NV12` / `P010LE`).
+///
+/// Calling `Drop` guarantees `av_frame_unref` runs before the `&'a mut VideoFramePlanar` borrow
+/// expires, releasing the non-owning `AVBufferRef` headers with zero dangling pointers or leaks.
+struct NonOwningPlanarAvFrame<'a> {
+    frame: ffmpeg::util::frame::Video,
+    _borrow: PhantomData<&'a mut VideoFramePlanar>,
+}
+
+impl<'a> NonOwningPlanarAvFrame<'a> {
+    /// Wraps `dst_planar`'s bi-planar `y_plane` and `uv_plane` into a non-owning `AVFrame`
+    /// matching `av_pix_fmt` (`AV_PIX_FMT_NV12` or `AV_PIX_FMT_P010LE`).
+    ///
+    /// Returns `Err(-22)` (`-EINVAL`) if format, dimensions, alignment, strides, or plane byte
+    /// capacities do not satisfy FFmpeg's buffer invariants, or `Err(-12)` (`-ENOMEM`) if
+    /// `av_buffer_create` fails.
+    fn wrap_biplanar(
+        dst_planar: &'a mut VideoFramePlanar,
+        av_pix_fmt: ffmpeg::ffi::AVPixelFormat,
+    ) -> Result<Self, i32> {
+        use ffmpeg::ffi::AVPixelFormat as P;
+        let format_matches = matches!(
+            (dst_planar.format, av_pix_fmt),
+            (PlanarPixelFormat::Nv12, P::AV_PIX_FMT_NV12)
+                | (PlanarPixelFormat::P010Le, P::AV_PIX_FMT_P010LE)
+        );
+        if !format_matches || dst_planar.width == 0 || dst_planar.height == 0 {
+            return Err(-22);
+        }
+        if !dst_planar.y_plane.is_64_aligned() || !dst_planar.uv_plane.is_64_aligned() {
+            return Err(-22);
+        }
+
+        let width_i32 = std::os::raw::c_int::try_from(dst_planar.width).map_err(|_| -22)?;
+        let height_i32 = std::os::raw::c_int::try_from(dst_planar.height).map_err(|_| -22)?;
+        let stride_y_i32 = std::os::raw::c_int::try_from(dst_planar.stride_y).map_err(|_| -22)?;
+        let stride_uv_i32 = std::os::raw::c_int::try_from(dst_planar.stride_uv).map_err(|_| -22)?;
+        if stride_y_i32 <= 0 || stride_uv_i32 <= 0 {
+            return Err(-22);
+        }
+
+        let h = dst_planar.height as usize;
+        let chroma_h = h.div_ceil(2);
+        let needed_y = dst_planar.stride_y.checked_mul(h).ok_or(-22)?;
+        let needed_uv = dst_planar.stride_uv.checked_mul(chroma_h).ok_or(-22)?;
+        let y_len = dst_planar.y_plane.len();
+        let uv_len = dst_planar.uv_plane.len();
+        if y_len < needed_y || uv_len < needed_uv {
+            return Err(-22);
+        }
+
+        let mut guard = Self {
+            frame: ffmpeg::util::frame::Video::empty(),
+            _borrow: PhantomData,
+        };
+        let y_ptr = dst_planar.y_plane.as_mut_slice().as_mut_ptr();
+        let uv_ptr = dst_planar.uv_plane.as_mut_slice().as_mut_ptr();
+
+        // SAFETY:
+        // 1. `guard.frame.as_mut_ptr()` is a freshly allocated, empty `AVFrame` owned by `guard`.
+        // 2. `y_ptr` and `uv_ptr` point to 64-byte aligned, exclusively borrowed writable buffers
+        //    valid for `y_len >= stride_y * height` and `uv_len >= stride_uv * ceil(height / 2)`
+        //    bytes respectively, backed by `dst_planar` for the entire lifetime `'a`.
+        // 3. `av_buffer_create` with `noop_av_buffer_free` and `flags = 0` creates writable
+        //    non-owning `AVBufferRef`s so FFmpeg writes directly into `dst_planar` without
+        //    reallocating or freeing the underlying Rust `AlignedBuffer`s.
+        // 4. `NonOwningPlanarAvFrame::drop` unconditionally calls `av_frame_unref` before `'a`
+        //    ends (including on early `Err` return here), so no `AVBufferRef` or pointer can ever
+        //    outlive `dst_planar`.
+        unsafe {
+            let raw = guard.frame.as_mut_ptr();
+            if raw.is_null() {
+                return Err(-12);
+            }
+            let buf_y = ffmpeg::ffi::av_buffer_create(
+                y_ptr,
+                y_len,
+                Some(noop_av_buffer_free),
+                std::ptr::null_mut(),
+                0,
+            );
+            if buf_y.is_null() {
+                return Err(-12);
+            }
+            (*raw).buf[0] = buf_y;
+
+            let buf_uv = ffmpeg::ffi::av_buffer_create(
+                uv_ptr,
+                uv_len,
+                Some(noop_av_buffer_free),
+                std::ptr::null_mut(),
+                0,
+            );
+            if buf_uv.is_null() {
+                // `guard`'s Drop calls `av_frame_unref` which cleans up `buf_y`.
+                return Err(-12);
+            }
+            (*raw).buf[1] = buf_uv;
+
+            (*raw).data[0] = y_ptr;
+            (*raw).data[1] = uv_ptr;
+            (*raw).linesize[0] = stride_y_i32;
+            (*raw).linesize[1] = stride_uv_i32;
+            (*raw).width = width_i32;
+            (*raw).height = height_i32;
+            (*raw).format = av_pix_fmt as std::os::raw::c_int;
+        }
+
+        Ok(guard)
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut ffmpeg::ffi::AVFrame {
+        // SAFETY: `self.frame` owns a valid allocated `AVFrame` exclusively borrowed by `&mut self`.
+        unsafe { self.frame.as_mut_ptr() }
+    }
+}
+
+impl Drop for NonOwningPlanarAvFrame<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.frame.as_mut_ptr()` is a valid `AVFrame` owned by `self`. Calling
+        // `av_frame_unref` releases all non-owning `AVBufferRef` wrappers (calling
+        // `noop_av_buffer_free`) strictly before the `&'a mut VideoFramePlanar` borrow ends.
+        unsafe {
+            let raw = self.frame.as_mut_ptr();
+            if !raw.is_null() {
+                ffmpeg::ffi::av_frame_unref(raw);
+            }
+        }
+    }
+}
+
+/// Attempts direct GPU-to-pool hardware surface readback via `av_hwframe_transfer_data` directly
+/// into `dst_planar`'s 64-byte aligned `y_plane` and `uv_plane` (`NV12` or `P010LE`), eliminating
+/// both intermediate staging allocation and CPU plane memcpy.
+///
+/// Returns `Ok(())` on success, or `Err(code)` if the driver rejects custom buffer strides or
+/// transfer fails (in which case callers fall back cleanly to [`transfer_to_system_reusable`]).
+pub fn transfer_hw_to_planar_direct(
+    hw: &ffmpeg::util::frame::Video,
+    target_pix_fmt: ffmpeg::ffi::AVPixelFormat,
+    dst_planar: &mut VideoFramePlanar,
+) -> Result<(), i32> {
+    if hw.width() != dst_planar.width || hw.height() != dst_planar.height {
+        return Err(-22);
+    }
+    let mut wrapped = NonOwningPlanarAvFrame::wrap_biplanar(dst_planar, target_pix_fmt)?;
+    // SAFETY:
+    // - `hw.as_ptr()` is a valid hardware `AVFrame` owned by `hw`.
+    // - `wrapped.as_mut_ptr()` is a valid pre-populated non-owning `AVFrame` backed by
+    //   `dst_planar`'s 64B-aligned writable plane buffers with validated strides and sizes.
+    // - `av_hwframe_transfer_data` is synchronous and does not retain `dst->buf[]` beyond return.
+    // - `wrapped` is dropped (invoking `av_frame_unref`) before returning to the caller.
+    let ret = unsafe {
+        ffmpeg::ffi::av_hwframe_transfer_data(wrapped.as_mut_ptr(), hw.as_ptr(), 0)
+    };
+    drop(wrapped);
+    if ret < 0 {
+        return Err(ret);
+    }
+    Ok(())
+}
+
+/// Copies a software bi-planar `NV12` or `P010LE` `AVFrame` directly into `dst_planar` through
+/// the exact same [`NonOwningPlanarAvFrame`] wrapper used by [`transfer_hw_to_planar_direct`],
+/// allowing deterministic bit-exact parity and leak verification on hosts without a hardware GPU.
+pub fn copy_sw_frame_into_planar_direct(
+    src: &ffmpeg::util::frame::Video,
+    dst_planar: &mut VideoFramePlanar,
+) -> Result<(), i32> {
+    if src.width() != dst_planar.width || src.height() != dst_planar.height {
+        return Err(-22);
+    }
+    let av_pix_fmt: ffmpeg::ffi::AVPixelFormat = src.format().into();
+    let mut wrapped = NonOwningPlanarAvFrame::wrap_biplanar(dst_planar, av_pix_fmt)?;
+    // SAFETY:
+    // - `src.as_ptr()` is a valid allocated software `AVFrame` with matching dimensions and format.
+    // - `wrapped.as_mut_ptr()` is a valid non-owning `AVFrame` backed by `dst_planar`'s 64B-aligned
+    //   plane buffers, which is unref'd strictly before this function returns.
+    let ret = unsafe { ffmpeg::ffi::av_frame_copy(wrapped.as_mut_ptr(), src.as_ptr()) };
+    drop(wrapped);
+    if ret < 0 {
+        return Err(ret);
+    }
+    Ok(())
+}
+
+/// Copies a hardware surface frame into a persistent reusable system-memory `dst` frame,
+/// preserving timestamps and colour properties while avoiding per-frame `mmap`/`munmap` churn.
+///
+/// When `dst` already holds writable buffers matching `hw`'s dimensions and transfer format,
+/// its allocations are reused in place (clearing stale side-data before `av_frame_copy_props`).
+/// If dimensions/format changed or the driver rejects buffer reuse, `dst` is cleanly unref'd and
+/// reallocated once for subsequent frames.
+pub fn transfer_to_system_reusable(
+    hw: &ffmpeg::util::frame::Video,
+    dst: &mut ffmpeg::util::frame::Video,
+) -> Result<(), i32> {
+    let reusable = is_reusable_sw_frame_compatible(hw, dst);
+    if reusable {
+        clear_frame_side_data(dst);
+        // SAFETY: Both pointers are valid `AVFrame`s. `dst` was verified writable with matching
+        // dimensions and software transfer format; `av_hwframe_transfer_data` writes directly into
+        // `dst`'s existing plane buffers without reallocating.
+        let ret = unsafe { ffmpeg::ffi::av_hwframe_transfer_data(dst.as_mut_ptr(), hw.as_ptr(), 0) };
+        if ret == 0 {
+            // SAFETY: Both pointers are valid `AVFrame`s and stale side data on `dst` was cleared
+            // above so `av_frame_copy_props` copies fresh timestamps/colorimetry without leaking.
+            let prop_ret =
+                unsafe { ffmpeg::ffi::av_frame_copy_props(dst.as_mut_ptr(), hw.as_ptr()) };
+            if prop_ret < 0 {
+                return Err(prop_ret);
+            }
+            return Ok(());
+        }
+    }
+
+    // Either first transfer, format/dimension change, or driver rejected custom/reused buffers:
+    // unref `dst` so FFmpeg allocates fresh compatible plane buffers retained for future frames.
+    // SAFETY: Both pointers are valid `AVFrame`s owned by `hw` and `dst`. Unreferencing `dst`
+    // leaves it empty so `av_hwframe_transfer_data` selects the driver's preferred software format
+    // and allocates buffers; `av_frame_copy_props` then copies timestamps and colour properties.
+    unsafe {
+        ffmpeg::ffi::av_frame_unref(dst.as_mut_ptr());
+        let ret = ffmpeg::ffi::av_hwframe_transfer_data(dst.as_mut_ptr(), hw.as_ptr(), 0);
         if ret < 0 {
             return Err(ret);
         }
-        let ret = ffmpeg::ffi::av_frame_copy_props(sw.as_mut_ptr(), hw.as_ptr());
+        let ret = ffmpeg::ffi::av_frame_copy_props(dst.as_mut_ptr(), hw.as_ptr());
         if ret < 0 {
             return Err(ret);
         }
     }
-    Ok(sw)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1517,6 +1840,7 @@ mod tests {
         // Verify generalized `hw_get_format` negotiates `AV_PIX_FMT_D3D11` and detects profile fallback.
         use ffmpeg::ffi::AVPixelFormat as P;
         let neg = HwNegotiation::new(P::AV_PIX_FMT_D3D11);
+        // SAFETY: Zeroed `AVCodecContext` with only `opaque` inspected by `hw_get_format`.
         let mut fake_ctx: ffmpeg::ffi::AVCodecContext = unsafe { std::mem::zeroed() };
         fake_ctx.opaque = (&neg as *const HwNegotiation) as *mut std::os::raw::c_void;
 
@@ -1528,6 +1852,7 @@ mod tests {
 
         // Second call without D3D11 simulates driver profile rejection -> falls back to NV12 and records ProfileUnsupported.
         let offered_sw_only = [P::AV_PIX_FMT_NV12, P::AV_PIX_FMT_YUV420P, P::AV_PIX_FMT_NONE];
+        // SAFETY: `fake_ctx` has valid `opaque` pointing to `neg`, and `offered_sw_only` is NONE-terminated.
         let fallback = unsafe { hw_get_format(&mut fake_ctx, offered_sw_only.as_ptr()) };
         assert_eq!(fallback, P::AV_PIX_FMT_NV12);
         assert_eq!(neg.take_failure(), Some(HwFallbackReason::ProfileUnsupported));
