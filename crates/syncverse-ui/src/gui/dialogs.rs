@@ -1387,6 +1387,8 @@ pub struct OpenUrlDialog {
     pub error_msg: Option<String>,
     /// Requests initial focus on the URL input field when freshly opened.
     request_focus: bool,
+    /// Inline confirmation feedback for bookmark pin/remove actions.
+    copy_feedback: CopyFeedback,
 }
 
 impl OpenUrlDialog {
@@ -1642,14 +1644,36 @@ impl OpenUrlDialog {
                         });
 
                     if let Some(url) = toggle_pin_url {
-                        if bookmarks.toggle_pin(&url).is_some() {
+                        if let Some(now_pinned) = bookmarks.toggle_pin(&url) {
                             bookmarks_mutated = true;
+                            self.copy_feedback
+                                .trigger(if now_pinned { "url_bm_pinned" } else { "url_bm_unpinned" });
                         }
                     }
                     if let Some(url) = remove_url {
                         if bookmarks.remove(&url) {
                             bookmarks_mutated = true;
+                            self.copy_feedback.trigger("url_bm_removed");
                         }
+                    }
+                    if self.copy_feedback.is_copied("url_bm_pinned") {
+                        ui.label(
+                            RichText::new("✓ Stream pinned")
+                                .small()
+                                .color(Color32::from_rgb(74, 222, 128)),
+                        );
+                    } else if self.copy_feedback.is_copied("url_bm_unpinned") {
+                        ui.label(
+                            RichText::new("✓ Stream unpinned")
+                                .small()
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    } else if self.copy_feedback.is_copied("url_bm_removed") {
+                        ui.label(
+                            RichText::new("✓ Bookmark removed")
+                                .small()
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        );
                     }
                     if let Some(url) = open_url {
                         self.url_input = url;
@@ -2176,6 +2200,8 @@ pub struct BookmarksChaptersDialog {
     pub new_label: String,
     /// Requests initial focus for the inline label box when opened.
     request_focus: bool,
+    /// Inline confirmation feedback for bookmark add/remove/export actions.
+    copy_feedback: CopyFeedback,
 }
 
 impl BookmarksChaptersDialog {
@@ -2304,10 +2330,18 @@ impl BookmarksChaptersDialog {
                             trimmed.to_string()
                         };
                         self.new_label.clear();
+                        self.copy_feedback.trigger("bm_added");
                         emitted = Some(BookmarksChaptersAction::AddBookmark {
                             timestamp_ms: current_ms,
                             label,
                         });
+                    }
+                    if self.copy_feedback.is_copied("bm_added") {
+                        ui.label(
+                            RichText::new("✓ Saved")
+                                .small()
+                                .color(Color32::from_rgb(74, 222, 128)),
+                        );
                     }
                 });
 
@@ -2521,15 +2555,16 @@ impl BookmarksChaptersDialog {
 
                 // Footer actions: Export .MD + Close
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !bookmarks.is_empty(),
-                            egui::Button::new("💾 Export .MD"),
-                        )
+                    let export_resp = ui
+                        .add_enabled_ui(!bookmarks.is_empty(), |ui| {
+                            self.copy_feedback
+                                .button_with_labels(ui, "bm_export", "💾 Export .MD", "✓ Exported")
+                        })
+                        .inner
                         .on_hover_text("Export saved bookmarks for this media to a Markdown file")
-                        .on_disabled_hover_text("Add at least one bookmark to export Markdown")
-                        .clicked()
-                    {
+                        .on_disabled_hover_text("Add at least one bookmark to export Markdown");
+                    if export_resp.clicked() && !bookmarks.is_empty() {
+                        self.copy_feedback.trigger("bm_export");
                         emitted = Some(BookmarksChaptersAction::ExportMarkdown);
                     }
 

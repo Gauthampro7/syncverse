@@ -460,7 +460,7 @@ impl PlaybackControlsBar {
     }
 
     /// Renders the interactive seekbar track with hover preview tooltip and debounced scrubbing.
-    fn render_seekbar(
+    pub fn render_seekbar(
         ui: &mut Ui,
         snapshot: &PlayerUiSnapshot,
         state: &mut ControlsBarState,
@@ -693,7 +693,7 @@ impl PlaybackControlsBar {
                     pulse_radius,
                     Stroke::new(1.5, Color32::from_rgba_unmultiplied(56, 189, 248, pulse_alpha)),
                 );
-                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
 
             if is_active {

@@ -1,6 +1,7 @@
 //! Playlist and folder queue management, auto-advancing, shuffle, and repeat modes.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use egui::{Align2, Color32, Context, RichText, Stroke, Vec2};
 use crate::gui::theme;
 
@@ -952,17 +953,33 @@ pub enum PlaylistAction {
     ClearQueue,
 }
 
+/// Confirmation arming & inline feedback duration for destructive/queue actions.
+const PLAYLIST_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+
 /// Modal or floating dialog presenting the playlist queue and playback order controls.
 #[derive(Debug, Clone, Default)]
 pub struct PlaylistDialog {
     /// Whether the playlist window is open.
     pub is_open: bool,
+    /// Deadline until which a second click on `Clear` confirms clearing the queue.
+    pub clear_armed_until: Option<Instant>,
+    /// Transient inline action feedback `(message, expiry_instant)`.
+    pub action_feedback: Option<(String, Instant)>,
 }
 
 impl PlaylistDialog {
     /// Constructs a new `PlaylistDialog`.
     pub fn new() -> Self {
-        Self { is_open: false }
+        Self {
+            is_open: false,
+            clear_armed_until: None,
+            action_feedback: None,
+        }
+    }
+
+    /// Sets transient inline action feedback visible for 2 seconds.
+    fn set_feedback(&mut self, msg: impl Into<String>, now: Instant) {
+        self.action_feedback = Some((msg.into(), now + PLAYLIST_FEEDBACK_DURATION));
     }
 
     /// Opens the playlist dialog window.
@@ -973,6 +990,7 @@ impl PlaylistDialog {
     /// Closes the playlist dialog window.
     pub fn close(&mut self) {
         self.is_open = false;
+        self.clear_armed_until = None;
     }
 
     /// Toggles open/close state.
@@ -988,6 +1006,22 @@ impl PlaylistDialog {
     ) -> Option<PlaylistAction> {
         if !self.is_open {
             return None;
+        }
+
+        let now = Instant::now();
+        if let Some(until) = self.clear_armed_until {
+            if now >= until {
+                self.clear_armed_until = None;
+            } else {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+            }
+        }
+        if let Some((_, until)) = &self.action_feedback {
+            if now >= *until {
+                self.action_feedback = None;
+            } else {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+            }
         }
 
         let mut action = None;
@@ -1027,13 +1061,40 @@ impl PlaylistDialog {
                     if save_btn.clicked() {
                         action = Some(PlaylistAction::SaveM3u);
                     }
+
+                    let clear_armed = has_items
+                        && self
+                            .clear_armed_until
+                            .is_some_and(|until| now < until);
+                    let clear_btn_widget = if clear_armed {
+                        egui::Button::new(
+                            RichText::new("⚠ Confirm Clear?")
+                                .color(Color32::from_rgb(254, 240, 138))
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 90))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(245, 158, 11)))
+                    } else {
+                        egui::Button::new("🗑️ Clear")
+                    };
                     let clear_btn = ui
-                        .add_enabled(has_items, egui::Button::new("🗑️ Clear"))
-                        .on_hover_text("Clear all tracks from queue")
+                        .add_enabled(has_items, clear_btn_widget)
+                        .on_hover_text(if clear_armed {
+                            "Click again within 2s to clear all tracks from queue"
+                        } else {
+                            "Clear all tracks from queue (click twice to confirm)"
+                        })
                         .on_disabled_hover_text("Playlist is already empty");
                     if clear_btn.clicked() {
-                        manager.clear();
-                        action = Some(PlaylistAction::ClearQueue);
+                        if clear_armed {
+                            manager.clear();
+                            self.clear_armed_until = None;
+                            self.set_feedback("Queue cleared", now);
+                            action = Some(PlaylistAction::ClearQueue);
+                        } else {
+                            self.clear_armed_until = Some(now + PLAYLIST_FEEDBACK_DURATION);
+                            self.set_feedback("Click Clear again to confirm", now);
+                        }
                     }
 
                     ui.separator();
@@ -1054,6 +1115,12 @@ impl PlaylistDialog {
                     };
                     if ui.button(shuffle_btn).clicked() {
                         manager.toggle_shuffle();
+                        let label = if manager.shuffle_enabled {
+                            "Shuffle enabled"
+                        } else {
+                            "Shuffle disabled"
+                        };
+                        self.set_feedback(label, now);
                     }
                     ui.visuals_mut().widgets = saved_widgets.clone();
 
@@ -1083,119 +1150,146 @@ impl PlaylistDialog {
                         .clicked()
                     {
                         manager.cycle_repeat();
+                        let label = match manager.repeat_mode {
+                            PlaylistRepeatMode::Off => "Repeat: Off",
+                            PlaylistRepeatMode::Track => "Repeat: Track",
+                            PlaylistRepeatMode::All => "Repeat: All",
+                        };
+                        self.set_feedback(label, now);
                     }
                     ui.visuals_mut().widgets = saved_widgets;
                 });
 
                 ui.separator();
 
-                ui.label(
-                    RichText::new(format!("Tracks in queue: {}", manager.items.len()))
-                        .italics()
-                        .color(Color32::from_rgb(156, 163, 175)),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("Tracks in queue: {}", manager.items.len()))
+                            .italics()
+                            .color(Color32::from_rgb(156, 163, 175)),
+                    );
+                    if let Some((ref msg, until)) = self.action_feedback {
+                        if now < until {
+                            let color = if self.clear_armed_until.is_some_and(|u| now < u) {
+                                Color32::from_rgb(251, 191, 36)
+                            } else {
+                                theme::ACCENT_GREEN
+                            };
+                            ui.label(RichText::new(format!("· {msg}")).small().strong().color(color));
+                        }
+                    }
+                });
 
                 ui.add_space(4.0);
 
                 let scroll_max_h = (ui.available_height() - 12.0).max(80.0);
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_max_h)
-                    .show(ui, |ui| {
-                    if manager.items.is_empty() {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Playlist queue is empty.\nOpen a video, drop a file, or click 'Add...' to queue files.")
-                                    .color(Color32::from_rgb(100, 116, 139)),
-                            );
-                        });
-                    } else {
-                        let mut selected_to_play = None;
-                        let mut move_up_idx = None;
-                        let mut move_down_idx = None;
-                        let mut remove_idx = None;
-                        let mut reorder: Option<(usize, usize)> = None;
-
-                        for (idx, item) in manager.items.iter().enumerate() {
-                            let is_current = manager.current_index == Some(idx);
-                            let title = format!("{}. {}", idx + 1, item.filename);
-
-                            let text = if is_current {
-                                RichText::new(format!("▶ {}", title))
-                                    .strong()
-                                    .color(Color32::from_rgb(56, 189, 248))
-                            } else {
-                                RichText::new(format!("   {}", title))
-                                    .color(Color32::WHITE)
-                            };
-
-                            let row = ui.horizontal(|ui| {
-                                ui.dnd_drag_source(ui.make_persistent_id(("queue_drag", idx)), idx, |ui| {
-                                    ui.label(RichText::new("⠿").color(Color32::from_rgb(156, 163, 175)));
-                                })
-                                .response
-                                .on_hover_text("Drag to reorder");
-                                let up_enabled = idx > 0;
-                                if ui.add_enabled(up_enabled, egui::Button::new("▲").small()).on_hover_text("Move track up").clicked() {
-                                    move_up_idx = Some(idx);
-                                }
-                                let down_enabled = idx + 1 < manager.items.len();
-                                if ui.add_enabled(down_enabled, egui::Button::new("▼").small()).on_hover_text("Move track down").clicked() {
-                                    move_down_idx = Some(idx);
-                                }
-                                if ui.button(RichText::new("✖").small().color(Color32::from_rgb(239, 68, 68))).on_hover_text("Remove track from queue").clicked() {
-                                    remove_idx = Some(idx);
-                                }
-
-                                let resp = ui
-                                    .scope(|ui| {
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                        ui.selectable_label(is_current, text)
-                                    })
-                                    .inner
-                                    .on_hover_text(&title);
-                                if resp.clicked() || resp.double_clicked() {
-                                    selected_to_play = Some(idx);
-                                }
-                            });
-                            let drop_zone = ui.interact(
-                                row.response.rect,
-                                ui.make_persistent_id(("queue_drop", idx)),
-                                egui::Sense::hover(),
-                            );
-                            if let Some(from) = drop_zone.dnd_hover_payload::<usize>() {
-                                let y = if *from <= idx { drop_zone.rect.bottom() } else { drop_zone.rect.top() };
-                                ui.painter().hline(
-                                    drop_zone.rect.x_range(),
-                                    y,
-                                    egui::Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                if manager.items.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .max_height(scroll_max_h)
+                        .show(ui, |ui| {
+                            ui.add_space(20.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("Playlist queue is empty.\nOpen a video, drop a file, or click 'Add...' to queue files.")
+                                        .color(Color32::from_rgb(100, 116, 139)),
                                 );
-                            }
-                            if let Some(from) = drop_zone.dnd_release_payload::<usize>() {
-                                reorder = Some((*from, idx));
-                            }
-                        }
+                            });
+                        });
+                } else {
+                    let row_h = ui.spacing().interact_size.y.max(22.0);
+                    let mut selected_to_play = None;
+                    let mut move_up_idx = None;
+                    let mut move_down_idx = None;
+                    let mut remove_idx = None;
+                    let mut reorder: Option<(usize, usize)> = None;
 
-                        if let Some((from, to)) = reorder {
-                            manager.move_item(from, to);
-                        }
+                    egui::ScrollArea::vertical()
+                        .max_height(scroll_max_h)
+                        .show_rows(ui, row_h, manager.items.len(), |ui, row_range| {
+                            for idx in row_range {
+                                let item = &manager.items[idx];
+                                let is_current = manager.current_index == Some(idx);
+                                let title = format!("{}. {}", idx + 1, item.filename);
 
-                        if let Some(idx) = move_up_idx {
-                            manager.move_up(idx);
-                        }
-                        if let Some(idx) = move_down_idx {
-                            manager.move_down(idx);
-                        }
-                        if let Some(idx) = remove_idx {
-                            manager.remove_item(idx);
-                        }
-                        if let Some(idx) = selected_to_play {
-                            if let Some(path) = manager.select_index(idx) {
-                                action = Some(PlaylistAction::PlayTrack(path));
+                                let text = if is_current {
+                                    RichText::new(format!("▶ {}", title))
+                                        .strong()
+                                        .color(Color32::from_rgb(56, 189, 248))
+                                } else {
+                                    RichText::new(format!("   {}", title))
+                                        .color(Color32::WHITE)
+                                };
+
+                                let row = ui.horizontal(|ui| {
+                                    ui.dnd_drag_source(ui.make_persistent_id(("queue_drag", idx)), idx, |ui| {
+                                        ui.label(RichText::new("⠿").color(Color32::from_rgb(156, 163, 175)));
+                                    })
+                                    .response
+                                    .on_hover_text("Drag to reorder");
+                                    let up_enabled = idx > 0;
+                                    if ui.add_enabled(up_enabled, egui::Button::new("▲").small()).on_hover_text("Move track up").clicked() {
+                                        move_up_idx = Some(idx);
+                                    }
+                                    let down_enabled = idx + 1 < manager.items.len();
+                                    if ui.add_enabled(down_enabled, egui::Button::new("▼").small()).on_hover_text("Move track down").clicked() {
+                                        move_down_idx = Some(idx);
+                                    }
+                                    if ui.button(RichText::new("✖").small().color(Color32::from_rgb(239, 68, 68))).on_hover_text("Remove track from queue").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+
+                                    let resp = ui
+                                        .scope(|ui| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            ui.selectable_label(is_current, text)
+                                        })
+                                        .inner
+                                        .on_hover_text(&title);
+                                    if resp.clicked() || resp.double_clicked() {
+                                        selected_to_play = Some(idx);
+                                    }
+                                });
+                                let drop_zone = ui.interact(
+                                    row.response.rect,
+                                    ui.make_persistent_id(("queue_drop", idx)),
+                                    egui::Sense::hover(),
+                                );
+                                if let Some(from) = drop_zone.dnd_hover_payload::<usize>() {
+                                    let y = if *from <= idx { drop_zone.rect.bottom() } else { drop_zone.rect.top() };
+                                    ui.painter().hline(
+                                        drop_zone.rect.x_range(),
+                                        y,
+                                        egui::Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    );
+                                }
+                                if let Some(from) = drop_zone.dnd_release_payload::<usize>() {
+                                    reorder = Some((*from, idx));
+                                }
                             }
+                        });
+
+                    if let Some((from, to)) = reorder {
+                        manager.move_item(from, to);
+                        self.set_feedback("Track reordered", now);
+                    }
+                    if let Some(idx) = move_up_idx {
+                        manager.move_up(idx);
+                        self.set_feedback("Moved track up", now);
+                    }
+                    if let Some(idx) = move_down_idx {
+                        manager.move_down(idx);
+                        self.set_feedback("Moved track down", now);
+                    }
+                    if let Some(idx) = remove_idx {
+                        manager.remove_item(idx);
+                        self.set_feedback("Track removed", now);
+                    }
+                    if let Some(idx) = selected_to_play {
+                        if let Some(path) = manager.select_index(idx) {
+                            action = Some(PlaylistAction::PlayTrack(path));
                         }
                     }
-                });
+                }
             });
 
         self.is_open = is_open;
