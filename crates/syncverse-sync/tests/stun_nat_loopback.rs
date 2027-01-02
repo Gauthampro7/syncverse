@@ -5,9 +5,10 @@
 //! about the behaviour of real routers.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -149,31 +150,53 @@ struct FakeStun {
 impl FakeStun {
     fn start(drop_first: usize, fixed: Option<SocketAddr>) -> Self {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        // Use non-blocking mode rather than a short SO_RCVTIMEO: on Windows Winsock2/afd.sys,
+        // blocking recv_from with a short read timeout cancels its IRP on every tick and can
+        // drop loopback datagrams racing with cancellation.
+        sock.set_nonblocking(true).unwrap();
         let addr = sock.local_addr().unwrap();
         let seen = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (seen2, stop2) = (seen.clone(), stop.clone());
+        let ready = Arc::new(Barrier::new(2));
+        let (seen2, stop2, ready2) = (seen.clone(), stop.clone(), ready.clone());
         let handle = thread::spawn(move || {
+            ready2.wait();
             let mut buf = [0u8; 1500];
-            while !stop2.load(Ordering::Relaxed) {
-                let Ok((n, from)) = sock.recv_from(&mut buf) else {
-                    continue;
-                };
+            let handle_one = |sock: &UdpSocket, n: usize, from: SocketAddr, buf: &[u8]| {
                 if !looks_like_stun(&buf[..n]) {
-                    continue;
+                    return;
                 }
                 let k = seen2.fetch_add(1, Ordering::SeqCst);
                 if k < drop_first {
-                    continue;
+                    return;
                 }
                 let mut id = [0u8; 12];
                 id.copy_from_slice(&buf[8..20]);
                 let reply = encode_binding_success(&TransactionId(id), fixed.unwrap_or(from));
                 let _ = sock.send_to(&reply, from);
+            };
+            while !stop2.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    match sock.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            drained = true;
+                            handle_one(&sock, n, from, &buf);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            // Final drain of any datagrams already queued in the kernel buffer on shutdown.
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                handle_one(&sock, n, from, &buf);
             }
         });
+        ready.wait();
         Self {
             addr,
             seen,
@@ -185,7 +208,7 @@ impl FakeStun {
 
 impl Drop for FakeStun {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -228,16 +251,24 @@ fn binding_retries_after_dropped_requests_and_times_out() {
         binding_request(&client, dead.addr, &fast_stun()),
         Err(StunError::Timeout)
     );
-    // The client returns Timeout immediately after the 4th wait expires; on a
-    // constrained 2-vCPU runner the FakeStun thread may not have drained the
+    // Capture the STUN exchange duration immediately before polling the background server.
+    let elapsed = start.elapsed();
+    // On a constrained 2-vCPU runner the FakeStun thread may not have drained the
     // 4th UDP datagram yet. Poll briefly before asserting the exact count.
     let wait_deadline = Instant::now() + Duration::from_secs(3);
     while dead.seen.load(Ordering::SeqCst) < 4 && Instant::now() < wait_deadline {
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(dead.seen.load(Ordering::SeqCst), 4, "four transmissions");
-    assert!(start.elapsed() >= Duration::from_millis(390));
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // RFC 8489 doubling backoff with rto=100ms, attempts=4: 100 + 200 + 400 + 800 = 1500ms.
+    assert!(
+        elapsed >= Duration::from_millis(1400),
+        "expected >= 1400ms across 4 backoff attempts, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "STUN timeout exceeded scheduling ceiling: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -293,7 +324,7 @@ impl SimNat {
         let inside = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         let outside_adv = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         for s in [&inside, &outside_adv] {
-            s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            s.set_nonblocking(true).unwrap();
         }
         let remote_public = Arc::new(Mutex::new(None::<SocketAddr>));
         let allowed = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
@@ -304,59 +335,88 @@ impl SimNat {
         // Outside socket used for sending: the advertised one (cone) or a fresh one (symmetric).
         let out_send = if symmetric {
             let s = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-            s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+            s.set_nonblocking(true).unwrap();
             s
         } else {
             outside_adv.clone()
         };
 
+        let mut listeners = vec![outside_adv.clone()];
+        if symmetric {
+            listeners.push(out_send.clone());
+        }
+        let ready = Arc::new(Barrier::new(2 + listeners.len()));
+
         {
-            let (inside, out_send, remote, allowed, app, stop) = (
+            let (inside, out_send, remote, allowed, app, stop, ready) = (
                 inside.clone(),
                 out_send.clone(),
                 remote_public.clone(),
                 allowed.clone(),
                 app_addr.clone(),
                 stop.clone(),
+                ready.clone(),
             );
             threads.push(thread::spawn(move || {
+                ready.wait();
                 let mut buf = [0u8; 1500];
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok((n, from)) = inside.recv_from(&mut buf) {
-                        *app.lock().unwrap() = Some(from);
-                        let dest = *remote.lock().unwrap();
-                        if let Some(dest) = dest {
-                            allowed.lock().unwrap().insert(dest);
-                            let _ = out_send.send_to(&buf[..n], dest);
+                while !stop.load(Ordering::Acquire) {
+                    let mut drained = false;
+                    loop {
+                        match inside.recv_from(&mut buf) {
+                            Ok((n, from)) => {
+                                drained = true;
+                                *app.lock().unwrap() = Some(from);
+                                let dest = *remote.lock().unwrap();
+                                if let Some(dest) = dest {
+                                    allowed.lock().unwrap().insert(dest);
+                                    let _ = out_send.send_to(&buf[..n], dest);
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(_) => break,
                         }
+                    }
+                    if !drained {
+                        thread::sleep(Duration::from_millis(2));
                     }
                 }
             }));
         }
-        let mut listeners = vec![outside_adv.clone()];
-        if symmetric {
-            listeners.push(out_send.clone());
-        }
         for out in listeners {
-            let (inside, allowed, app, stop) = (
+            let (inside, allowed, app, stop, ready) = (
                 inside.clone(),
                 allowed.clone(),
                 app_addr.clone(),
                 stop.clone(),
+                ready.clone(),
             );
             threads.push(thread::spawn(move || {
+                ready.wait();
                 let mut buf = [0u8; 1500];
-                while !stop.load(Ordering::Relaxed) {
-                    if let Ok((n, src)) = out.recv_from(&mut buf) {
-                        if allowed.lock().unwrap().contains(&src) {
-                            if let Some(app) = *app.lock().unwrap() {
-                                let _ = inside.send_to(&buf[..n], app);
+                while !stop.load(Ordering::Acquire) {
+                    let mut drained = false;
+                    loop {
+                        match out.recv_from(&mut buf) {
+                            Ok((n, src)) => {
+                                drained = true;
+                                if allowed.lock().unwrap().contains(&src) {
+                                    if let Some(app) = *app.lock().unwrap() {
+                                        let _ = inside.send_to(&buf[..n], app);
+                                    }
+                                }
                             }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(_) => break,
                         }
+                    }
+                    if !drained {
+                        thread::sleep(Duration::from_millis(2));
                     }
                 }
             }));
         }
+        ready.wait();
         Self {
             inside,
             outside_adv,

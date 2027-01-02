@@ -4,10 +4,10 @@
 //! RFC 6886 on a high loopback port. Real router behaviour is not covered.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -200,13 +200,14 @@ impl FakeIgd {
         listener.set_nonblocking(true).unwrap();
         let http_addr = listener.local_addr().unwrap();
         let ssdp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        ssdp.set_read_timeout(Some(Duration::from_millis(10)))
-            .unwrap();
+        ssdp.set_nonblocking(true).unwrap();
         let ssdp_addr = ssdp.local_addr().unwrap();
+        let ready = Arc::new(Barrier::new(3));
 
-        let (st, sp) = (state.clone(), stop.clone());
+        let (st, sp, r_http) = (state.clone(), stop.clone(), ready.clone());
         let http = thread::spawn(move || {
-            while !sp.load(Ordering::Relaxed) {
+            r_http.wait();
+            while !sp.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut s, _)) => {
                         s.set_nonblocking(false).unwrap();
@@ -216,19 +217,32 @@ impl FakeIgd {
                 }
             }
         });
-        let sp = stop.clone();
+        let (sp, r_ssdp) = (stop.clone(), ready.clone());
         let ssdp_thread = thread::spawn(move || {
+            r_ssdp.wait();
             let mut buf = [0u8; 1024];
-            while !sp.load(Ordering::Relaxed) {
-                if let Ok((_, from)) = ssdp.recv_from(&mut buf) {
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
-                         LOCATION: http://{http_addr}/root.xml\r\n\r\n"
-                    );
-                    let _ = ssdp.send_to(reply.as_bytes(), from);
+            while !sp.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    match ssdp.recv_from(&mut buf) {
+                        Ok((_, from)) => {
+                            drained = true;
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\
+                                 LOCATION: http://{http_addr}/root.xml\r\n\r\n"
+                            );
+                            let _ = ssdp.send_to(reply.as_bytes(), from);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         });
+        ready.wait();
         Self {
             ssdp_addr,
             state,
@@ -487,67 +501,86 @@ struct FakePmp {
 impl FakePmp {
     fn start(drop_first: usize) -> Self {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        sock.set_read_timeout(Some(Duration::from_millis(10)))
-            .unwrap();
+        sock.set_nonblocking(true).unwrap();
         let addr = sock.local_addr().unwrap();
         let state = Arc::new(Mutex::new(PmpState::default()));
         let drop_first = Arc::new(AtomicUsize::new(drop_first));
         let stop = Arc::new(AtomicBool::new(false));
-        let (st, df, sp) = (state.clone(), drop_first.clone(), stop.clone());
+        let ready = Arc::new(Barrier::new(2));
+        let (st, df, sp, r) = (
+            state.clone(),
+            drop_first.clone(),
+            stop.clone(),
+            ready.clone(),
+        );
         let handle = thread::spawn(move || {
+            r.wait();
             let mut buf = [0u8; 64];
-            while !sp.load(Ordering::Relaxed) {
-                let Ok((n, from)) = sock.recv_from(&mut buf) else {
-                    continue;
-                };
-                let mut s = st.lock().unwrap();
-                s.requests += 1;
-                if df.load(Ordering::SeqCst) > 0 {
-                    df.fetch_sub(1, Ordering::SeqCst);
-                    continue;
-                }
-                if n < 2 || buf[0] != 0 {
-                    continue;
-                }
-                let op = buf[1];
-                let mut reply = vec![0u8, 128 + op];
-                reply.extend_from_slice(&s.result_code.to_be_bytes());
-                reply.extend_from_slice(&1234u32.to_be_bytes());
-                match op {
-                    0 => reply.extend_from_slice(&[203, 0, 113, 9]),
-                    1 if n == 12 => {
-                        s.map_requests += 1;
-                        let internal = u16::from_be_bytes([buf[4], buf[5]]);
-                        let suggested = u16::from_be_bytes([buf[6], buf[7]]);
-                        let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
-                        let mut external = if suggested == 0 {
-                            internal + 1000
-                        } else {
-                            suggested
-                        };
-                        if s.result_code == 0 {
-                            if lifetime == 0 {
-                                s.mappings.remove(&internal);
-                                external = 0;
-                            } else {
-                                s.mappings.insert(
-                                    internal,
-                                    (
-                                        external,
-                                        Instant::now() + Duration::from_secs(u64::from(lifetime)),
-                                    ),
-                                );
-                            }
+            while !sp.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    let (n, from) = match sock.recv_from(&mut buf) {
+                        Ok(pair) => {
+                            drained = true;
+                            pair
                         }
-                        reply.extend_from_slice(&internal.to_be_bytes());
-                        reply.extend_from_slice(&external.to_be_bytes());
-                        reply.extend_from_slice(&lifetime.to_be_bytes());
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    };
+                    let mut s = st.lock().unwrap();
+                    s.requests += 1;
+                    if df.load(Ordering::SeqCst) > 0 {
+                        df.fetch_sub(1, Ordering::SeqCst);
+                        continue;
                     }
-                    _ => continue,
+                    if n < 2 || buf[0] != 0 {
+                        continue;
+                    }
+                    let op = buf[1];
+                    let mut reply = vec![0u8, 128 + op];
+                    reply.extend_from_slice(&s.result_code.to_be_bytes());
+                    reply.extend_from_slice(&1234u32.to_be_bytes());
+                    match op {
+                        0 => reply.extend_from_slice(&[203, 0, 113, 9]),
+                        1 if n == 12 => {
+                            s.map_requests += 1;
+                            let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                            let suggested = u16::from_be_bytes([buf[6], buf[7]]);
+                            let lifetime = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                            let mut external = if suggested == 0 {
+                                internal + 1000
+                            } else {
+                                suggested
+                            };
+                            if s.result_code == 0 {
+                                if lifetime == 0 {
+                                    s.mappings.remove(&internal);
+                                    external = 0;
+                                } else {
+                                    s.mappings.insert(
+                                        internal,
+                                        (
+                                            external,
+                                            Instant::now()
+                                                + Duration::from_secs(u64::from(lifetime)),
+                                        ),
+                                    );
+                                }
+                            }
+                            reply.extend_from_slice(&internal.to_be_bytes());
+                            reply.extend_from_slice(&external.to_be_bytes());
+                            reply.extend_from_slice(&lifetime.to_be_bytes());
+                        }
+                        _ => continue,
+                    }
+                    let _ = sock.send_to(&reply, from);
                 }
-                let _ = sock.send_to(&reply, from);
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
+                }
             }
         });
+        ready.wait();
         Self {
             addr,
             state,

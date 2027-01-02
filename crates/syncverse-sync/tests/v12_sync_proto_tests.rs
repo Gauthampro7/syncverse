@@ -3,6 +3,7 @@
 //! 2. Pure-Rust RFC 6887 PCP version 2 IPv4 + IPv6 `MAP` client & guard integration.
 //! 3. Cross-platform dual-stack UDP bind helper (`bind_dual_stack_udp`).
 
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -442,7 +443,7 @@ struct FakePcpServer {
 impl FakePcpServer {
     fn start(bind_addr: &str, reply_ip: IpAddr) -> Option<Self> {
         let sock = UdpSocket::bind(bind_addr).ok()?;
-        sock.set_read_timeout(Some(Duration::from_millis(25))).ok()?;
+        sock.set_nonblocking(true).ok()?;
         let addr = sock.local_addr().ok()?;
         let stop = Arc::new(AtomicBool::new(false));
         let unmaps = Arc::new(AtomicU32::new(0));
@@ -460,39 +461,50 @@ impl FakePcpServer {
             ready_t.wait();
             let mut buf = [0u8; 256];
             while !stop_t.load(Ordering::Acquire) {
-                let Ok((n, from)) = sock.recv_from(&mut buf) else {
-                    continue;
-                };
-                if n < PCP_PACKET_LEN || buf[0] != PCP_VERSION || buf[1] != PCP_OPCODE_MAP {
-                    continue;
+                let mut drained = false;
+                loop {
+                    let (n, from) = match sock.recv_from(&mut buf) {
+                        Ok(pair) => {
+                            drained = true;
+                            pair
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    };
+                    if n < PCP_PACKET_LEN || buf[0] != PCP_VERSION || buf[1] != PCP_OPCODE_MAP {
+                        continue;
+                    }
+                    let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let mut nonce = [0u8; 12];
+                    nonce.copy_from_slice(&buf[24..36]);
+                    let proto = buf[36];
+                    let internal_port = u16::from_be_bytes([buf[40], buf[41]]);
+                    let suggested_ext = u16::from_be_bytes([buf[42], buf[43]]);
+                    let ext_port = if lifetime == 0 {
+                        unmaps_t.fetch_add(1, Ordering::Release);
+                        0
+                    } else if suggested_ext == 0 {
+                        internal_port
+                    } else {
+                        suggested_ext
+                    };
+                    let rc = *result_code_t.lock().unwrap();
+                    let ext_ip = *reply_ip_t.lock().unwrap();
+                    let resp = build_pcp_response(
+                        rc,
+                        lifetime,
+                        42,
+                        nonce,
+                        proto,
+                        internal_port,
+                        ext_port,
+                        ext_ip,
+                    );
+                    let _ = sock.send_to(&resp, from);
                 }
-                let lifetime = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&buf[24..36]);
-                let proto = buf[36];
-                let internal_port = u16::from_be_bytes([buf[40], buf[41]]);
-                let suggested_ext = u16::from_be_bytes([buf[42], buf[43]]);
-                let ext_port = if lifetime == 0 {
-                    unmaps_t.fetch_add(1, Ordering::Release);
-                    0
-                } else if suggested_ext == 0 {
-                    internal_port
-                } else {
-                    suggested_ext
-                };
-                let rc = *result_code_t.lock().unwrap();
-                let ext_ip = *reply_ip_t.lock().unwrap();
-                let resp = build_pcp_response(
-                    rc,
-                    lifetime,
-                    42,
-                    nonce,
-                    proto,
-                    internal_port,
-                    ext_port,
-                    ext_ip,
-                );
-                let _ = sock.send_to(&resp, from);
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
+                }
             }
         });
         ready.wait();

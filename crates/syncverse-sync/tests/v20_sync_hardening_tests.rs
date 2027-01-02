@@ -5,10 +5,10 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -929,20 +929,34 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
     // 1. SSDP LOCATION pointing to a public non-responder IP must be rejected (anti-SSRF).
     {
         let ssdp = UdpSocket::bind(LO).unwrap();
-        ssdp.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        ssdp.set_nonblocking(true).unwrap();
         let ssdp_addr = ssdp.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let sp = Arc::clone(&stop);
+        let ready = Arc::new(Barrier::new(2));
+        let (sp, r) = (Arc::clone(&stop), Arc::clone(&ready));
         let handle = thread::spawn(move || {
+            r.wait();
             let mut buf = [0u8; 1024];
-            while !sp.load(Ordering::Relaxed) {
-                if let Ok((_, from)) = ssdp.recv_from(&mut buf) {
-                    let reply = "HTTP/1.1 200 OK\r\nLOCATION: http://203.0.113.99:80/root.xml\r\n\r\n";
-                    let _ = ssdp.send_to(reply.as_bytes(), from);
+            while !sp.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    match ssdp.recv_from(&mut buf) {
+                        Ok((_, from)) => {
+                            drained = true;
+                            let reply =
+                                "HTTP/1.1 200 OK\r\nLOCATION: http://203.0.113.99:80/root.xml\r\n\r\n";
+                            let _ = ssdp.send_to(reply.as_bytes(), from);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         });
+        ready.wait();
 
         let cfg = PortMapConfig {
             ssdp_addr: ssdp_addr.to_string(),
@@ -954,7 +968,7 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
         let err = UpnpMappingGuard::try_map_port(7201, &cfg)
             .err()
             .expect("external SSDP LOCATION must be rejected");
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         let _ = handle.join();
         assert!(
             matches!(err, PortMapError::Upnp(UpnpError::InvalidResponse(_))),
@@ -968,15 +982,16 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
         listener.set_nonblocking(true).unwrap();
         let http_addr = listener.local_addr().unwrap();
         let ssdp = UdpSocket::bind(LO).unwrap();
-        ssdp.set_read_timeout(Some(Duration::from_millis(15)))
-            .unwrap();
+        ssdp.set_nonblocking(true).unwrap();
         let ssdp_addr = ssdp.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(Barrier::new(3));
 
-        let sp_http = Arc::clone(&stop);
+        let (sp_http, r_http) = (Arc::clone(&stop), Arc::clone(&ready));
         let http_handle = thread::spawn(move || {
+            r_http.wait();
             let big_body = vec![b'A'; 320 * 1024];
-            while !sp_http.load(Ordering::Relaxed) {
+            while !sp_http.load(Ordering::Acquire) {
                 if let Ok((mut s, _)) = listener.accept() {
                     let _ = s.set_nonblocking(false);
                     let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
@@ -989,18 +1004,31 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
                 }
             }
         });
-        let sp_ssdp = Arc::clone(&stop);
+        let (sp_ssdp, r_ssdp) = (Arc::clone(&stop), Arc::clone(&ready));
         let ssdp_handle = thread::spawn(move || {
+            r_ssdp.wait();
             let mut buf = [0u8; 1024];
-            while !sp_ssdp.load(Ordering::Relaxed) {
-                if let Ok((_, from)) = ssdp.recv_from(&mut buf) {
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nLOCATION: http://{http_addr}/root.xml\r\n\r\n"
-                    );
-                    let _ = ssdp.send_to(reply.as_bytes(), from);
+            while !sp_ssdp.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    match ssdp.recv_from(&mut buf) {
+                        Ok((_, from)) => {
+                            drained = true;
+                            let reply = format!(
+                                "HTTP/1.1 200 OK\r\nLOCATION: http://{http_addr}/root.xml\r\n\r\n"
+                            );
+                            let _ = ssdp.send_to(reply.as_bytes(), from);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    }
+                }
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         });
+        ready.wait();
 
         let cfg = PortMapConfig {
             ssdp_addr: ssdp_addr.to_string(),
@@ -1012,7 +1040,7 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
         let err = UpnpMappingGuard::try_map_port(7202, &cfg)
             .err()
             .expect("oversized HTTP response must fail cleanly");
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         let _ = http_handle.join();
         let _ = ssdp_handle.join();
         assert!(
@@ -1024,16 +1052,26 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
     // 3. PCP nonce-mismatch retry loop + CGNAT NonRoutableExternalIp preserved by try_map_port.
     {
         let pcp = UdpSocket::bind(LO).unwrap();
-        pcp.set_read_timeout(Some(Duration::from_millis(15)))
-            .unwrap();
+        pcp.set_nonblocking(true).unwrap();
         let pcp_addr = pcp.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let sp = Arc::clone(&stop);
+        let ready = Arc::new(Barrier::new(2));
+        let (sp, r) = (Arc::clone(&stop), Arc::clone(&ready));
 
         let handle = thread::spawn(move || {
+            r.wait();
             let mut buf = [0u8; 128];
-            while !sp.load(Ordering::Relaxed) {
-                if let Ok((n, from)) = pcp.recv_from(&mut buf) {
+            while !sp.load(Ordering::Acquire) {
+                let mut drained = false;
+                loop {
+                    let (n, from) = match pcp.recv_from(&mut buf) {
+                        Ok(pair) => {
+                            drained = true;
+                            pair
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(_) => break,
+                    };
                     if n < PCP_PACKET_LEN || buf[0] != PCP_VERSION || buf[1] != PCP_OPCODE_MAP {
                         continue;
                     }
@@ -1049,7 +1087,8 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
                     wrong[36] = PCP_PROTO_UDP;
                     wrong[40..42].copy_from_slice(internal_port);
                     wrong[42..44].copy_from_slice(internal_port);
-                    wrong[44..60].copy_from_slice(&Ipv4Addr::new(100, 64, 10, 1).to_ipv6_mapped().octets());
+                    wrong[44..60]
+                        .copy_from_slice(&Ipv4Addr::new(100, 64, 10, 1).to_ipv6_mapped().octets());
                     let _ = pcp.send_to(&wrong, from);
 
                     // Immediately follow with the real matching-nonce CGNAT response (100.64.10.1).
@@ -1057,8 +1096,12 @@ fn p1_9_upnp_http_cap_ssdp_location_validation_and_pcp_nonce_cgnat() {
                     good[24..36].copy_from_slice(req_nonce);
                     let _ = pcp.send_to(&good, from);
                 }
+                if !drained {
+                    thread::sleep(Duration::from_millis(2));
+                }
             }
         });
+        ready.wait();
 
         let nonce = [0x11; 12];
         let pcp_err = pcp_map_port_with_addr(

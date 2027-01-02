@@ -1,9 +1,10 @@
 //! Room resilience acceptance tests: handshake, heartbeat, host-loss detection, rejoin,
 //! Bye, id allocation, v0.4 compatibility and garbage tolerance.
 
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -474,27 +475,46 @@ fn legacy_v04_client_still_joins() {
 fn v05_client_falls_back_to_implicit_join_against_legacy_host() {
     // A v0.4 host: answers NTP probes, cannot decode (and so ignores) Hello/Heartbeat.
     let sock = UdpSocket::bind(LO).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    sock.set_nonblocking(true).unwrap();
     let addr = sock.local_addr().unwrap();
     let stop = Arc::new(AtomicU64::new(0));
-    let stop2 = Arc::clone(&stop);
+    let ready = Arc::new(Barrier::new(2));
+    let (stop2, ready2) = (Arc::clone(&stop), Arc::clone(&ready));
     let host = thread::spawn(move || {
+        ready2.wait();
         let mut buf = [0u8; 2048];
-        while stop2.load(Ordering::Relaxed) == 0 {
-            if let Ok((n, from)) = sock.recv_from(&mut buf) {
-                if buf[4] == 0x01 {
-                    if let Ok(WirePacket { payload: PacketPayload::NtpProbeRequest(r), .. }) = WirePacket::from_bytes(&buf[..n]) {
-                        let resp = WirePacket::ntp_response(r.probe_id, r.t1_client_send_ns, 1, 2);
-                        let _ = sock.send_to(&resp.to_bytes(), from);
+        while stop2.load(Ordering::Acquire) == 0 {
+            let mut drained = false;
+            loop {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => {
+                        drained = true;
+                        if n > 4 && buf[4] == 0x01 {
+                            if let Ok(WirePacket {
+                                payload: PacketPayload::NtpProbeRequest(r),
+                                ..
+                            }) = WirePacket::from_bytes(&buf[..n])
+                            {
+                                let resp =
+                                    WirePacket::ntp_response(r.probe_id, r.t1_client_send_ns, 1, 2);
+                                let _ = sock.send_to(&resp.to_bytes(), from);
+                            }
+                        }
                     }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => break,
                 }
+            }
+            if !drained {
+                thread::sleep(Duration::from_millis(2));
             }
         }
     });
+    ready.wait();
     let mut client = fast_client(addr, 1);
     client.begin_join("new");
     let ok = pump_clients_until(&mut [&mut client], Duration::from_secs(2), |c| c[0].is_connected());
-    stop.store(1, Ordering::Relaxed);
+    stop.store(1, Ordering::Release);
     host.join().unwrap();
     assert!(ok, "state {:?}", client.connection_state());
     assert!(client.is_legacy_host());
