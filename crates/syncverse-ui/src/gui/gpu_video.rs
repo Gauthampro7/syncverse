@@ -42,6 +42,15 @@ pub const SHADER_DEINTERLACE_OFF: u32 = 0;
 /// Deinterlacing discriminant for single-pass 3-tap adaptive spatial bob/weave anti-combing (`1`).
 pub const SHADER_DEINTERLACE_BOB_SPATIAL: u32 = 1;
 
+/// Bit shift in [`VideoShaderUniforms::color_params`]`[2]` for the 2-bit primaries gamut tag (`bits 16..=17`).
+pub const SHADER_PRIMARIES_SHIFT: u32 = 16;
+/// Primaries gamut tag for BT.709 / BT.601 SDR (zero extra gamut-mapping ALU cost).
+pub const SHADER_PRIMARIES_BT709: u32 = 0;
+/// Primaries gamut tag for ITU-R BT.2020 / BT.2100 wide color gamut.
+pub const SHADER_PRIMARIES_BT2020: u32 = 1;
+/// Primaries gamut tag for Display-P3 (DCI-P3 D65) wide color gamut.
+pub const SHADER_PRIMARIES_DISPLAY_P3: u32 = 2;
+
 /// Color space discriminant for ITU-R BT.601.
 pub const SHADER_COLOR_SPACE_BT601: u32 = 0;
 /// Color space discriminant for ITU-R BT.709.
@@ -212,6 +221,8 @@ pub enum ToneMapOperator {
     /// Hue-preserving ITU-R BT.2390 maxRGB Hermite spline roll-off adaptive to HDR10 metadata (default).
     #[default]
     Bt2390,
+    /// Narkowicz ACES Filmic tone-mapping curve.
+    Aces,
 }
 
 impl ToneMapOperator {
@@ -223,6 +234,7 @@ impl ToneMapOperator {
             Self::Hable => 1.0,
             Self::Reinhard => 2.0,
             Self::Bt2390 => 3.0,
+            Self::Aces => 4.0,
         }
     }
 }
@@ -240,10 +252,11 @@ struct VideoUniforms {
     //    | (rotation_quadrants << 8: 0=0°, 1=90°, 2=180°, 3=270° CW)
     //    | (flip_h << 10) | (flip_v << 11)
     //    | (deinterlace_mode << 12: 0=Off, 1=BobSpatial)
+    //    | (primaries_tag << 16: 0=BT.709/BT.601, 1=BT.2020, 2=DisplayP3)
     // w: transfer_fn  (0=SDR, 1=PQ, 2=HLG, 3=Linear)
     color_params: vec4<u32>,
-    // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard, 3=BT.2390)
-    // y: sdr_white_nits (203.0)
+    // x: tonemap_mode (0=None, 1=Hable, 2=Reinhard, 3=BT.2390, 4=ACES)
+    // y: sdr_white_nits (clamped 80.0..=400.0, default 203.0)
     // z: hdr_peak_nits (adaptive from MaxCLL/MDCV, fallback 1000.0)
     // w: output_is_srgb (1.0 if sRGB framebuffer, 0.0 if gamma)
     tonemap_params: vec4<f32>,
@@ -521,6 +534,25 @@ fn hlg_inverse_oetf(v: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// ITU-R BT.2100 Table 5 HLG OOTF: F_D = Y_S^(gamma - 1) * E_S
+// where Y_S = max(0.2627*R_S + 0.6780*G_S + 0.0593*B_S, 1e-6)
+// and gamma = 1.2 + 0.42 * log10(L_W / 1000.0).
+fn hlg_ootf_nits(v: vec3<f32>, hdr_peak_nits: f32) -> vec3<f32> {
+    let e_s = hlg_inverse_oetf(v);
+    let y_s = max(0.2627 * e_s.x + 0.6780 * e_s.y + 0.0593 * e_s.z, 1e-6);
+    let lw = max(hdr_peak_nits, 1.0);
+    let gamma = 1.2 + 0.42 * (log2(lw / 1000.0) * 0.30102999566);
+    let ootf_gain = pow(y_s, gamma - 1.0);
+    return e_s * ootf_gain * lw;
+}
+
+fn tonemap_aces(color: vec3<f32>) -> vec3<f32> {
+    let x = max(color, vec3<f32>(0.0));
+    let num = x * (2.51 * x + vec3<f32>(0.03));
+    let den = x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14);
+    return clamp(num / max(den, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn hable_partial(x: vec3<f32>) -> vec3<f32> {
     let a: f32 = 0.15;
     let b: f32 = 0.50;
@@ -608,11 +640,33 @@ fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
     );
 }
 
+// Hue-preserving soft desaturation for negative out-of-gamut channels in linear BT.709.
+fn desaturate_negative_gamut(rgb: vec3<f32>) -> vec3<f32> {
+    let min_c = min(rgb.x, min(rgb.y, rgb.z));
+    if (min_c >= 0.0) {
+        return rgb;
+    }
+    let luma = max(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+    let denom = luma - min_c;
+    if (denom <= 1e-6) {
+        return vec3<f32>(0.0);
+    }
+    let t = luma / denom;
+    return max(vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * t, vec3<f32>(0.0));
+}
+
 fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
     let r =  1.6604910 * rgb.x - 0.5876411 * rgb.y - 0.0728499 * rgb.z;
     let g = -0.1245505 * rgb.x + 1.1328999 * rgb.y - 0.0083494 * rgb.z;
     let b = -0.0181508 * rgb.x - 0.1005789 * rgb.y + 1.1187297 * rgb.z;
-    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
+    return desaturate_negative_gamut(vec3<f32>(r, g, b));
+}
+
+fn display_p3_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
+    let r =  1.2249401 * rgb.x - 0.2249401 * rgb.y;
+    let g = -0.0420569 * rgb.x + 1.0420569 * rgb.y;
+    let b = -0.0196376 * rgb.x - 0.0786361 * rgb.y + 1.0982737 * rgb.z;
+    return desaturate_negative_gamut(vec3<f32>(r, g, b));
 }
 
 // Single-pass hardware-bilinear trilinear 3D LUT sampler over a horizontal strip atlas
@@ -810,26 +864,33 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    // HDR EOTF + BT.2020->BT.709 gamut mapping + adaptive SDR tone-mapping
+    // HDR EOTF / HLG OOTF + Primaries-aware gamut mapping (BT.2020 & Display-P3 -> BT.709) + SDR tone-mapping.
+    // Bits 16..17 of color_params.z carry the 2-bit primaries tag (0=BT.709/BT.601, 1=BT.2020, 2=DisplayP3).
+    // Standard BT.709/BT.601 SDR skips this entire block with 0 extra ALU cost.
     let transfer = u.color_params.w;
+    let primaries = (u.color_params.z >> 16u) & 3u;
     if (transfer == 1u || transfer == 2u || transfer == 3u) {
-        let sdr_white = max(u.tonemap_params.y, 80.0);
+        let sdr_white = clamp(u.tonemap_params.y, 80.0, 400.0);
         let hdr_peak = max(u.tonemap_params.z, sdr_white);
         var linear_rgb: vec3<f32>;
         if (transfer == 1u) {
             linear_rgb = pq_eotf_nits(rgb) / sdr_white;
         } else if (transfer == 2u) {
-            linear_rgb = hlg_inverse_oetf(rgb) * (hdr_peak / sdr_white);
+            linear_rgb = hlg_ootf_nits(rgb, hdr_peak) / sdr_white;
         } else {
             linear_rgb = rgb;
         }
 
-        if (space == 2u) {
+        if (primaries == 1u || (primaries == 0u && space == 2u)) {
             linear_rgb = bt2020_to_bt709(linear_rgb);
+        } else if (primaries == 2u) {
+            linear_rgb = display_p3_to_bt709(linear_rgb);
         }
 
         let tm_mode = u.tonemap_params.x;
-        if (tm_mode > 2.5) {
+        if (tm_mode > 3.5) {
+            linear_rgb = tonemap_aces(linear_rgb);
+        } else if (tm_mode > 2.5) {
             linear_rgb = tonemap_bt2390(linear_rgb, sdr_white, hdr_peak);
         } else if (tm_mode > 1.5) {
             linear_rgb = tonemap_reinhard(linear_rgb);
@@ -839,6 +900,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             linear_rgb = clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         }
         rgb = linear_to_srgb(linear_rgb);
+    } else if (primaries == 1u || primaries == 2u) {
+        // Wide-gamut SDR (BT.2020 or Display-P3) -> linear BT.709 with hue-preserving soft desaturation.
+        var linear_rgb = srgb_to_linear(rgb);
+        if (primaries == 1u) {
+            linear_rgb = bt2020_to_bt709(linear_rgb);
+        } else {
+            linear_rgb = display_p3_to_bt709(linear_rgb);
+        }
+        rgb = linear_to_srgb(clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
 
     // GPU-side Brightness / Contrast / Gamma / Saturation adjustments
@@ -961,8 +1031,17 @@ impl VideoShaderUniforms {
         };
         let deinterlace_bits =
             (adjustments.deinterlace.as_shader_u32() & 0xF) << SHADER_DEINTERLACE_SHIFT;
-        let packed_range_and_rotation =
-            color_range | (rotation_quadrants << 8) | flip_h_flag | flip_v_flag | deinterlace_bits;
+        let primaries_tag = match frame.colorimetry.primaries {
+            syncverse_codecs::VideoColorPrimaries::Bt2020 => SHADER_PRIMARIES_BT2020,
+            _ => SHADER_PRIMARIES_BT709,
+        };
+        let primaries_bits = (primaries_tag & 0x3) << SHADER_PRIMARIES_SHIFT;
+        let packed_range_and_rotation = color_range
+            | (rotation_quadrants << 8)
+            | flip_h_flag
+            | flip_v_flag
+            | deinterlace_bits
+            | primaries_bits;
 
         let transfer_fn = match frame.colorimetry.transfer {
             VideoTransferFunction::Sdr | VideoTransferFunction::Unspecified => SHADER_TRANSFER_SDR,
@@ -1081,6 +1160,40 @@ impl VideoShaderUniforms {
         self
     }
 
+    /// Sets the SDR diffuse white reference luminance in nits (clamped to `80.0..=400.0`)
+    /// in `tonemap_params[1]` without adding any uniform bytes.
+    #[inline]
+    pub fn with_sdr_white_nits(mut self, nits: f32) -> Self {
+        let clamped = if nits.is_finite() {
+            nits.clamp(80.0, 400.0)
+        } else {
+            DEFAULT_SDR_WHITE_NITS
+        };
+        self.tonemap_params[1] = clamped;
+        self
+    }
+
+    /// Overrides the 2-bit primaries gamut tag in `color_params[2]` bits `16..=17`
+    /// (`0 = BT.709/BT.601`, `1 = BT.2020`, `2 = DisplayP3`) without adding any uniform bytes.
+    #[inline]
+    pub const fn with_primaries_tag(mut self, primaries_tag: u32) -> Self {
+        self.color_params[2] = (self.color_params[2] & !(0x3 << SHADER_PRIMARIES_SHIFT))
+            | ((primaries_tag & 0x3) << SHADER_PRIMARIES_SHIFT);
+        self
+    }
+
+    /// Returns the packed 2-bit primaries gamut tag (`0 = BT.709/BT.601`, `1 = BT.2020`, `2 = DisplayP3`).
+    #[inline]
+    pub const fn primaries_tag(&self) -> u32 {
+        (self.color_params[2] >> SHADER_PRIMARIES_SHIFT) & 0x3
+    }
+
+    /// Returns the configured SDR diffuse white luminance in nits (`tonemap_params[1]`).
+    #[inline]
+    pub const fn sdr_white_nits(&self) -> f32 {
+        self.tonemap_params[1]
+    }
+
     /// Returns the packed clockwise rotation angle in degrees (`0`, `90`, `180`, or `270`).
     #[inline]
     pub const fn rotation_degrees(&self) -> i32 {
@@ -1152,10 +1265,86 @@ impl VideoShaderUniforms {
 
 /// Cached GPU texture geometry key used to detect when plane textures need reallocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PlaneTextureKey {
-    width: u32,
-    height: u32,
-    format: PlanarPixelFormat,
+pub struct PlaneTextureKey {
+    /// Active video frame width in pixels.
+    pub width: u32,
+    /// Active video frame height in pixels.
+    pub height: u32,
+    /// Planar pixel format layout (`I420`, `NV12`, or `P010LE`).
+    pub format: PlanarPixelFormat,
+}
+
+/// Pure-state upload deduplication tracker embedded in [`GpuVideoResources`] to skip redundant
+/// GPU plane texture and uniform buffer uploads on UI repaints when `frame_seq` and uniforms
+/// have not changed.
+#[derive(Debug, Default)]
+pub struct GpuUploadSkipTracker {
+    current_key: Option<PlaneTextureKey>,
+    last_uploaded_frame_seq: Option<u64>,
+    last_uploaded_uniforms: Option<[u8; VideoShaderUniforms::SIZE_BYTES]>,
+    plane_upload_count: u64,
+    uniform_upload_count: u64,
+}
+
+impl GpuUploadSkipTracker {
+    /// Creates a new empty upload skip tracker.
+    pub const fn new() -> Self {
+        Self {
+            current_key: None,
+            last_uploaded_frame_seq: None,
+            last_uploaded_uniforms: None,
+            plane_upload_count: 0,
+            uniform_upload_count: 0,
+        }
+    }
+
+    /// Evaluates whether plane textures and/or uniform bytes need uploading for `(frame_seq, key, uniform_bytes)`,
+    /// updating internal state and upload counters accordingly.
+    ///
+    /// Returns `(needs_reallocate, needs_plane_upload, needs_uniform_upload)`.
+    pub fn plan_upload(
+        &mut self,
+        frame_seq: u64,
+        key: PlaneTextureKey,
+        uniform_bytes: &[u8; VideoShaderUniforms::SIZE_BYTES],
+    ) -> (bool, bool, bool) {
+        let needs_reallocate = self.current_key != Some(key);
+        let skip_planes = !needs_reallocate && self.last_uploaded_frame_seq == Some(frame_seq);
+        let needs_plane_upload = !skip_planes;
+        if needs_reallocate {
+            self.current_key = Some(key);
+        }
+        if needs_plane_upload {
+            self.last_uploaded_frame_seq = Some(frame_seq);
+            self.plane_upload_count = self.plane_upload_count.saturating_add(1);
+        }
+
+        let needs_uniform_upload = self.last_uploaded_uniforms.as_ref() != Some(uniform_bytes);
+        if needs_uniform_upload {
+            self.last_uploaded_uniforms = Some(*uniform_bytes);
+            self.uniform_upload_count = self.uniform_upload_count.saturating_add(1);
+        }
+
+        (needs_reallocate, needs_plane_upload, needs_uniform_upload)
+    }
+
+    /// Total number of planar texture upload batches executed.
+    #[inline]
+    pub const fn plane_upload_count(&self) -> u64 {
+        self.plane_upload_count
+    }
+
+    /// Total number of uniform buffer writes executed.
+    #[inline]
+    pub const fn uniform_upload_count(&self) -> u64 {
+        self.uniform_upload_count
+    }
+
+    /// Most recently uploaded frame sequence number, if any.
+    #[inline]
+    pub const fn last_uploaded_frame_seq(&self) -> Option<u64> {
+        self.last_uploaded_frame_seq
+    }
 }
 
 /// Persistent `wgpu` pipeline and plane textures stored inside `egui_wgpu::CallbackResources`.
@@ -1171,7 +1360,7 @@ pub struct GpuVideoResources {
     lut_dims: (u32, u32),
     lut_generation: u64,
     bind_group: wgpu::BindGroup,
-    current_key: Option<PlaneTextureKey>,
+    upload_tracker: GpuUploadSkipTracker,
     target_is_srgb: bool,
     supports_16bit_norm: bool,
 }
@@ -1336,10 +1525,28 @@ impl GpuVideoResources {
             lut_dims: (1, 1),
             lut_generation: 0,
             bind_group,
-            current_key: None,
+            upload_tracker: GpuUploadSkipTracker::new(),
             target_is_srgb: target_format.is_srgb(),
             supports_16bit_norm,
         }
+    }
+
+    /// Returns the total number of planar texture upload batches executed by this resource instance.
+    #[inline]
+    pub const fn plane_upload_count(&self) -> u64 {
+        self.upload_tracker.plane_upload_count()
+    }
+
+    /// Returns the total number of uniform buffer uploads executed by this resource instance.
+    #[inline]
+    pub const fn uniform_upload_count(&self) -> u64 {
+        self.upload_tracker.uniform_upload_count()
+    }
+
+    /// Returns the most recently uploaded frame sequence number, if any.
+    #[inline]
+    pub const fn last_uploaded_frame_seq(&self) -> Option<u64> {
+        self.upload_tracker.last_uploaded_frame_seq()
     }
 
     /// Returns whether the bound `wgpu` presentation target uses an sRGB framebuffer.
@@ -1488,15 +1695,19 @@ impl GpuVideoResources {
         );
     }
 
-    /// Ensures plane textures match `frame` dimensions/format and uploads plane data + uniforms.
+    /// Ensures plane textures match `frame` dimensions/format and uploads plane data + uniforms
+    /// only when `frame_seq`, texture geometry, uniforms, or `lut_generation` have changed.
     #[allow(clippy::too_many_arguments)]
     fn upload_frame(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &VideoFramePlanar,
+        frame_seq: u64,
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
+        sdr_white_nits: f32,
+        primaries_override: Option<u32>,
         rotation_degrees: i32,
         cube_lut: Option<&CubeLut3D>,
         lut_intensity: f32,
@@ -1514,7 +1725,25 @@ impl GpuVideoResources {
         let chroma_w = frame.width.div_ceil(2).max(1);
         let chroma_h = frame.height.div_ceil(2).max(1);
 
-        if self.current_key != Some(key) {
+        let mut uniforms = VideoShaderUniforms::from_frame_with_rotation(
+            frame,
+            adjustments,
+            tonemap,
+            self.target_is_srgb,
+            rotation_degrees,
+        )
+        .with_native_p010(self.supports_16bit_norm)
+        .with_sdr_white_nits(sdr_white_nits)
+        .with_cube_lut(cube_lut, lut_intensity);
+        if let Some(tag) = primaries_override {
+            uniforms = uniforms.with_primaries_tag(tag);
+        }
+        let uniform_bytes = uniforms.to_bytes();
+
+        let (needs_reallocate, needs_plane_upload, needs_uniform_upload) =
+            self.upload_tracker.plan_upload(frame_seq, key, &uniform_bytes);
+
+        if needs_reallocate {
             let (fmt_y, fmt_uv, fmt_v, v_w, v_h) = match frame.format {
                 PlanarPixelFormat::Yuv420p8 => (
                     wgpu::TextureFormat::R8Unorm,
@@ -1564,101 +1793,95 @@ impl GpuVideoResources {
                 &self.tex_lut,
                 &self.sampler,
             );
-            self.current_key = Some(key);
         }
 
         // Upload 3D LUT atlas only when LUT generation changes (0 GPU upload cost otherwise).
         self.ensure_lut_uploaded(device, queue, cube_lut, lut_generation);
 
-        // Upload plane 0 (Y)
-        let y_bytes = frame.y_plane.as_slice();
-        let y_min_bytes = frame.stride_y.saturating_mul(frame.height as usize);
-        if y_bytes.len() >= y_min_bytes && frame.stride_y > 0 {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.tex_y,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &y_bytes[..y_min_bytes],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.stride_y as u32),
-                    rows_per_image: Some(frame.height),
-                },
-                wgpu::Extent3d {
-                    width: frame.width,
-                    height: frame.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        if needs_plane_upload {
+            // Upload plane 0 (Y)
+            let y_bytes = frame.y_plane.as_slice();
+            let y_min_bytes = frame.stride_y.saturating_mul(frame.height as usize);
+            if y_bytes.len() >= y_min_bytes && frame.stride_y > 0 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.tex_y,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &y_bytes[..y_min_bytes],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(frame.stride_y as u32),
+                        rows_per_image: Some(frame.height),
+                    },
+                    wgpu::Extent3d {
+                        width: frame.width,
+                        height: frame.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
 
-        // Upload plane 1 (U for I420, interleaved UV for NV12/P010LE)
-        let uv_bytes = frame.uv_plane.as_slice();
-        let uv_min_bytes = frame.stride_uv.saturating_mul(chroma_h as usize);
-        if uv_bytes.len() >= uv_min_bytes && frame.stride_uv > 0 {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.tex_uv,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &uv_bytes[..uv_min_bytes],
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(frame.stride_uv as u32),
-                    rows_per_image: Some(chroma_h),
-                },
-                wgpu::Extent3d {
-                    width: chroma_w,
-                    height: chroma_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+            // Upload plane 1 (U for I420, interleaved UV for NV12/P010LE)
+            let uv_bytes = frame.uv_plane.as_slice();
+            let uv_min_bytes = frame.stride_uv.saturating_mul(chroma_h as usize);
+            if uv_bytes.len() >= uv_min_bytes && frame.stride_uv > 0 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.tex_uv,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &uv_bytes[..uv_min_bytes],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(frame.stride_uv as u32),
+                        rows_per_image: Some(chroma_h),
+                    },
+                    wgpu::Extent3d {
+                        width: chroma_w,
+                        height: chroma_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
 
-        // Upload plane 2 (V for I420)
-        if frame.format == PlanarPixelFormat::Yuv420p8 {
-            if let Some(ref v_plane) = frame.v_plane {
-                let v_bytes = v_plane.as_slice();
-                let v_min_bytes = frame.stride_v.saturating_mul(chroma_h as usize);
-                if v_bytes.len() >= v_min_bytes && frame.stride_v > 0 {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.tex_v,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &v_bytes[..v_min_bytes],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(frame.stride_v as u32),
-                            rows_per_image: Some(chroma_h),
-                        },
-                        wgpu::Extent3d {
-                            width: chroma_w,
-                            height: chroma_h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+            // Upload plane 2 (V for I420)
+            if frame.format == PlanarPixelFormat::Yuv420p8 {
+                if let Some(ref v_plane) = frame.v_plane {
+                    let v_bytes = v_plane.as_slice();
+                    let v_min_bytes = frame.stride_v.saturating_mul(chroma_h as usize);
+                    if v_bytes.len() >= v_min_bytes && frame.stride_v > 0 {
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self.tex_v,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            &v_bytes[..v_min_bytes],
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(frame.stride_v as u32),
+                                rows_per_image: Some(chroma_h),
+                            },
+                            wgpu::Extent3d {
+                                width: chroma_w,
+                                height: chroma_h,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
                 }
             }
         }
 
-        let uniforms = VideoShaderUniforms::from_frame_with_rotation(
-            frame,
-            adjustments,
-            tonemap,
-            self.target_is_srgb,
-            rotation_degrees,
-        )
-        .with_native_p010(self.supports_16bit_norm)
-        .with_cube_lut(cube_lut, lut_intensity);
-        queue.write_buffer(&self.uniform_buffer, 0, &uniforms.to_bytes());
+        if needs_uniform_upload {
+            queue.write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+        }
     }
 }
 
@@ -1680,10 +1903,16 @@ pub fn init_gpu_video_resources(render_state: &egui_wgpu::RenderState) -> bool {
 pub struct GpuVideoCallback {
     /// Planar YUV/NV12/P010LE video frame to upload and present.
     pub frame: Arc<VideoFramePlanar>,
+    /// Monotonic frame sequence number used to skip redundant GPU plane texture uploads on repaints.
+    pub frame_seq: u64,
     /// GPU-side brightness/contrast/saturation/gamma adjustments.
     pub adjustments: VideoColorAdjustments,
     /// HDR-to-SDR tone-mapping operator.
     pub tonemap: ToneMapOperator,
+    /// SDR reference diffuse white luminance in nits (clamped to `80.0..=400.0`, default `203.0`).
+    pub sdr_white_nits: f32,
+    /// Optional 2-bit primaries override tag (`0 = BT.709/BT.601`, `1 = BT.2020`, `2 = DisplayP3`).
+    pub primaries_override: Option<u32>,
     /// Clockwise rotation in degrees (`0`, `90`, `180`, or `270`).
     pub rotation_degrees: i32,
     /// Optional active 3D Cube LUT applied on the GPU fragment shader.
@@ -1708,8 +1937,11 @@ impl egui_wgpu::CallbackTrait for GpuVideoCallback {
                 device,
                 queue,
                 &self.frame,
+                self.frame_seq,
                 &self.adjustments,
                 self.tonemap,
+                self.sdr_white_nits,
+                self.primaries_override,
                 self.rotation_degrees,
                 self.cube_lut.as_deref(),
                 self.lut_intensity,
@@ -1778,12 +2010,51 @@ pub fn create_gpu_video_paint_callback_with_lut(
     lut_intensity: f32,
     lut_generation: u64,
 ) -> PaintCallback {
+    let fallback_seq = frame.pts_ms ^ frame.generation.rotate_left(32) ^ (Arc::as_ptr(&frame) as u64);
+    create_gpu_video_paint_callback_full(
+        video_rect,
+        frame,
+        fallback_seq,
+        adjustments,
+        tonemap,
+        DEFAULT_SDR_WHITE_NITS,
+        None,
+        rotation_degrees,
+        cube_lut,
+        lut_intensity,
+        lut_generation,
+    )
+}
+
+/// Creates an [`egui::PaintCallback`] backed by [`GpuVideoCallback`] with explicit `frame_seq`,
+/// `sdr_white_nits`, optional primaries override, clockwise rotation, and 3D Cube LUT grading.
+#[allow(clippy::too_many_arguments)]
+pub fn create_gpu_video_paint_callback_full(
+    video_rect: Rect,
+    frame: Arc<VideoFramePlanar>,
+    frame_seq: u64,
+    adjustments: VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+    sdr_white_nits: f32,
+    primaries_override: Option<u32>,
+    rotation_degrees: i32,
+    cube_lut: Option<Arc<CubeLut3D>>,
+    lut_intensity: f32,
+    lut_generation: u64,
+) -> PaintCallback {
     egui_wgpu::Callback::new_paint_callback(
         video_rect,
         GpuVideoCallback {
             frame,
+            frame_seq,
             adjustments,
             tonemap,
+            sdr_white_nits: if sdr_white_nits.is_finite() {
+                sdr_white_nits.clamp(80.0, 400.0)
+            } else {
+                DEFAULT_SDR_WHITE_NITS
+            },
+            primaries_override,
             rotation_degrees: normalize_rotation_degrees(rotation_degrees),
             cube_lut,
             lut_intensity,
@@ -2071,12 +2342,79 @@ pub fn hlg_inverse_oetf(v: f32) -> f32 {
     }
 }
 
-/// Maps linear BT.2020 wide-gamut RGB into linear BT.709 / sRGB primaries.
+/// Evaluates the ITU-R BT.2100 Table 5 HLG EOTF (inverse OETF + system gamma OOTF),
+/// returning display-referred luminance in nits for display peak luminance `hdr_peak_nits`.
+///
+/// Matches [`GPU_VIDEO_WGSL`]'s `hlg_ootf_nits` exactly:
+/// $F_D = Y_S^{\gamma - 1} E_S$ where $Y_S = \max(0.2627 R_S + 0.6780 G_S + 0.0593 B_S, 10^{-6})$
+/// and $\gamma = 1.2 + 0.42 \log_{10}(L_W / 1000.0)$.
+pub fn hlg_ootf_to_nits(rgb: [f32; 3], hdr_peak_nits: f32) -> [f32; 3] {
+    let e_s = [
+        hlg_inverse_oetf(rgb[0]),
+        hlg_inverse_oetf(rgb[1]),
+        hlg_inverse_oetf(rgb[2]),
+    ];
+    let y_s = (0.2627 * e_s[0] + 0.6780 * e_s[1] + 0.0593 * e_s[2]).max(1e-6);
+    let lw = hdr_peak_nits.max(1.0);
+    let gamma = 1.2 + 0.42 * (lw / 1000.0).log10();
+    let ootf_gain = y_s.powf(gamma - 1.0);
+    [
+        e_s[0] * ootf_gain * lw,
+        e_s[1] * ootf_gain * lw,
+        e_s[2] * ootf_gain * lw,
+    ]
+}
+
+/// Hue-preserving soft desaturation for negative out-of-gamut linear BT.709 channels.
+///
+/// Pulls negative channels up to `0.0` along the constant-luminance vector toward
+/// `Y = 0.2126*R + 0.7152*G + 0.0722*B`, preserving both luminance and hue angle.
+#[inline]
+fn desaturate_negative_gamut_linear(rgb: [f32; 3]) -> [f32; 3] {
+    let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+    if min_c >= 0.0 {
+        return rgb;
+    }
+    let luma = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).max(0.0);
+    let denom = luma - min_c;
+    if denom <= 1e-6 {
+        return [0.0, 0.0, 0.0];
+    }
+    let t = luma / denom;
+    [
+        (luma + (rgb[0] - luma) * t).max(0.0),
+        (luma + (rgb[1] - luma) * t).max(0.0),
+        (luma + (rgb[2] - luma) * t).max(0.0),
+    ]
+}
+
+/// Maps linear BT.2020 wide-gamut RGB into linear BT.709 / sRGB primaries with hue-preserving
+/// soft desaturation for out-of-gamut colors.
 pub fn bt2020_to_bt709_linear(rgb: [f32; 3]) -> [f32; 3] {
     let r = 1.660_491 * rgb[0] - 0.587_641_1 * rgb[1] - 0.072_849_9 * rgb[2];
     let g = -0.124_550_5 * rgb[0] + 1.132_899_9 * rgb[1] - 0.008_349_4 * rgb[2];
     let b = -0.018_150_8 * rgb[0] - 0.100_578_9 * rgb[1] + 1.118_729_7 * rgb[2];
-    [r.max(0.0), g.max(0.0), b.max(0.0)]
+    desaturate_negative_gamut_linear([r, g, b])
+}
+
+/// Maps linear Display-P3 (D65) wide-gamut RGB into linear BT.709 / sRGB primaries with
+/// hue-preserving soft desaturation for out-of-gamut colors.
+pub fn display_p3_to_bt709_linear(rgb: [f32; 3]) -> [f32; 3] {
+    let r = 1.224_940_1 * rgb[0] - 0.224_940_1 * rgb[1];
+    let g = -0.042_056_9 * rgb[0] + 1.042_056_9 * rgb[1];
+    let b = -0.019_637_6 * rgb[0] - 0.078_636_1 * rgb[1] + 1.098_273_7 * rgb[2];
+    desaturate_negative_gamut_linear([r, g, b])
+}
+
+/// Applies the Narkowicz ACES Filmic tone-mapping curve to linear HDR RGB values.
+pub fn tonemap_aces(rgb: [f32; 3]) -> [f32; 3] {
+    let map = |v: f32| {
+        let x = v.max(0.0);
+        let num = x * (2.51 * x + 0.03);
+        let den = (x * (2.43 * x + 0.59) + 0.14).max(1e-6);
+        (num / den).clamp(0.0, 1.0)
+    };
+    [map(rgb[0]), map(rgb[1]), map(rgb[2])]
 }
 
 #[inline]
@@ -2165,6 +2503,16 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+/// Converts a single sRGB display-encoded channel `[0.0, 1.0]` to linear light.
+pub fn srgb_to_linear(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.040_45 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Applies [`VideoColorAdjustments`] (contrast, brightness, gamma, saturation) in floating-point RGB.
 pub fn apply_color_adjustments_f32(rgb: [f32; 3], adj: &VideoColorAdjustments) -> [f32; 3] {
     if !adj.enabled || adj.is_identity() {
@@ -2209,6 +2557,25 @@ pub fn convert_planar_frame_cpu(
     adjustments: &VideoColorAdjustments,
     tonemap: ToneMapOperator,
 ) -> VideoFrameRGBA {
+    convert_planar_frame_cpu_with_options(
+        frame,
+        adjustments,
+        tonemap,
+        DEFAULT_SDR_WHITE_NITS,
+        None,
+    )
+}
+
+/// Converts a [`VideoFramePlanar`] (`I420`/`NV12`/`P010LE`) into a packed [`VideoFrameRGBA`] on CPU
+/// with explicit `sdr_white_nits` (`80.0..=400.0`) and optional 2-bit primaries tag override
+/// (`0 = BT.709/BT.601`, `1 = BT.2020`, `2 = DisplayP3`).
+pub fn convert_planar_frame_cpu_with_options(
+    frame: &VideoFramePlanar,
+    adjustments: &VideoColorAdjustments,
+    tonemap: ToneMapOperator,
+    sdr_white_nits: f32,
+    primaries_override: Option<u32>,
+) -> VideoFrameRGBA {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let mut out = VideoFrameRGBA::new(frame.width, frame.height, frame.pts_ms);
@@ -2226,6 +2593,17 @@ pub fn convert_planar_frame_cpu(
         transfer,
         VideoTransferFunction::Pq | VideoTransferFunction::Hlg | VideoTransferFunction::Linear
     );
+    let sdr_white = if sdr_white_nits.is_finite() {
+        sdr_white_nits.clamp(80.0, 400.0)
+    } else {
+        DEFAULT_SDR_WHITE_NITS
+    };
+    let primaries_tag = primaries_override.map(|t| t & 0x3).unwrap_or_else(|| {
+        match frame.colorimetry.primaries {
+            syncverse_codecs::VideoColorPrimaries::Bt2020 => SHADER_PRIMARIES_BT2020,
+            _ => SHADER_PRIMARIES_BT709,
+        }
+    });
     let effective_tonemap = if frame.colorimetry.is_hdr() {
         tonemap
     } else {
@@ -2314,30 +2692,31 @@ pub fn convert_planar_frame_cpu(
             if is_hdr_transfer {
                 let hdr_peak = frame
                     .colorimetry
-                    .effective_hdr_peak_nits(DEFAULT_HDR_PEAK_NITS);
+                    .effective_hdr_peak_nits(DEFAULT_HDR_PEAK_NITS)
+                    .max(sdr_white);
                 let mut lin = match transfer {
                     VideoTransferFunction::Pq => [
-                        pq_eotf_to_nits(rgb[0]) / DEFAULT_SDR_WHITE_NITS,
-                        pq_eotf_to_nits(rgb[1]) / DEFAULT_SDR_WHITE_NITS,
-                        pq_eotf_to_nits(rgb[2]) / DEFAULT_SDR_WHITE_NITS,
+                        pq_eotf_to_nits(rgb[0]) / sdr_white,
+                        pq_eotf_to_nits(rgb[1]) / sdr_white,
+                        pq_eotf_to_nits(rgb[2]) / sdr_white,
                     ],
                     VideoTransferFunction::Hlg => {
-                        let scale = hdr_peak / DEFAULT_SDR_WHITE_NITS;
-                        [
-                            hlg_inverse_oetf(rgb[0]) * scale,
-                            hlg_inverse_oetf(rgb[1]) * scale,
-                            hlg_inverse_oetf(rgb[2]) * scale,
-                        ]
+                        let nits = hlg_ootf_to_nits(rgb, hdr_peak);
+                        [nits[0] / sdr_white, nits[1] / sdr_white, nits[2] / sdr_white]
                     }
                     _ => rgb,
                 };
-                if matches!(space, VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl) {
+                if primaries_tag == SHADER_PRIMARIES_BT2020
+                    || (primaries_tag == SHADER_PRIMARIES_BT709
+                        && matches!(space, VideoColorSpace::Bt2020Ncl | VideoColorSpace::Bt2020Cl))
+                {
                     lin = bt2020_to_bt709_linear(lin);
+                } else if primaries_tag == SHADER_PRIMARIES_DISPLAY_P3 {
+                    lin = display_p3_to_bt709_linear(lin);
                 }
                 let mapped = match effective_tonemap {
-                    ToneMapOperator::Bt2390 => {
-                        tonemap_bt2390(lin, DEFAULT_SDR_WHITE_NITS, hdr_peak)
-                    }
+                    ToneMapOperator::Aces => tonemap_aces(lin),
+                    ToneMapOperator::Bt2390 => tonemap_bt2390(lin, sdr_white, hdr_peak),
                     ToneMapOperator::Hable => tonemap_hable(lin),
                     ToneMapOperator::Reinhard => tonemap_reinhard(lin),
                     ToneMapOperator::None => [
@@ -2350,6 +2729,24 @@ pub fn convert_planar_frame_cpu(
                     linear_to_srgb(mapped[0]),
                     linear_to_srgb(mapped[1]),
                     linear_to_srgb(mapped[2]),
+                ];
+            } else if primaries_tag == SHADER_PRIMARIES_BT2020
+                || primaries_tag == SHADER_PRIMARIES_DISPLAY_P3
+            {
+                let lin = [
+                    srgb_to_linear(rgb[0]),
+                    srgb_to_linear(rgb[1]),
+                    srgb_to_linear(rgb[2]),
+                ];
+                let mapped = if primaries_tag == SHADER_PRIMARIES_BT2020 {
+                    bt2020_to_bt709_linear(lin)
+                } else {
+                    display_p3_to_bt709_linear(lin)
+                };
+                rgb = [
+                    linear_to_srgb(mapped[0].clamp(0.0, 1.0)),
+                    linear_to_srgb(mapped[1].clamp(0.0, 1.0)),
+                    linear_to_srgb(mapped[2].clamp(0.0, 1.0)),
                 ];
             }
 
@@ -2383,6 +2780,8 @@ struct FallbackCacheKey {
     max_cll_bits: Option<u32>,
     mastering_max_bits: Option<u32>,
     tonemap: ToneMapOperator,
+    sdr_white_nits_bits: u32,
+    primaries_override: Option<u32>,
     adjustments_enabled: bool,
     brightness_bits: u32,
     contrast_bits: u32,
@@ -2401,6 +2800,8 @@ impl FallbackCacheKey {
         frame: &VideoFramePlanar,
         adjustments: &VideoColorAdjustments,
         tonemap: ToneMapOperator,
+        sdr_white_nits: f32,
+        primaries_override: Option<u32>,
         lut_generation: u64,
         lut_intensity: f32,
     ) -> Self {
@@ -2418,6 +2819,8 @@ impl FallbackCacheKey {
             max_cll_bits: frame.colorimetry.max_cll_nits.map(f32::to_bits),
             mastering_max_bits: frame.colorimetry.mastering_max_nits.map(f32::to_bits),
             tonemap,
+            sdr_white_nits_bits: sdr_white_nits.to_bits(),
+            primaries_override,
             adjustments_enabled: adjustments.enabled,
             brightness_bits: adjustments.brightness.to_bits(),
             contrast_bits: adjustments.contrast.to_bits(),
@@ -2440,6 +2843,8 @@ pub struct GpuVideoPresenter {
     fallback_packed_rgba: Vec<u8>,
     last_fallback_key: Option<FallbackCacheKey>,
     tonemap: ToneMapOperator,
+    sdr_white_nits: f32,
+    primaries_override: Option<u32>,
     cube_lut: Option<Arc<CubeLut3D>>,
     lut_intensity: f32,
     lut_generation: u64,
@@ -2463,6 +2868,8 @@ impl GpuVideoPresenter {
             fallback_packed_rgba: Vec::new(),
             last_fallback_key: None,
             tonemap: ToneMapOperator::Bt2390,
+            sdr_white_nits: DEFAULT_SDR_WHITE_NITS,
+            primaries_override: None,
             cube_lut: None,
             lut_intensity: 0.0,
             lut_generation: 0,
@@ -2530,10 +2937,45 @@ impl GpuVideoPresenter {
         self.tonemap
     }
 
-    /// Sets the HDR-to-SDR tone-mapping operator (e.g. Hable vs Reinhard).
+    /// Sets the HDR-to-SDR tone-mapping operator (e.g. BT.2390, ACES, Hable, Reinhard).
     pub fn set_tonemap_operator(&mut self, op: ToneMapOperator) {
         self.tonemap = op;
         self.last_fallback_key = None;
+    }
+
+    /// Returns the configured SDR reference diffuse white luminance in nits (`80.0..=400.0`).
+    #[inline]
+    pub fn sdr_white_nits(&self) -> f32 {
+        self.sdr_white_nits
+    }
+
+    /// Sets the SDR reference diffuse white luminance in nits, clamped to `80.0..=400.0`.
+    pub fn set_sdr_white_nits(&mut self, nits: f32) {
+        let clamped = if nits.is_finite() {
+            nits.clamp(80.0, 400.0)
+        } else {
+            DEFAULT_SDR_WHITE_NITS
+        };
+        if (self.sdr_white_nits - clamped).abs() > f32::EPSILON {
+            self.sdr_white_nits = clamped;
+            self.last_fallback_key = None;
+        }
+    }
+
+    /// Returns the optional 2-bit primaries gamut override tag (`0=BT.709`, `1=BT.2020`, `2=DisplayP3`).
+    #[inline]
+    pub fn primaries_override(&self) -> Option<u32> {
+        self.primaries_override
+    }
+
+    /// Sets an optional 2-bit primaries gamut override tag (`0=BT.709`, `1=BT.2020`, `2=DisplayP3`),
+    /// or `None` to derive automatically from the frame's `VideoColorPrimaries`.
+    pub fn set_primaries_override(&mut self, primaries: Option<u32>) {
+        let masked = primaries.map(|p| p & 0x3);
+        if self.primaries_override != masked {
+            self.primaries_override = masked;
+            self.last_fallback_key = None;
+        }
     }
 
     /// Resets cached fallback textures (e.g. when switching media files).
@@ -2565,6 +3007,8 @@ impl GpuVideoPresenter {
             frame,
             &adjustments,
             self.tonemap,
+            self.sdr_white_nits,
+            self.primaries_override,
             self.lut_generation,
             self.lut_intensity,
         );
@@ -2572,7 +3016,13 @@ impl GpuVideoPresenter {
             return;
         }
 
-        let rgba = convert_planar_frame_cpu(frame, &adjustments, self.tonemap);
+        let rgba = convert_planar_frame_cpu_with_options(
+            frame,
+            &adjustments,
+            self.tonemap,
+            self.sdr_white_nits,
+            self.primaries_override,
+        );
         let w = rgba.width as usize;
         let h = rgba.height as usize;
         let total = w * h * 4;
@@ -2640,6 +3090,32 @@ impl GpuVideoPresenter {
         adjustments: VideoColorAdjustments,
         rotation_degrees: i32,
     ) {
+        let derived_seq =
+            frame.pts_ms ^ frame.generation.rotate_left(32) ^ (Arc::as_ptr(frame) as u64);
+        self.paint_planar_rotated_with_seq(
+            ui,
+            clip_rect,
+            video_rect,
+            frame,
+            derived_seq,
+            adjustments,
+            rotation_degrees,
+        );
+    }
+
+    /// Paints `frame` into `video_rect` with an explicit monotonic `frame_seq` so the GPU
+    /// callback skips redundant plane texture uploads across repaints of the same frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_planar_rotated_with_seq(
+        &mut self,
+        ui: &mut Ui,
+        clip_rect: Rect,
+        video_rect: Rect,
+        frame: &Arc<VideoFramePlanar>,
+        frame_seq: u64,
+        adjustments: VideoColorAdjustments,
+        rotation_degrees: i32,
+    ) {
         if frame.width == 0 || frame.height == 0 {
             return;
         }
@@ -2647,11 +3123,14 @@ impl GpuVideoPresenter {
         let rot = normalize_rotation_degrees(rotation_degrees);
         let painter = ui.painter().with_clip_rect(clip_rect);
         if self.wgpu_available {
-            let cb = create_gpu_video_paint_callback_with_lut(
+            let cb = create_gpu_video_paint_callback_full(
                 video_rect,
                 Arc::clone(frame),
+                frame_seq,
                 adjustments,
                 self.tonemap,
+                self.sdr_white_nits,
+                self.primaries_override,
                 rot,
                 self.cube_lut.clone(),
                 self.lut_intensity,
@@ -2750,12 +3229,14 @@ mod tests {
         };
 
         let uniforms = VideoShaderUniforms::from_frame(&frame, &adj, ToneMapOperator::Bt2390, false);
+        let expected_packed_range_primaries =
+            SHADER_RANGE_LIMITED | (SHADER_PRIMARIES_BT2020 << SHADER_PRIMARIES_SHIFT);
         assert_eq!(
             uniforms.color_params,
             [
                 SHADER_PIXEL_FORMAT_P010LE,
                 SHADER_COLOR_SPACE_BT2020,
-                SHADER_RANGE_LIMITED,
+                expected_packed_range_primaries,
                 SHADER_TRANSFER_PQ,
             ]
         );
@@ -2777,7 +3258,10 @@ mod tests {
         assert_eq!(bytes.len(), 144);
         assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), SHADER_PIXEL_FORMAT_P010LE);
         assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), SHADER_COLOR_SPACE_BT2020);
-        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), SHADER_RANGE_LIMITED);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            expected_packed_range_primaries
+        );
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), SHADER_TRANSFER_PQ);
         assert!((f32::from_le_bytes(bytes[80..84].try_into().unwrap()) - 0.65).abs() < 1e-5);
         assert!((f32::from_le_bytes(bytes[84..88].try_into().unwrap()) - 0.4).abs() < 1e-5);

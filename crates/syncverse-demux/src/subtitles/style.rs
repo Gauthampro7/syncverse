@@ -274,7 +274,11 @@ struct ActiveStyle {
     bold: bool,
     italic: bool,
     underline: bool,
+    strikeout: bool,
     color_rgba: Option<[u8; 4]>,
+    outline_color_rgba: Option<[u8; 4]>,
+    border_width: Option<f32>,
+    shadow_depth: Option<f32>,
     font_size_scale: Option<f32>,
     alpha: Option<u8>,
     karaoke_start_ms: Option<u32>,
@@ -291,7 +295,13 @@ fn push_span_text(spans: &mut Vec<SubtitleStyleSpan>, style: ActiveStyle, text: 
         if last.bold == style.bold
             && last.italic == style.italic
             && last.underline == style.underline
+            && last.strikeout == style.strikeout
             && last.color_rgba == style.color_rgba
+            && last.outline_color_rgba == style.outline_color_rgba
+            && last.border_width.map(canonical_f32_bits)
+                == style.border_width.map(canonical_f32_bits)
+            && last.shadow_depth.map(canonical_f32_bits)
+                == style.shadow_depth.map(canonical_f32_bits)
             && last.font_size_scale.map(canonical_f32_bits)
                 == style.font_size_scale.map(canonical_f32_bits)
             && last.alpha == style.alpha
@@ -308,7 +318,11 @@ fn push_span_text(spans: &mut Vec<SubtitleStyleSpan>, style: ActiveStyle, text: 
         bold: style.bold,
         italic: style.italic,
         underline: style.underline,
+        strikeout: style.strikeout,
         color_rgba: style.color_rgba,
+        outline_color_rgba: style.outline_color_rgba,
+        border_width: style.border_width,
+        shadow_depth: style.shadow_depth,
         font_size_scale: style.font_size_scale,
         alpha: style.alpha,
         karaoke_start_ms: style.karaoke_start_ms,
@@ -561,8 +575,8 @@ fn parse_ass_clip_rect(rest: &str) -> Option<[f32; 4]> {
     }
 }
 
-/// Parses a leading non-negative ASCII floating-point number (used for `\fs<num>`).
-fn parse_leading_positive_f32(s: &str) -> Option<f32> {
+/// Parses a leading non-negative ASCII floating-point number (used for `\bord<N>` and `\shad<N>`).
+fn parse_leading_non_negative_f32(s: &str) -> Option<f32> {
     let s = s.trim_start();
     let s = s.strip_prefix('+').unwrap_or(s);
     let mut seen_dot = false;
@@ -581,11 +595,16 @@ fn parse_leading_positive_f32(s: &str) -> Option<f32> {
         return None;
     }
     let val = s[..end].parse::<f32>().ok()?;
-    if val.is_finite() && val > 0.0 {
+    if val.is_finite() && val >= 0.0 {
         Some(val)
     } else {
         None
     }
+}
+
+/// Parses a leading positive ASCII floating-point number (used for `\fs<num>`).
+fn parse_leading_positive_f32(s: &str) -> Option<f32> {
+    parse_leading_non_negative_f32(s).filter(|&v| v > 0.0)
 }
 
 /// Parses a leading unsigned ASCII integer (used for karaoke centisecond tags).
@@ -782,6 +801,68 @@ fn apply_ass_override_block(block: &str, state: &mut AssOverrideState<'_>) {
             }
         }
 
+        // Outline color: \3c&HBBGGRR&
+        if let Some(rest) = tag.strip_prefix("3c") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                state.style.outline_color_rgba = state.base_style.outline_color_rgba;
+            } else if let Some(rgba) = parse_ass_color(trimmed) {
+                state.style.outline_color_rgba = Some(rgba);
+            }
+            continue;
+        }
+
+        // Outline border width: \bord<N> (check before \b)
+        if let Some(rest) = tag.strip_prefix("bord") {
+            if rest.is_empty() {
+                state.style.border_width = state.base_style.border_width;
+                continue;
+            }
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'.' || *b == b'+')
+            {
+                if let Some(val) = parse_leading_non_negative_f32(rest) {
+                    state.style.border_width = Some(val.clamp(0.0, 16.0));
+                }
+                continue;
+            }
+        }
+
+        // Shadow depth: \shad<N> (check before \s)
+        if let Some(rest) = tag.strip_prefix("shad") {
+            if rest.is_empty() {
+                state.style.shadow_depth = state.base_style.shadow_depth;
+                continue;
+            }
+            if rest
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'.' || *b == b'+')
+            {
+                if let Some(val) = parse_leading_non_negative_f32(rest) {
+                    state.style.shadow_depth = Some(val.clamp(0.0, 16.0));
+                }
+                continue;
+            }
+        }
+
+        // Strikeout: \s0, \s1 (must not match \shad, \sax, etc.)
+        if let Some(rest) = tag.strip_prefix('s') {
+            if rest.is_empty() {
+                state.style.strikeout = state.base_style.strikeout;
+                continue;
+            }
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(val) = digits.parse::<u32>() {
+                    state.style.strikeout = val != 0;
+                }
+                continue;
+            }
+        }
+
         // Primary color: \1c... or \c... (must not match \clip)
         if let Some(rest) = tag.strip_prefix("1c") {
             let trimmed = rest.trim();
@@ -891,7 +972,11 @@ pub fn parse_ass_styled_text_with_defaults(
         bold: defaults.bold,
         italic: defaults.italic,
         underline: defaults.underline,
+        strikeout: false,
         color_rgba: defaults.primary_color,
+        outline_color_rgba: None,
+        border_width: None,
+        shadow_depth: None,
         font_size_scale: None,
         alpha: None,
         karaoke_start_ms: None,
@@ -1052,7 +1137,11 @@ pub fn parse_markup_styled_text(raw: &str) -> StyledSubtitleText {
         bold: b > 0,
         italic: it > 0,
         underline: u > 0,
+        strikeout: false,
         color_rgba: cs.iter().rev().copied().flatten().next(),
+        outline_color_rgba: None,
+        border_width: None,
+        shadow_depth: None,
         font_size_scale: None,
         alpha: None,
         karaoke_start_ms: None,
