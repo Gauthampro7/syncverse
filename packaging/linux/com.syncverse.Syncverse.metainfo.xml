@@ -34,6 +34,24 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="2.1.0" date="2027-01-02">
+      <description>
+        <p>
+          Syncverse v2.1.0 delivers zero-overhead bare-metal performance and
+          correctness upgrades across the entire stack: direct HW-decode
+          PlanarFramePool readback, zero-copy raw-packet demux-to-decode,
+          sample-accurate gapless playlist transitions, paused GPU texture
+          upload skipping, ITU-R BT.2100 HLG OOTF + ACES Filmic/primaries-aware
+          HDR gamut mapping, embedded MKV ASS [V4+ Styles] and multi-rect
+          bounded PGS bitmap subtitles, WAN barrier self-cancellation and
+          SVREL2 relay cookie/amplification fixes, 0-alloc AEAD with ControlAck
+          retransmit and auto-compacting chat log, virtualized playlist and
+          per-media playback profiles, Windows 11 dark titlebar + Discord RPC +
+          authenticated TCP IPC, Linux MPRIS2 full property sync, portable
+          mode, and native shell completions.
+        </p>
+      </description>
+    </release>
     <release version="2.0.1" date="2027-01-02">
       <description>
         <p>

@@ -1,5 +1,5 @@
 Name:           syncverse
-Version:        2.0.1
+Version:        2.1.0
 Release:        1%{?dist}
 Summary:        Standalone synchronized desktop media player and watch-party platform
 
@@ -47,6 +47,9 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/syncverse.desktop
 %{_datadir}/icons/hicolor/scalable/apps/syncverse.svg
 
 %changelog
+* Sat Jan 02 2027 Gautham - 2.1.0-1
+- v2.1.0 release: direct HW-decode PlanarFramePool readback, zero-copy raw-packet demux/decode, gapless next-track pre-opening, paused GPU upload skip, BT.2100 HLG OOTF + ACES Filmic + Display-P3/BT.2020 gamut mapping, embedded MKV ASS styles & bounded multi-rect PGS bitmaps, WAN barrier race & SVREL2 relay cookie/MTU/0-alloc AEAD + ControlAck hardening, virtualized playlist & per-media profiles, Win11 dark titlebar/Discord RPC/IPC nonce, MPRIS2 live state, portable mode, and native shell completions
+
 * Sat Jan 02 2027 Gautham - 2.0.1-1
 - v2.0.1 patch release: true cross-platform dual-stack UDP sockets (IPV6_V6ONLY=false via socket2) fixing Windows IPv4 hosting/relay interoperability, dual-stack NatMux hole-punching & RelayClient IPv4-mapped addressing, and Windows Winsock SO_RCVTIMEO test hardening
 
